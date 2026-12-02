@@ -19,7 +19,7 @@ AS_OBJS = $(addprefix $(BUILDDIR)/, $(addsuffix .o, $(basename $(AS_SRCS))))
 OBJS = $(C_OBJS) $(AS_OBJS)
 
 # 编译器标志
-CFLAGS = -Wall -Werror -O -fno-omit-frame-pointer -ggdb -march=rv64imafdc_zicsr -Iinclude -I/usr/lib/picolibc/riscv64-unknown-elf/include
+CFLAGS = -Wall -Werror -O -fno-omit-frame-pointer -ggdb -march=rv64imafdc -Iinclude -I/usr/lib/picolibc/riscv64-unknown-elf/include
 CFLAGS += -MD
 CFLAGS += -mcmodel=medany
 CFLAGS += -ffreestanding -fno-common -nostdlib -mno-relax
