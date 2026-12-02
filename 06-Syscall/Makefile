@@ -10,7 +10,7 @@ QEMU = qemu-system-riscv64
 BUILDDIR = out
 
 # 源文件
-C_SRCS = src/main.c src/print.c src/sbi.c src/trap.c src/pmm.c src/process.c src/string.c src/syscall_user.c src/syscall.c
+C_SRCS = src/main.c src/print.c src/sbi.c src/trap.c src/pmm.c src/process.c src/string.c src/syscall_user.c src/syscall.c src/fs.c src/mm.c
 AS_SRCS = kernel.S src/trapentry.S src/mem.S src/context_switch.S  src/syscall_user_.S
 
 # 对象文件
@@ -19,7 +19,7 @@ AS_OBJS = $(addprefix $(BUILDDIR)/, $(addsuffix .o, $(basename $(AS_SRCS))))
 OBJS = $(C_OBJS) $(AS_OBJS)
 
 # 编译器标志
-CFLAGS = -Wall -Werror -O -fno-omit-frame-pointer -ggdb -march=rv64imafdc_zicsr -Iinclude
+CFLAGS = -Wall -Werror -O -fno-omit-frame-pointer -ggdb -march=rv64imafdc -Iinclude -I/usr/lib/picolibc/riscv64-unknown-elf/include
 CFLAGS += -MD
 CFLAGS += -mcmodel=medany
 CFLAGS += -ffreestanding -fno-common -nostdlib -mno-relax

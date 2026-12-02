@@ -40,12 +40,18 @@ typedef struct pcb_s {
     int pid;                     // 进程ID
     uint64 stack_addr;           // 栈地址
     uint64 stack_size;           // 栈大小
+
+    /* brk 堆的状态（由 mm_brk 惰性初始化） */
+    uint64 brk_base;
+    uint64 brk_cur;
+    uint64 brk_limit;
 } pcb_t;
 
 typedef uint64 (*proc_func_t)(void*);
 
 void init_process_management(void);
 int create_process(proc_func_t entry, void *arg);
+int fork_process(struct trapframe *parent_tf);
 void yield(void);
 void scheduler(void);
 void context_switch_to_idle(void);
@@ -55,6 +61,7 @@ void context_switch(struct context *, struct context *);
 
 #define MAX_PROCESSES 16
 extern pcb_t *curr_proc();
+extern int current_pid;
 
 
 

@@ -124,10 +124,12 @@ __trapret:
     .globl procrets
 
 procrets:
-    # set stack to this new process's trapframe
+    # sscratch 必须在 restore_all 之前指向 trapframe：
+    # 第一次 ecall 时 trap_vector 会执行 csrrw sp, sscratch, sp，
+    # 只有 sscratch == trapframe 才能把现场正确保存到 pcb->trapframe。
     move sp, a0
-    restore_all
     csrw sscratch, sp
+    restore_all
     sret
 
 

@@ -56,7 +56,39 @@ user_sys_yield();
 如何在RISC-V内核中实现系统调用机制。
 用户态到内核态的切换方法。
 
-### 4. 下一步
+### 4. 基础文件操作（open/read/write/close/getdents）
 
-在接下来的章节中，我们将继续扩展内核的功能，引入更多高级特性，如虚拟内存管理、文件系统等，使内核更加完善。
+本章在原有系统调用框架上增加了内存文件系统：
+
+- `include/fs.h` / `src/fs.c`：内存文件系统实现。启动时创建根目录 `/`、
+  `hello.txt`、`docs/about.txt`、`empty.txt` 等节点，支持路径解析（含 `.`、`..`）、
+  文件读写、目录遍历和 fd 表管理。
+- `include/syscall_id.h`：系统调用号与 RISC-V Linux 保持一致：
+  `openat=56`、`close=57`、`getdents64=61`、`read=63`、`write=64`。
+- 寄存器约定采用标准 ABI：`a7` 传调用号，`a0~a5` 传参数，`a0` 返回结果。
+- `src/syscall_user.c`：用户态封装 `user_sys_open/openat/close/read/write/getdents`。
+- `src/main.c`：启动时调用 `fs_init()` 和 `init_interrupt()`，测试任务依次演示
+  打开并读取现有文件、创建文件并写回、标准输出写入、错误路径以及 `getdents`
+  遍历根目录和子目录。
+
+### 5. 内存管理与进程类系统调用（brk/mmap/getpid/fork）
+
+在没有页表的裸机地址空间上补齐了内存和进程两类最基础的调用：
+
+- `include/mm.h` / `src/mm.c`：极简用户内存管理。
+  - `brk(214)`：进程首次调用时从 16MB 的 `brk_arena` 中切走 2MB，
+    `brk(0)` 查询当前 break，`brk(new)` 在切片内移动，越界保持不变。
+  - `mmap(222)`：只支持 `MAP_PRIVATE | MAP_ANONYMOUS`，从 8MB 的
+    `mmap_arena` 按页 bump 分配并清零。
+- `getpid(172)`：返回 `current_pid`。
+- `fork(220，兼容 clone 编号)`：`fork_process()` 分配新的用户栈，复制父
+  进程整块栈（含 trapframe），重定位副本中指向父栈的寄存器和 frame
+  pointer 链；子进程 `a0=0`，父进程得到子进程 pid。
+- `src/trapentry.S`：修正 `procrets` 中 `sscratch` 的设置顺序，保证 fork
+  出的进程在第一次 `ecall` 时仍能把现场保存到自己的 trapframe。
+- `src/main.c`：新增 `test_mm()` 与 `test_process()` 演示。
+
+### 6. 下一步
+
+在接下来的章节中，我们将继续扩展内核的功能，引入更多高级特性，如虚拟内存管理、真实磁盘上的文件系统等，使内核更加完善。
 
