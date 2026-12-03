@@ -88,7 +88,36 @@ user_sys_yield();
   出的进程在第一次 `ecall` 时仍能把现场保存到自己的 trapframe。
 - `src/main.c`：新增 `test_mm()` 与 `test_process()` 演示。
 
-### 6. 下一步
+### 6. 时间片轮转调度
+
+在协作式 `sched_yield` 之外加入定时器抢占：
+
+- `src/sbi.c`：通过 SBI v0.2 TIME 扩展（EID `0x54494D45`）实现
+  `sbi_set_timer()`；legacy EID 0 在 RustSBI 0.4 上不生效。
+- `src/trap.c`：使能 `sie.STIE`，定时器中断先重装下一次超时，再调用
+  `yield()` 触发轮转；时间片为 1,000,000 ticks（QEMU virt 10MHz ≈ 100ms）。
+- **中断只在 U-mode 打开**：S-mode 保持 `sstatus.SIE=0`，普通任务通过
+  `trapframe->status = SSTATUS_SPIE` 在 `sret` 时开中断，避免定时器把
+  内核现场写进用户 trapframe；idle 保持关中断，防止调度器被递归抢占。
+- `src/process.c`：删除 `exclude_idle_pid`，调度器改为轮转游标，从上次
+  选中进程的下一个 pid 开始扫描；扫完一圈没有别的 READY 时会绕回自己，
+  所以单进程不会空转死锁。`SCHED_DEBUG=1` 可打印切换日志。
+
+### 7. 进程生命周期与极简信号
+
+- `exit(93)` / `exit_group(94)`：进程转僵尸，父进程 `wait4` 回收；
+  父进程正阻塞在 `wait4` 时会被子进程退出唤醒。
+- `wait4(260)`：支持回收任意子进程、`WNOHANG`；回收时释放用户栈和
+  进程槽位。
+- `kill(129)` / `getppid(173)`：`kill` 支持默认终止和已注册 handler 的
+  投递；`getppid` 返回 `parent_pid`。
+- `rt_sigaction(134)` / `rt_sigreturn(139)`：只保存 handler；投递时保存
+  完整 trapframe，handler 返回后经 `sigreturn_trampoline` 恢复现场。
+- 进程表改用 `PROC_FREE` / `PROC_ZOMBIE` + 槽位扫描复用，循环
+  `fork/wait` 不会耗尽 16 个槽位。
+- `Makefile` 去掉 picolibc 本地路径，构建只依赖 GCC freestanding 头文件。
+
+### 8. 下一步
 
 在接下来的章节中，我们将继续扩展内核的功能，引入更多高级特性，如虚拟内存管理、真实磁盘上的文件系统等，使内核更加完善。
 

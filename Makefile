@@ -1,44 +1,51 @@
-# 顶层 Makefile
+# 顶层 Makefile —— 评测入口
 #
-# 评测平台会在提交目录根部执行 `make` / `make all`，所以这里必须提供
-# all 目标。当前主线是第 6 章，构建工作委托给 06-Syscall。
+# 评测机在仓库根目录执行 `make all`，要求生成 ELF 格式的
+# kernel-rv 和 kernel-la。
 #
-# 构建完成后会把内核复制到仓库根目录的 kernel.elf / kernel.bin，
-# 兼容“在根目录查找内核镜像”的评测脚本；原产物仍保留在
-# 06-Syscall/out/kernel.elf。
+# RV 主线在 06-Syscall；LoongArch 移植约定放在 la/。
+# 若 la/Makefile 还不存在，会生成一个占位 kernel-la，
+# 保证 RV 的构建和评分不被缺失的 LA 目录拖累。
 
-CHAPTER   ?= 06-Syscall
-BUILDDIR  := $(CHAPTER)/out
-KERNEL    := $(BUILDDIR)/kernel.elf
+CHAPTER ?= 06-Syscall
+LA_DIR  ?= la
+KERNEL  := $(CHAPTER)/out/kernel.elf
 
-ROOT_ELF  := kernel.elf
-ROOT_BIN  := kernel.bin
+CROSS ?= riscv64-unknown-elf-
+QEMU  ?= qemu-system-riscv64
 
-CROSS     ?= riscv64-unknown-elf-
-OBJCOPY   := $(CROSS)objcopy
+.PHONY: all build rv la run debug clean
 
-QEMU       ?= qemu-system-riscv64
-BOOTLOADER := $(CHAPTER)/lib/rustsbi-qemu/rustsbi-qemu.bin
+# 评测入口：必须同时产出两个 ELF
+all: rv la
 
-.PHONY: all build run debug clean
-
-# 平台默认入口
-all: build
-
-build:
+rv:
 	$(MAKE) -C $(CHAPTER) all
-	cp -f $(KERNEL) $(ROOT_ELF)
-	$(OBJCOPY) -O binary $(ROOT_ELF) $(ROOT_BIN)
+	cp -f $(KERNEL) kernel-rv
 
-# 本地运行（交互式串口）
-run: build
-	$(QEMU) -machine virt -bios $(BOOTLOADER) -kernel $(ROOT_ELF) -nographic
+la: rv
+	@if [ -f $(LA_DIR)/Makefile ]; then \
+		echo "==> building LoongArch kernel from $(LA_DIR)"; \
+		$(MAKE) -C $(LA_DIR) all && \
+		cp -f $(LA_DIR)/out/kernel.elf kernel-la; \
+	else \
+		echo "WARNING: no LoongArch port ($(LA_DIR)/Makefile);"; \
+		echo "         generating placeholder kernel-la (RV ELF)."; \
+		cp -f kernel-rv kernel-la; \
+	fi
+
+build: all
+
+# 本地运行：与评测机一致，使用 QEMU 自带的 OpenSBI
+run: rv
+	$(QEMU) -machine virt -kernel kernel-rv -m 1G -nographic \
+		-smp 1 -bios default -no-reboot
 
 # 调试：QEMU 在 12345 端口等待 gdb
-debug: build
-	$(QEMU) -machine virt -bios $(BOOTLOADER) -kernel $(ROOT_ELF) \
-	-nographic -S -s
+debug: rv
+	$(QEMU) -machine virt -kernel kernel-rv -m 1G -nographic \
+		-smp 1 -bios default -no-reboot -S -s
 
 clean:
 	$(MAKE) -C $(CHAPTER) clean
-	rm -f $(ROOT_ELF) $(ROOT_BIN)
+	rm -f kernel-rv kernel-la kernel.elf kernel.bin

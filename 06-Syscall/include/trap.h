@@ -1,6 +1,5 @@
 #ifndef TRAP_H
 #define TRAP_H
-#include "defs.h"
 #include "types.h"
 
 struct pushregs {

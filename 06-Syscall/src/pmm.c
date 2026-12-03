@@ -1,7 +1,6 @@
 #include "types.h"
 #include "defs.h"
 #include "pmm.h"
-#include <stdlib.h>
 #include <stdbool.h>
 
 typedef struct {

@@ -2,14 +2,35 @@
 #include "trap.h"
 #include "process.h"
 #include "syscall.h"
+/*
+ * 时间片长度。QEMU virt 的 time 频率是 10MHz，
+ * 1,000,000 ticks ≈ 100ms。
+ */
+#define TIMER_INTERVAL 1000000ULL
+
 extern void trap_vector();
 void kernel_trap_init()
 {
-	w_stvec((uint64)trap_vector);
-    intr_on();
+    w_stvec((uint64)trap_vector);
+
+    /* S-mode 需要读写 U=1 的用户页 / 任务栈 */
+    w_sstatus(r_sstatus() | SSTATUS_SUM);
+
+    /* 使能 S-mode 定时器中断（是否真正交付取决于固件的 mideleg） */
+    w_sie(r_sie() | SIE_STIE);
+
+    /*
+     * 关键：不要在 S-mode 打开 sstatus.SIE。
+     * 当前 trapframe 保存逻辑假设 sscratch 始终指向 trapframe，
+     * 若在 S-mode 被定时器打断，会把内核寄存器写进用户 trapframe。
+     * 用户态的中断在 sret 时通过 trapframe->status 的 SPIE 位打开。
+     */
+    intr_off();
 }
 void init_interrupt() {
     kernel_trap_init();
+    /* 先装一次定时器；S-mode 关中断期间只会 pending，进入 U-mode 后触发 */
+    sbi_set_timer(r_time() + TIMER_INTERVAL);
 }
 
 void print_trapframe(struct trapframe *tf) {
@@ -70,6 +91,14 @@ void handle_interrupt() {
 
     uint64 cause_code=tf->cause& SCAUSE_MASK_ECODE;
     switch (cause_code) {
+        case SupervisorTimer:
+            /*
+             * 先重装下一次定时器，否则 STIP 会一直 pending，
+             * 表现为中断风暴/系统卡死；然后让出 CPU 触发轮转。
+             */
+            sbi_set_timer(r_time() + TIMER_INTERVAL);
+            yield();
+            break;
         case UserSoft:  // 软件中断
 			printf("UserSoft interrupt!");
             break;
@@ -87,6 +116,12 @@ void handle_exception() {
     switch (cause_code)
     {
         case UserEnvCall:
+        case SupervisorEnvCall:
+        case Breakpoint:
+            /*
+             * U-mode 测试 ELF 用 ecall；
+             * 内核 S-mode 任务用 4 字节 ebreak，避免被 OpenSBI 截获。
+             */
             tf->epc=tf->epc+4;
             syscall();
             break;
@@ -94,6 +129,7 @@ void handle_exception() {
             printf("Exception occurred! Cause: %d \n",cause_code);
             print_csr(tf);
             tf->epc=tf->epc+4;
+            break;
     }
     // panic("Exception occurred!");
 }

@@ -4,11 +4,25 @@
 #include "trap.h"
 // 定义每个进程的状态
 typedef enum {
+    PROC_FREE,      /* 空槽位，可分配给新进程 */
     PROC_READY,
     PROC_RUNNING,
     PROC_BLOCKED,
-    PROC_EXITED
+    PROC_ZOMBIE,    /* 已退出，等待父进程 wait4 回收 */
+    PROC_EXITED     /* 保留：历史代码里的“已退出” */
 } proc_state_t;
+
+/* 信号与 wait 相关的最小常量（数值与 Linux 对齐） */
+#define SIG_DFL     0
+#define SIG_IGN     1
+#define SIGKILL     9
+#define SIGUSR1     10
+#define SIGTERM     15
+
+#define WNOHANG     1
+#define ECHILD      10
+#define ESRCH       3
+#define EINTR       4
 
 
 // 上下文结构体
@@ -38,6 +52,15 @@ typedef struct pcb_s {
     struct context context;      // 保存的上下文
     proc_state_t state;          // 进程状态
     int pid;                     // 进程ID
+    int parent_pid;              // 父进程 ID（内核进程为 0）
+    int exit_status;             // 退出状态，wait4 返回给父进程
+    int exit_signal;             // 被信号杀死时的信号编号
+    int killed;                  // 已被 kill，下一次调度时转为僵尸
+    int pending_signal;          // 待投递的信号
+    int interrupted;             // 阻塞中的系统调用被信号打断
+    int has_sigframe;            // saved_tf 是否有效
+    struct trapframe saved_tf;   // 进入处理函数前的用户现场
+    uint64 sig_handler;          // 用户注册的信号处理函数（0=默认，1=忽略）
     uint64 stack_addr;           // 栈地址
     uint64 stack_size;           // 栈大小
 
@@ -51,16 +74,28 @@ typedef uint64 (*proc_func_t)(void*);
 
 void init_process_management(void);
 int create_process(proc_func_t entry, void *arg);
+int create_user_process(uint64 entry, uint64 sp);
 int fork_process(struct trapframe *parent_tf);
 void yield(void);
 void scheduler(void);
 void context_switch_to_idle(void);
 void task_delay(volatile int count);
 
+/* 进程生命周期 / 信号的最小实现 */
+void exit_process(int status) __attribute__((noreturn));
+int wait_process(int pid, int *status, int options);
+int send_signal(int pid, int sig);
+int process_getppid(void);
+void deliver_signal(pcb_t *p);
+void restore_signal_frame(pcb_t *p);
+void zombie_process(pcb_t *p, int status);
+pcb_t *find_proc_by_pid(int pid);
+
 void context_switch(struct context *, struct context *);
 
 #define MAX_PROCESSES 16
 extern pcb_t *curr_proc();
+extern pcb_t *current_process;
 extern int current_pid;
 
 

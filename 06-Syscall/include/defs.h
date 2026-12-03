@@ -6,7 +6,6 @@
 #include "print.h"
 #include "types.h"
 #include "trap.h"
-#include <stdlib.h>
 #include "process.h"
 // #include "pmm.h"
 #endif // DEF_H

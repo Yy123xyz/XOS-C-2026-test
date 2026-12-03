@@ -1,10 +1,21 @@
-# 第 6 章进度记录（第 13 周）
+# 第 6 章进度记录（第 13–14 周）
 
-- 记录日期：2026-12-01
-- 目标：在已有前 6 章底座上，拿下 `open`、`read`、`write`、`close`、`getdents`
-  这几个最基础的文件操作测例。
+- 记录日期：2026-12-01（第 13 周）；2026-12-02 追加第 14 周内容
+- 目标：在已有前 6 章底座上，先拿下文件操作测例，再补内存管理和进程管理地基。
 - 本周范围：**不碰 LoongArch，不做网络**。
 - 约束：不抄袭、不引入外部实现，只在本目录现有代码上扩展。
+
+## 当前进度快照（2026-12-02）
+
+- 已实现系统调用：`open/openat`、`read`、`write`、`close`、`getdents64`、
+  `getpid`、`getppid`、`brk`、`mmap`、`fork`、`sched_yield`，以及进程
+  生命周期 `exit/exit_group`、`wait4`、`kill` 和极简信号
+  `rt_sigaction/rt_sigreturn`（2026-12-03 补齐，见第十节）。
+- 调度方式：定时器时间片轮转（100ms）+ 保留显式 `sched_yield`。
+- 构建：`cd 06-Syscall && make`，GCC 10.2、`-march=rv64imafdc` 实测通过；
+  已移除对 `/usr/lib/picolibc/...` 的本地路径依赖。
+- 运行：QEMU virt + RustSBI，文件系统 / mm / 进程测试全部输出正常。
+- 详细改动见第八节（brk/mmap、getpid/fork）和第九节（时间片轮转）。
 
 ## 一、当前状态：已跑通
 
@@ -198,3 +209,143 @@ Process 2 forked from 1
 - `brk_arena` 每个进程 2MB、最多 8 个独立堆；若官方测例需要更大堆，
   调大 `USER_HEAP_PER_PROC` 或改成按页惰性映射。
 - fd 表仍是全局的，多进程同时打开文件会互相影响。
+
+## 九、时间片轮转调度（2026-12-02）
+
+在原有协作式调度（只有 `sched_yield` 才切换）之上加入定时器抢占，
+改成时间片轮转。
+
+### 实现方式
+
+1. **定时器来源**：RustSBI 0.4 声明兼容 SBI v2.0，legacy EID 0（set_timer）
+   实测不生效；改用 SBI v0.2 TIME 扩展：
+   - EID `0x54494D45`，FID 0，`a0 = 绝对时间`
+   - 时间从 `rdtime`（`r_time()`）读取，QEMU virt 频率 10MHz
+2. **时间片**：`TIMER_INTERVAL = 1,000,000` ticks ≈ 100ms（`src/trap.c`）。
+3. **中断使能策略**：
+   - `sie.STIE = 1`（`kernel_trap_init`）；
+   - **S-mode 永远保持 `sstatus.SIE = 0`**。用户态通过任务的
+     `trapframe->status = SSTATUS_SPIE`，在 `sret` 时自动打开中断；
+   - idle 的 status 保持 0，保证调度器本身不会被时间片递归抢占。
+4. **中断处理**：`handle_interrupt()` 收到 `SupervisorTimer` 时：
+   - 先 `sbi_set_timer(r_time() + TIMER_INTERVAL)` 重装定时器，避免 STIP
+     一直 pending 导致中断风暴；
+   - 再 `yield()` 触发轮转。
+5. **调度器**：删除 `exclude_idle_pid`，改为轮转游标：
+   - 每次从上次选中 pid 的下一个开始扫描；
+   - 扫描 `MAX_PROCESSES - 1` 个用户槽位，最后一轮自然绕回自己；
+   - 单进程时会被自己再次选中，不会出现 “No ready processes found” 空转；
+   - pid 0（idle）不参与轮转。
+6. **调试开关**：`src/process.c` 中 `SCHED_DEBUG`，默认 0；置 1 时打印
+   每次进程切换。编译时可加 `-DSCHED_DEBUG=1`。
+
+### 实测
+
+- 10ms 时间片调试运行 3 秒：569 次切换，单进程阶段可见
+  `1 -> idle -> 1`，fork 后可见 `1 / 2` 交替。
+- 100ms 时间片调试运行 5 秒：103 行切换日志，约 20 次/秒。
+- 默认关闭日志后，原有文件系统 / mm / 进程测试输出保持不变，
+  无 `Exception` 或中断风暴。
+
+### 注意事项
+
+- trap handler 仍然运行在用户栈上；时间片可能在用户栈较深的位置打断，
+  没有独立内核栈和 guard page，深栈用户程序存在踩到相邻物理页的风险。
+- 多进程同时打印时，输出可能在字符/行之间交错；对精确输出比对的测例
+  需要注意。
+- `exit` / 阻塞态已在第十节补齐；现在“无就绪进程”只会在父子都阻塞时短暂出现。
+- `06-Syscall/Makefile` 已统一为 `-march=rv64imafdc`；GCC 10.2 下
+  默认 `make` 可直接构建，不需要再覆盖 CFLAGS。
+
+## 十、进程生命周期与极简信号（2026-12-03）
+
+本轮把“进程能创建但退不出去、等不回来”补齐成最小闭环，并为省赛
+进程/信号测例留出接口。
+
+### 新增系统调用（RISC-V Linux 编号）
+
+| 调用 | 编号 | 语义 |
+|---|---|---|
+| exit / exit_group | 93 / 94 | 当前进程变僵尸，唤醒父进程，切回调度器 |
+| wait4 | 260 | 回收僵尸子进程；无僵尸时父进程 BLOCKED；支持 `WNOHANG`、`pid<=0` |
+| kill | 129 | `sig=0` 做存在性检查；有 handler 则投递；否则目标变僵尸（SIGKILL 不可忽略） |
+| getppid | 173 | 返回 `parent_pid` |
+| rt_sigaction | 134 | 只保存 handler，忽略 mask/flags |
+| rt_sigreturn | 139 | 从 `pcb->saved_tf` 恢复现场 |
+
+### 关键实现
+
+- 进程表增加 `PROC_FREE` / `PROC_ZOMBIE`；槽位改为扫描复用，pid 单调递增，
+  不再把 pid 当数组下标。
+- `exit_process()`：编码 wait 状态（正常退出 `code<<8`，信号退出为信号号）、
+  把活子进程过继给 idle、直接回收已僵尸子进程、唤醒阻塞的父进程，
+  然后切回 idle 且不再返回用户态。
+- `wait_process()`：扫描僵尸子进程 → 有则 `free_proc()`（释放 2 页用户栈并
+  清空槽位）；无子进程返回 `-ECHILD`；否则父进程 `PROC_BLOCKED` 并 `yield()`。
+- 修掉调度器两处“复活”逻辑：只有 `PROC_RUNNING` 的进程才会在切换时变回
+  `PROC_READY`，否则僵尸/阻塞进程会被重新调度。
+- 信号投递：保存完整 trapframe 到 `pcb->saved_tf`，`epc=handler`，
+  `ra=sigreturn_trampoline`。**不能只改 `ra=epc`**：ecall 所在的 C 函数依赖
+  原 ra 返回，覆盖后会在 epilogue `ret` 自跳，并把 sp 一路抬高直到 RAM 末尾。
+- `sigreturn_trampoline` 放在 `.text`（U-mode 可执行），执行 `ecall(139)`；
+  内核整块恢复 `saved_tf`，`a0` 不再被 syscall 出口覆盖。
+- 构建清理：删除 `-I/usr/lib/picolibc/...`、`<stdlib.h>`、`<unistd.h>`，
+  只保留 GCC 自带 freestanding 头文件；`trap.h` 去掉对 `defs.h` 的反向依赖，
+  避免 `process.h` 里内嵌 `struct trapframe` 时出现循环包含。
+
+### 实测（QEMU virt + RustSBI）
+
+```
+[proc] getpid -> 1, getppid -> 0
+[proc] child: fork() = 0, getpid() = 2, getppid() = 1
+[proc] waitpid(2) -> 2, status=0x2a00 exit=42
+[kill] target=3, kill(SIGTERM) -> 0
+[kill] waitpid -> 3, status=0xf
+[sig] handler running, sig=10
+[sig] back from handler, sig_seen=10
+[sig] child waitpid -> 4, status=0x1e00 exit=30
+[loop] fork/wait x40 done (i=40)
+--- All tests finished! ---
+```
+
+- 40 次 `fork/wait` 远超 16 个进程槽位，全部成功，说明槽位和用户栈都在回收。
+- 全量回归无 `Exception`。
+
+### 已知限制
+
+- 信号只保存一个 handler，没有 signal mask、嵌套信号、`SA_RESTART`；
+  handler 必须正常 return（走 trampoline）。
+- `wait4` 的 rusage 未填；`pid<-1`（进程组）按“任意子进程”处理。
+- 无页表，fork 出的进程仍共享 text/data/brk heap；fd 表仍是全局的。
+- 孤儿进程过继给 idle 后不会被回收，特殊测例可能积累僵尸。
+
+## 十一、能力域自评（待与评测口径核对）
+
+| 能力域 | 现状 | 自评 |
+|---|---|---|
+| 文件系统 | 内存 FS，open/read/write/close/getdents 正常/错误路径 | 2（完整） |
+| 进程管理 | fork/exit/wait4/kill/getpid/getppid + 僵尸回收 | 1（基础） |
+| 内存管理 | brk/mmap 匿名映射，无页表/COW | 1 |
+| 双架构 | 本仓库历史中没有任何 LoongArch 代码 | 0（未启动） |
+
+> LoongArch 不是“同步 C 文件”就能补的：需要先有可启动的 LA trap/SBI 底座。
+> 当前 `git log` 的提交信息虽写了“双架构”，但 01–06 目录和所有历史树里
+> 都没有 la 代码。
+
+## 十二、初赛提交口径适配（2026-12-03）
+
+按官方提交说明做的硬性适配，详见根目录 `SUBMISSION.md`：
+
+- 根 `Makefile` 的 `make all` 现在产出 `kernel-rv` 和 `kernel-la`；
+  无 `la/` 时生成占位 `kernel-la`，避免拖累 RV。
+- 本地运行改为评测同款 `-bios default`（QEMU 自带 OpenSBI），
+  不再依赖仓库内的 RustSBI 固件二进制。
+- SBI 控制台优先 DBCN、关机优先 SRST，老固件自动回退 legacy；
+  解决新 QEMU/OpenSBI 可能不支持 legacy 调用的风险。
+- 自测结束后主动 `shutdown()`，避免评测机等待超时。
+- 已从 git 索引移除 5 个 RustSBI 固件和所有 `*/out/` 构建产物，
+  并加入 `.gitignore`，满足“不提交二进制”的要求。
+
+**仍未实现**：virtio-blk、EXT4 只读解析、ELF loader、Sv39 页表、
+`xxxx_testcode.sh` 调度器、OS COMP TEST GROUP 标记、LoongArch 底座。
+在这些补齐之前，官方磁盘上的测试点无法运行，得分仍为 0。

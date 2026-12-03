@@ -1,3 +1,10 @@
 .vscode/
-./*/vscode
-./*/out/
+*/vscode/
+*/out/
+*/lib/rustsbi-qemu/
+
+# 评测产物（由根 Makefile 生成）
+/kernel-rv
+/kernel-la
+/kernel.elf
+/kernel.bin

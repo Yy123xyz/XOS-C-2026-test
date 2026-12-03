@@ -27,7 +27,12 @@ static inline int64 syscall_user_new(int num, ...)
     register uint64 a5 asm("a5") = a[5];
     register uint64 a7 asm("a7") = (uint64)num;
 
-    asm volatile("ecall"
+    /*
+     * 内核任务跑 S-mode，ecall 会被 OpenSBI 当作 SBI 调用。
+     * 用 4 字节 ebreak（0x00100073）陷入 S-mode 自己的 trap handler。
+     * 真正的 U-mode 测试 ELF 仍使用 ecall（cause=8）。
+     */
+    asm volatile(".word 0x00100073"
                  : "+r"(a0)
                  : "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5), "r"(a7)
                  : "memory");
@@ -48,6 +53,15 @@ int user_sys_putchar(int c)
     return (int)syscall_user_new(SYSCALL_PutChar,
                                  (uint64)c, (uint64)0, (uint64)0,
                                  (uint64)0, (uint64)0, (uint64)0);
+}
+
+void user_sys_shutdown(void)
+{
+    syscall_user_new(SYSCALL_Shutdown,
+                     (uint64)0, (uint64)0, (uint64)0,
+                     (uint64)0, (uint64)0, (uint64)0);
+    while (1)
+        ;
 }
 
 int user_sys_openat(int dirfd, const char *path, int flags, int mode)
@@ -122,6 +136,60 @@ int64 user_sys_mmap(void *addr, uint64 length, int prot, int flags,
                             (uint64)addr, length, (uint64)(int64)prot,
                             (uint64)(int64)flags, (uint64)(int64)fd,
                             (uint64)offset);
+}
+
+int user_sys_getppid(void)
+{
+    return (int)syscall_user_new(SYSCALL_getppid,
+                                 (uint64)0, (uint64)0, (uint64)0,
+                                 (uint64)0, (uint64)0, (uint64)0);
+}
+
+void user_sys_exit(int status)
+{
+    syscall_user_new(SYSCALL_exit,
+                     (uint64)(int64)status, (uint64)0, (uint64)0,
+                     (uint64)0, (uint64)0, (uint64)0);
+    while (1)
+        ;
+}
+
+int user_sys_waitpid(int pid, int *status, int options)
+{
+    return (int)syscall_user_new(SYSCALL_wait4,
+                                 (uint64)(int64)pid, (uint64)status,
+                                 (uint64)(int64)options, (uint64)0,
+                                 (uint64)0, (uint64)0);
+}
+
+int user_sys_kill(int pid, int sig)
+{
+    return (int)syscall_user_new(SYSCALL_kill,
+                                 (uint64)(int64)pid, (uint64)(int64)sig,
+                                 (uint64)0, (uint64)0,
+                                 (uint64)0, (uint64)0);
+}
+
+struct user_sigaction {
+    void (*handler)(int);
+    uint64 flags;
+    void (*restorer)(void);
+    uint64 mask;
+};
+
+int user_sys_signal(int sig, void (*handler)(int))
+{
+    struct user_sigaction sa;
+
+    sa.handler = handler;
+    sa.flags = 0;
+    sa.restorer = 0;
+    sa.mask = 0;
+
+    return (int)syscall_user_new(SYSCALL_rt_sigaction,
+                                 (uint64)(int64)sig, (uint64)&sa,
+                                 (uint64)0, (uint64)sizeof(sa.mask),
+                                 (uint64)0, (uint64)0);
 }
 
 void user_print_char(char c)
