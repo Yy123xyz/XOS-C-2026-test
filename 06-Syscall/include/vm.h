@@ -18,8 +18,14 @@ void vm_init(void);
 /* 把 va 映射到 pa，flags 用 PTE_R/W/X/U 等；成功 0，失败 -1 */
 int vm_map_page(uint64 va, uint64 pa, uint64 flags);
 
+/* 解除 va 的映射；成功 0，未映射 -1 */
+int vm_unmap_page(uint64 va);
+
 /* 从用户页池分配 n 个连续物理页，返回物理地址；失败 0 */
 uint64 vm_alloc_user_pages(int npages);
+
+/* 从用户页池分配 1 页（已清零），返回物理地址；失败 0 */
+uint64 vm_alloc_user_page(void);
 
 /* 重置用户页池（运行下一个测试点前调用） */
 void vm_reset_user(void);

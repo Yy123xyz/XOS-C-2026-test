@@ -2,6 +2,7 @@
 #define PROCESS_H
 
 #include "trap.h"
+#include "fs.h"
 // 定义每个进程的状态
 typedef enum {
     PROC_FREE,      /* 空槽位，可分配给新进程 */
@@ -68,6 +69,13 @@ typedef struct pcb_s {
     uint64 brk_base;
     uint64 brk_cur;
     uint64 brk_limit;
+    uint64 brk_mapped;           /* 已经建好页映射的堆尾（VA） */
+
+    /* 匿名 mmap 的 bump 指针（VA） */
+    uint64 mmap_top;
+
+    /* 本进程的打开文件表（fork 时复制，退出时关闭） */
+    fs_fd fds[FS_MAX_FDS];
 } pcb_t;
 
 typedef uint64 (*proc_func_t)(void*);

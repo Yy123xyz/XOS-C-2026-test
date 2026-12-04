@@ -12,6 +12,7 @@
 #define ET_DYN 3
 #define EM_RISCV 243
 #define PT_LOAD 1
+#define PT_INTERP 3
 
 #define PF_X 1
 #define PF_W 2
@@ -20,8 +21,29 @@
 #define MAX_PHDRS 32
 #define PHDR_SIZE 56
 #define USER_STACK_VA 0x3f000000UL
-#define USER_STACK_PAGES 4
+#define USER_STACK_PAGES 256         /* 1MB，给 libc / 测试程序留余量 */
 #define USER_VA_LIMIT 0x40000000UL
+#define PHDR_VA 0x00800000UL         /* 程序头副本的固定用户地址 */
+
+/* auxv tag，数值与 Linux 一致 */
+#define AT_NULL   0
+#define AT_PHDR   3
+#define AT_PHENT  4
+#define AT_PHNUM  5
+#define AT_PAGESZ 6
+#define AT_BASE   7
+#define AT_FLAGS  8
+#define AT_ENTRY  9
+#define AT_UID    11
+#define AT_EUID   12
+#define AT_GID    13
+#define AT_EGID   14
+#define AT_HWCAP  16
+#define AT_CLKTCK 17
+#define AT_SECURE 23
+#define AT_RANDOM 25
+#define AT_HWCAP2 26
+#define AT_EXECFN 31
 
 static uint16 le16(const uint8 *p)
 {
@@ -39,7 +61,106 @@ static uint64 le64(const uint8 *p)
     return (uint64)le32(p) | ((uint64)le32(p + 4) << 32);
 }
 
-int elf_load_from_ext4(const char *path, uint64 *entry, uint64 *sp)
+/*
+ * 构造 Linux/RISC-V 的初始用户栈：
+ *   argc, argv[0..argc-1], NULL, envp NULL, auxv..., 字符串
+ * 真实的 libc（glibc/musl）启动时会读 argv 和 auxv，
+ * 只放 argc=0/AT_NULL 会让它们在 _start 阶段就崩溃。
+ */
+static void build_initial_stack(uint64 stk_pa, uint64 top_va,
+                                char **argv, int argc,
+                                uint64 entry, uint64 phdr_va,
+                                uint16 phnum, uint64 *sp_out)
+{
+    uint8 *stk = (uint8 *)(uintptr)stk_pa;
+    uint64 top_off = (uint64)USER_STACK_PAGES * PGSIZE;
+    uint64 off = top_off;
+    uint64 argv_va[MAX_PHDRS];
+    uint64 random_va, execfn_va;
+    uint64 words;
+    uint64 *p;
+
+    if (argc <= 0 || argv == 0) {
+        argv = 0;
+        argc = 0;
+    }
+    if (argc > MAX_PHDRS)
+        argc = MAX_PHDRS;
+
+    /* AT_RANDOM：16 字节随机数（这里用固定值，够 libc 初始化 canary） */
+    off -= 16;
+    for (int i = 0; i < 16; i++)
+        stk[off + i] = (uint8)(0x41 + i * 7);
+    random_va = top_va - (top_off - off);
+
+    /* argv 字符串放在栈顶附近，从后往前拷贝 */
+    for (int i = argc - 1; i >= 0; i--) {
+        int len = (int)strlen(argv[i]) + 1;
+
+        off -= (uint64)len;
+        memcpy(stk + off, argv[i], (uint64)len);
+        argv_va[i] = top_va - (top_off - off);
+    }
+    execfn_va = (argc > 0) ? argv_va[0] : 0;
+
+    /* 指针区域 16 字节对齐 */
+    off &= ~(uint64)15;
+
+    {
+        static const uint64 auxv[] = {
+            AT_PHDR,   0,       /* 下面填 */
+            AT_PHENT,  PHDR_SIZE,
+            AT_PHNUM,  0,       /* 下面填 */
+            AT_PAGESZ, 4096,
+            AT_BASE,   0,
+            AT_FLAGS,  0,
+            AT_ENTRY,  0,       /* 下面填 */
+            AT_UID,    0,
+            AT_EUID,   0,
+            AT_GID,    0,
+            AT_EGID,   0,
+            AT_HWCAP,  0,
+            AT_CLKTCK, 100,
+            AT_SECURE, 0,
+            AT_RANDOM, 0,       /* 下面填 */
+            AT_HWCAP2, 0,
+            AT_EXECFN, 0,       /* 下面填 */
+            AT_NULL,   0,
+        };
+        uint64 naux = sizeof(auxv) / sizeof(auxv[0]);
+
+        words = 1 + (uint64)argc + 1 /* argv NULL */ + 1 /* envp NULL */ +
+                naux;
+        off = (off - words * 8) & ~(uint64)15;
+
+        p = (uint64 *)(stk + off);
+        *p++ = (uint64)argc;
+        for (int i = 0; i < argc; i++)
+            *p++ = argv_va[i];
+        *p++ = 0;   /* argv NULL */
+        *p++ = 0;   /* envp NULL */
+        for (uint64 i = 0; i < naux; i += 2) {
+            *p++ = auxv[i];
+            if (auxv[i] == AT_PHDR)
+                *p++ = phdr_va;
+            else if (auxv[i] == AT_PHNUM)
+                *p++ = (uint64)phnum;
+            else if (auxv[i] == AT_ENTRY)
+                *p++ = entry;
+            else if (auxv[i] == AT_RANDOM)
+                *p++ = random_va;
+            else if (auxv[i] == AT_EXECFN)
+                *p++ = execfn_va;
+            else
+                *p++ = auxv[i + 1];
+        }
+    }
+
+    *sp_out = top_va - (top_off - off);
+}
+
+int elf_load_from_ext4(const char *path, char **argv, int argc,
+                       uint64 *entry, uint64 *sp)
 {
     uint32 ino;
     uint8 type;
@@ -49,6 +170,8 @@ int elf_load_from_ext4(const char *path, uint64 *entry, uint64 *sp)
     uint16 e_type, e_machine, e_phentsize, e_phnum;
     uint64 e_entry, e_phoff;
     uint64 base = 0;
+    uint64 phdr_va = 0;
+    int dynamic = 0;
 
     if (!entry || !sp)
         return -1;
@@ -102,6 +225,8 @@ int elf_load_from_ext4(const char *path, uint64 *entry, uint64 *sp)
         int npages;
         uint64 pa;
 
+        if (p_type == PT_INTERP)
+            dynamic = 1;
         if (p_type != PT_LOAD || p_memsz == 0)
             continue;
 
@@ -137,37 +262,61 @@ int elf_load_from_ext4(const char *path, uint64 *entry, uint64 *sp)
                           (uint32)p_filesz) != (int)p_filesz)
                 return -1;
         }
+
+        /* 程序头正好落在这个 PT_LOAD 内时，可以直接拿它的用户地址 */
+        if (e_phoff >= p_offset &&
+            e_phoff + (uint64)e_phnum * PHDR_SIZE <= p_offset + p_filesz)
+            phdr_va = base + le64(ph + 16) + (e_phoff - p_offset);
+    }
+
+    if (dynamic) {
+        /*
+         * 动态链接需要先加载 PT_INTERP（ld-linux / ld-musl）并支持
+         * 文件映射。当前还没有实现，明确报出来，避免静默跑飞。
+         */
+        printf("elf: %s is dynamically linked (PT_INTERP unsupported)\n",
+               path);
+        return -2;
+    }
+
+    /*
+     * 没有 PT_PHDR/未被 PT_LOAD 覆盖时，把程序头复制到一个固定的
+     * 用户页，供 libc 通过 AT_PHDR 查找 PT_TLS 等信息。
+     */
+    if (phdr_va == 0) {
+        uint64 pa = vm_alloc_user_page();
+
+        if (!pa)
+            return -1;
+        if (vm_map_page(PHDR_VA, pa,
+                        PTE_U | PTE_R | PTE_A | PTE_D) != 0)
+            return -1;
+        memset((void *)(uintptr)pa, 0, PGSIZE);
+        memcpy((void *)(uintptr)pa, phdrs,
+               (uint64)e_phnum * PHDR_SIZE);
+        phdr_va = PHDR_VA;
     }
 
     /* 用户栈 */
     {
         uint64 stk_pa = vm_alloc_user_pages(USER_STACK_PAGES);
-        uint64 top_va = USER_STACK_VA + (uint64)USER_STACK_PAGES * 4096;
-        uint64 top_pa;
-        uint64 *init_sp;
+        uint64 top_va = USER_STACK_VA + (uint64)USER_STACK_PAGES * PGSIZE;
 
         if (!stk_pa)
             return -1;
 
         for (int j = 0; j < USER_STACK_PAGES; j++) {
-            if (vm_map_page(USER_STACK_VA + (uint64)j * 4096,
-                            stk_pa + (uint64)j * 4096,
+            if (vm_map_page(USER_STACK_VA + (uint64)j * PGSIZE,
+                            stk_pa + (uint64)j * PGSIZE,
                             PTE_U | PTE_R | PTE_W | PTE_A | PTE_D) != 0)
                 return -1;
         }
 
-        /*
-         * 在栈顶放一个最小的初始栈：argc=0, argv[0]=NULL,
-         * envp[0]=NULL, auxv AT_NULL。freestanding 程序可直接忽略。
-         */
-        top_pa = stk_pa + (uint64)USER_STACK_PAGES * 4096;
-        init_sp = (uint64 *)(uintptr)(top_pa - 64);
-        memset(init_sp, 0, 64);
-
-        *sp = top_va - 64;
+        build_initial_stack(stk_pa, top_va, argv, argc,
+                            e_entry + base, phdr_va, e_phnum, sp);
     }
 
     *entry = e_entry + base;
-    printf("elf: %s entry=%p sp=%p\n", path, *entry, *sp);
+    printf("elf: %s entry=%p sp=%p argc=%d\n", path, *entry, *sp, argc);
     return 0;
 }

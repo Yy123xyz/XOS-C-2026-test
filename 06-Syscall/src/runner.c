@@ -8,11 +8,17 @@
 
 #define MAX_SCRIPTS 8
 #define SCRIPT_NAME_MAX 64
-#define SCRIPT_BUF_SIZE (16 * 1024)
+#define SCRIPT_BUF_SIZE (64 * 1024)
+
+#define MAX_ARGS 24
+#define ARG_MAX 192
 
 static char scripts[MAX_SCRIPTS][SCRIPT_NAME_MAX];
 static int nscripts;
 static uint8 script_buf[SCRIPT_BUF_SIZE];
+
+/* 脚本里的虚拟 cwd："" 表示根目录，否则是相对根目录的前缀 */
+static char script_cwd[SCRIPT_NAME_MAX];
 
 static void copy_bounded(char *dst, const char *src, int max)
 {
@@ -30,8 +36,9 @@ static int collect_script(const char *name, uint32 ino, uint8 type, void *arg)
 
     (void)ino;
     (void)arg;
+    (void)type;
 
-    if (type != EXT4_FT_REG_FILE || len <= 12)
+    if (len <= 12)
         return 0;
     if (strcmp(name + len - 12, "_testcode.sh") != 0)
         return 0;
@@ -68,15 +75,89 @@ static int file_is_elf(const char *path)
     return hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F';
 }
 
-static int run_one(const char *path)
+static int path_join(char *out, int max, const char *cwd, const char *name)
+{
+    int n = 0;
+
+    while (*name == '/')
+        name++;
+
+    if (cwd[0]) {
+        while (cwd[n] && n < max - 1) {
+            out[n] = cwd[n];
+            n++;
+        }
+        if (n < max - 1)
+            out[n++] = '/';
+    }
+    while (*name && n < max - 1)
+        out[n++] = *name++;
+    out[n] = 0;
+    return n;
+}
+
+/* 把脚本里的相对路径解析成相对 ext4 根目录的路径 */
+static void resolve_path(char *out, int max, const char *name)
+{
+    const char *p = name;
+
+    if (*p == '/') {
+        while (*p == '/')
+            p++;
+        copy_bounded(out, p, max);
+        return;
+    }
+    while (p[0] == '.' && p[1] == '/')
+        p += 2;
+    path_join(out, max, script_cwd, p);
+}
+
+static void script_chdir(const char *dir)
+{
+    char tmp[SCRIPT_NAME_MAX];
+    int n;
+
+    if (dir[0] == '/') {
+        copy_bounded(script_cwd, dir + 1, SCRIPT_NAME_MAX);
+        return;
+    }
+    if (strcmp(dir, ".") == 0)
+        return;
+    if (strcmp(dir, "..") == 0) {
+        n = (int)strlen(script_cwd);
+        while (n > 0 && script_cwd[n - 1] != '/')
+            n--;
+        if (n > 0)
+            n--;
+        script_cwd[n] = 0;
+        return;
+    }
+
+    n = (int)strlen(script_cwd);
+    if (n == 0)
+        copy_bounded(script_cwd, dir, SCRIPT_NAME_MAX);
+    else {
+        tmp[0] = 0;
+        copy_bounded(tmp, script_cwd, SCRIPT_NAME_MAX);
+        if (n + 1 + (int)strlen(dir) < SCRIPT_NAME_MAX) {
+            script_cwd[n] = '/';
+            copy_bounded(script_cwd + n + 1, dir,
+                         SCRIPT_NAME_MAX - n - 1);
+        }
+    }
+}
+
+static int run_one(const char *path, char **argv, int argc)
 {
     uint64 entry = 0, sp = 0;
     int pid, status = 0, w;
+    int r;
 
     printf("\n--- RUN %s ---\n", path);
 
-    if (elf_load_from_ext4(path, &entry, &sp) != 0) {
-        printf("runner: elf load failed: %s\n", path);
+    r = elf_load_from_ext4(path, argv, argc, &entry, &sp);
+    if (r != 0) {
+        printf("runner: elf load failed: %s (%d)\n", path, r);
         return -1;
     }
 
@@ -100,15 +181,135 @@ static int is_space(char c)
     return c == ' ' || c == '\t' || c == '\r';
 }
 
-static int is_sep(char c)
+static int is_quote(char c)
 {
-    return c == ';' || c == '|' || c == '&' || c == '>' || c == '<' ||
-           c == '(' || c == ')';
+    return c == '"' || c == '\'';
 }
 
-static int starts_with(const char *s, const char *prefix)
+/*
+ * 执行脚本中的一行。
+ *
+ * 目前实现的是测试脚本真正用到的子集：
+ *   - 按 ';' 拆分多条命令；
+ *   - 支持 cd（虚拟 cwd，路径最终相对 ext4 根目录解析）；
+ *   - 支持单/双引号参数；
+ *   - 忽略 echo/printf（输出标记由内核统一打印）；
+ *   - 找到第一个能解析为 EXT4 ELF 的 token，把它和后续参数一起
+ *     exec 成用户进程（argv[0] 是脚本里写的路径）。
+ * 重定向和管道暂未实现。
+ */
+static void run_line(char *line)
 {
-    return strncmp(s, prefix, strlen(prefix)) == 0;
+    char *seg = line;
+
+    while (seg && *seg) {
+        char *seg_end = seg;
+        char *s;
+        char *tokens[MAX_ARGS];
+        char argbuf[MAX_ARGS][ARG_MAX];
+        int ntok = 0;
+        int cmd_index = -1;
+        char path[ARG_MAX];
+
+        /* 按 ';' / '&&' / '||' 拆分命令 */
+        while (*seg_end && *seg_end != ';' && *seg_end != '&')
+            seg_end++;
+        if (*seg_end) {
+            char sep = *seg_end;
+
+            *seg_end = 0;
+            seg_end++;
+            if (sep == '&' && *seg_end == '&')
+                seg_end++;
+        } else {
+            seg_end = 0;   /* 最后一段 */
+        }
+
+        s = seg;
+        while (is_space(*s))
+            s++;
+        if (*s == 0 || *s == '#') {
+            seg = seg_end;
+            continue;
+        }
+
+        /* 切 token；遇到重定向/管道就停止收集参数 */
+        while (*s) {
+            int n = 0;
+            int quote = 0;
+
+            while (is_space(*s))
+                s++;
+            if (*s == 0)
+                break;
+            if (*s == '>' || *s == '<' || *s == '|' || *s == '&')
+                break;
+
+            if (is_quote(*s)) {
+                quote = *s++;
+                while (*s && *s != quote) {
+                    if (n < ARG_MAX - 1)
+                        argbuf[ntok][n++] = *s;
+                    s++;
+                }
+                if (*s == quote)
+                    s++;
+            } else {
+                while (*s && !is_space(*s) &&
+                       *s != '>' && *s != '<' && *s != '|' && *s != '&') {
+                    if (n < ARG_MAX - 1)
+                        argbuf[ntok][n++] = *s;
+                    s++;
+                }
+            }
+            argbuf[ntok][n] = 0;
+            tokens[ntok] = argbuf[ntok];
+            if (ntok < MAX_ARGS - 1)
+                ntok++;
+            if (ntok >= MAX_ARGS)
+                break;
+        }
+
+        if (ntok == 0) {
+            seg = seg_end;
+            continue;
+        }
+
+        /* 内建 cd */
+        if (strcmp(tokens[0], "cd") == 0) {
+            if (ntok > 1)
+                script_chdir(tokens[1]);
+            seg = seg_end;
+            continue;
+        }
+
+        /* 脚本自己的 echo/printf 不执行（标记由内核打印） */
+        if (strcmp(tokens[0], "echo") == 0 ||
+            strcmp(tokens[0], "printf") == 0) {
+            seg = seg_end;
+            continue;
+        }
+
+        /* 找到第一个真实存在的 ELF（允许前面有 env 赋值等前缀） */
+        for (int i = 0; i < ntok; i++) {
+            resolve_path(path, ARG_MAX, tokens[i]);
+            if (file_is_elf(path)) {
+                cmd_index = i;
+                break;
+            }
+        }
+
+        if (cmd_index >= 0) {
+            char *argv[MAX_ARGS];
+            int argc = 0;
+
+            for (int i = cmd_index; i < ntok; i++)
+                argv[argc++] = tokens[i];
+            run_one(path, argv, argc);
+        }
+
+        seg = seg_end;
+    }
 }
 
 static void run_script(const char *script)
@@ -121,59 +322,18 @@ static void run_script(const char *script)
         return;
     }
     script_buf[len] = 0;
+    script_cwd[0] = 0;
     p = (char *)script_buf;
 
     while (*p) {
         char *line = p;
-        char *s;
 
         while (*p && *p != '\n')
             p++;
         if (*p)
             *p++ = 0;
 
-        s = line;
-        while (is_space(*s))
-            s++;
-        if (*s == 0 || *s == '#')
-            continue;
-
-        /* echo/printf 行只用于脚本输出，不当作命令扫描 */
-        if (starts_with(s, "echo") || starts_with(s, "printf"))
-            continue;
-
-        /*
-         * 把整行按 shell 分隔符切成 token，找到第一个能解析为
-         * EXT4 普通文件且带 ELF magic 的 token，运行它。
-         */
-        while (*s) {
-            char tok[160];
-            int ti = 0;
-            char *path;
-
-            while (is_space(*s) || is_sep(*s))
-                s++;
-            if (!*s)
-                break;
-
-            while (*s && !is_space(*s) && !is_sep(*s)) {
-                if (*s != '"' && *s != '\'' && ti < (int)sizeof(tok) - 1)
-                    tok[ti++] = *s;
-                s++;
-            }
-            tok[ti] = 0;
-
-            path = tok;
-            if (path[0] == '.' && path[1] == '/')
-                path += 2;
-            if (*path == 0)
-                continue;
-
-            if (file_is_elf(path)) {
-                run_one(path);
-                break;
-            }
-        }
+        run_line(line);
     }
 }
 
@@ -186,7 +346,10 @@ void run_tests_from_disk(void)
         }
         if (nscripts == 0) {
             /* 没有 *_testcode.sh，但根目录有 test.elf：直接跑它 */
-            run_one("test.elf");
+            char *argv[1];
+
+            argv[0] = (char *)"test.elf";
+            run_one("test.elf", argv, 1);
             return;
         }
     }

@@ -44,51 +44,44 @@ qemu-system-riscv64 -machine virt -kernel kernel-rv -m 1G \
 | 第三方工具/库以源码提交，不提交二进制 | ✅ | 已从 git 索引移除 5 个 RustSBI 固件和所有 `*/out/` 构建产物；改用 `-bios default` |
 | 隐藏目录过滤后仍可构建 | ✅ | 构建不依赖 `.cargo` 等隐藏目录 |
 | 可选生成 `disk.img` | — | 当前不生成，也不需要辅助磁盘 |
-| 启动后扫描 EXT4 磁盘 | ❌ | 没有 virtio-blk 驱动，也没有 EXT4 解析 |
-| 依次运行 `xxxx_testcode.sh` 测试点 | ❌ | 没有脚本解析器和测试调度器 |
-| 加载并运行磁盘上的 ELF 测试程序 | ❌ | 没有 ELF loader；没有 Sv39 页表，用户程序无法映射到低地址 VA |
-| 输出 `##### OS COMP TEST GROUP ... #####` 标记 | ❌ | 没有测试运行器 |
-| 所有测试点结束后关机 | ⚠️ | 自测结束后会关机；官方测试点尚未接入 |
-| 避免评测超时 | ⚠️ | 已主动关机；磁盘/测试运行部分未实现 |
+| 启动后扫描 EXT4 磁盘 | ✅ | virtio-blk 同时支持 **virtio-mmio 和 virtio-pci**（`if=virtio` 在 QEMU virt 上是 PCI），EXT4 只读解析可用 |
+| 依次运行 `xxxx_testcode.sh` 测试点 | ✅ | runner 扫描根目录脚本，支持 `cd`、`;`/`&&`、引号参数，按行运行 ELF |
+| 加载并运行磁盘上的 ELF 测试程序 | ✅/⚠️ | 静态 ELF（ET_EXEC/ET_DYN）可加载并进入 U-mode；动态 ELF（PT_INTERP）暂不支持 |
+| 输出 `##### OS COMP TEST GROUP ... #####` 标记 | ✅ | 每组脚本前后输出 START/END |
+| 所有测试点结束后关机 | ✅ | 全部脚本跑完后 SBI SRST / legacy shutdown |
+| 避免评测超时 | ✅ | 已主动关机；磁盘探测失败时回退自测也会关机 |
 
-## 3. 剩余硬缺口（按优先级）
+## 3. 剩余硬缺口（按优先级，2026-12-04 更新）
 
-### P0：让官方测试点能跑起来
+### 已完成（上一版列出的 P0 1–5 项）
 
-1. **virtio-mmio block 驱动**
-   - 探测 MMIO 窗口（QEMU virt 从 `0x10001000` 开始）
-   - 现代 virtio 1.0：status/feature/queue 协商、split virtqueue、
-     `QueueNotify`、轮询 used ring
-   - `virtio_blk_read(sector, buf)` / `virtio_blk_write(...)`
+- virtio-mmio + **virtio-pci** block 驱动（`if=virtio` 挂盘也能识别）
+- EXT4 只读解析（superblock / group descriptor / inode / extent / 目录项）
+- Sv39 页表 + ELF64 `PT_LOAD` 加载 + 用户栈 + `sret` 进 U-mode
+- `*_testcode.sh` 调度器、`cd`/`;`/`&&`/引号参数、GROUP START/END 标记、结束关机
+- 系统调用：openat/read/write/close/getdents64、getpid/getppid、brk/mmap/munmap、
+  fork/clone、exit/wait4/kill/信号、chdir/getcwd/mkdirat/unlinkat、lseek/dup/dup3/
+  fcntl/pipe2/fstat/newfstatat、uname/gettimeofday/clock_gettime/nanosleep/times、
+  execve、mount/umount2、libc 启动辅助调用等
+- 用户堆/mmap 改为真正映射进用户页表（旧实现返回内核物理地址，U-mode 写入会 fault）
+- 初始栈带 argc/argv/envp/auxv（libc 启动必需）
+- fd 表改为每进程独立，fork 复制、exit 关闭
 
-2. **EXT4 只读解析**
-   - superblock（偏移 1024）、block size、inode size
-   - block group descriptor、inode table
-   - extent tree（`ext4_extent_header/idx/leaf`）
-   - 目录项（`ext4_dir_entry_2`）遍历
-   - 路径解析：至少能读 `/xxxx_testcode.sh` 和测试 ELF
+### P0：继续提分
 
-3. **ELF64 加载 + 页表**
-   - Sv39 三级页表，用户 VA → 物理页映射
-   - 解析 `PT_LOAD`，按 `p_vaddr/p_memsz/p_filesz` 复制并清零 BSS
-   - 建立用户栈、设置 `sepc/sp/sstatus`，`sret` 进 U-mode
-   - 当前内核 `satp=0`，必须补这一层，测试 ELF 才能运行
+1. **动态链接（最大缺口）**
+   - basic 的 glibc 版本是 `PT_INTERP` 动态 ELF；当前 loader 明确返回 `-2`
+   - 需要：加载 ld-linux / ld-musl、设置 AT_BASE、支持文件-backed `mmap`、
+     让 `open/read` 能读 EXT4 磁盘上的 `libc.so.6` / ld.so
 
-4. **脚本 / 测试调度器**
-   - 扫描根目录 `*_testcode.sh`
-   - 按脚本顺序串行执行测试 ELF
-   - 每个测试点前后输出：
-     ```
-     ##### OS COMP TEST GROUP START basic #####
-     ##### OS COMP TEST GROUP END basic #####
-     ```
-   - 全部结束后调用 SBI shutdown
+2. **把文件系统接到 EXT4**
+   - 目前 `open/read/write` 走内存 FS，测例可以自包含，但 busybox/lua
+     需要读取磁盘上的命令文件、脚本数据
+   - 方案：EXT4 只读层 + 内存可写 overlay（新建文件落在内存，读优先 overlay）
 
-5. **补齐测试需要的 syscall**
-   - 已有：open/read/write/close/getdents、getpid/getppid、brk/mmap、
-     fork、exit/exit_group、wait4、kill、rt_sigaction/rt_sigreturn
-   - 可能还需要：`uname`、`clock_gettime`、`gettimeofday`、`nanosleep`、
-     `fstat`、`lseek`、`execve`、`clone` 参数语义、`tgkill` 等
+3. **runner 的 shell 子集**
+   - 重定向 `>`/`>>`/`<`、管道 `|`、`for` 循环尚未实现
+   - busybox 测试脚本依赖这些语法
 
 ### P1：LoongArch
 
@@ -106,7 +99,13 @@ qemu-system-riscv64 -machine virt -kernel kernel-rv -m 1G \
 
 ## 4. 结论
 
-当前提交可以**稳定编译、启动、跑完自测并关机**，但**还不能执行官方
-磁盘上的测试点**。在补齐 virtio-blk + EXT4 + ELF loader + 页表 +
-测试调度器之前，官方测例得分为 0；进程/信号 syscall 的完善只有在
-测试程序能加载之后才会转化为分数。
+当前提交可以**稳定编译、启动、识别 virtio-mmio/virtio-pci 测试盘、
+从 EXT4 加载静态 ELF、以 U-mode 运行脚本测例并关机**。
+
+12-04 首测 0 分的原因是评测机 `if=virtio` 挂盘（PCI）而旧驱动只扫
+virtio-mmio，导致磁盘不可见、内核回退自测、没有任何官方测例输出；
+该问题已修复。
+
+下一步的主要得分点是**动态链接**（glibc 测例）和**EXT4 文件系统接入**
+（busybox/lua），以及 LoongArch 底座。静态 musl 测例在当前实现下
+已具备运行条件。

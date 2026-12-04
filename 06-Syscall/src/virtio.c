@@ -2,14 +2,20 @@
 #include "print.h"
 
 /*
- * QEMU virt: 8 个 virtio-mmio 槽位，从 0x10001000 开始，步长 0x1000。
+ * 极简 virtio-blk 驱动，支持两种传输层：
  *
- * 同时支持：
- *   - version 2：现代 virtio 1.0，desc/avail/used 地址分别写入；
- *   - version 1：legacy virtio-mmio，整块 vring 连续放置，写 QueuePFN。
+ *   1. virtio-mmio：QEMU virt 的 8 个槽位（0x10001000 起）。
+ *      - 评测/本地若用 `-device virtio-blk-device,drive=x0` 会走这里；
+ *      - 同时兼容 legacy（version 1）和现代（version 2）。
  *
- * QEMU 的 virtio-mmio 默认可能暴露 legacy（本机 6.2 就是），
- * 评测机 9.2 的命令没有 force-legacy=false，所以两种都要能跑。
+ *   2. virtio-pci：`-drive if=virtio` 在 QEMU virt 上实际创建的是
+ *      virtio-blk-pci（00:01.0，1af4:1001，transitional）。
+ *      旧版驱动只扫 MMIO，遇到这种挂法会报 “no block device”，
+ *      整个磁盘测例链路直接失效。这里通过 PCIe ECAM 枚举设备、
+ *      自己给 BAR4 分配 MMIO 地址，再用现代 virtio-pci capability
+ *      访问 common/notify/device 配置区。
+ *
+ * 单请求轮询模式，够用来读官方 EXT4 镜像。
  */
 
 #define VIRTIO_MMIO_BASE    0x10001000UL
@@ -73,6 +79,45 @@
 #define QUEUE_SIZE 8
 #define VQ_MEM_SIZE 8192
 
+/* ---- PCIe ECAM（QEMU virt） ---- */
+#define PCI_ECAM_BASE   0x30000000UL
+#define PCI_MMIO_BASE   0x40000000UL
+#define PCI_MMIO_SIZE   0x00200000UL    /* 只映射前 2MB，BAR 分配在范围内 */
+
+#define PCI_VENDOR_ID   0x00
+#define PCI_DEVICE_ID   0x02
+#define PCI_COMMAND     0x04
+#define PCI_STATUS      0x06
+#define PCI_REVISION    0x08
+#define PCI_HEADER_TYPE 0x0e
+#define PCI_BAR0        0x10
+#define PCI_CAP_PTR     0x34
+
+#define PCI_CMD_MEMORY_SPACE 0x0002
+#define PCI_CMD_BUS_MASTER   0x0004
+
+#define PCI_CAP_ID_VENDOR   0x09
+
+/* virtio-pci capability cfg_type */
+#define VIRTIO_PCI_CAP_COMMON_CFG 1
+#define VIRTIO_PCI_CAP_NOTIFY_CFG 2
+#define VIRTIO_PCI_CAP_ISR_CFG    3
+#define VIRTIO_PCI_CAP_DEVICE_CFG 4
+
+/* virtio_pci_common_cfg 偏移 */
+#define VPCI_DEV_FEATURE_SEL   0x00
+#define VPCI_DEV_FEATURE       0x04
+#define VPCI_DRV_FEATURE_SEL   0x08
+#define VPCI_DRV_FEATURE       0x0c
+#define VPCI_DEVICE_STATUS     0x14
+#define VPCI_QUEUE_SEL         0x16
+#define VPCI_QUEUE_SIZE        0x18
+#define VPCI_QUEUE_ENABLE      0x1c
+#define VPCI_QUEUE_NOTIFY_OFF  0x1e
+#define VPCI_QUEUE_DESC        0x20
+#define VPCI_QUEUE_DRIVER      0x28
+#define VPCI_QUEUE_DEVICE      0x30
+
 struct vring_desc {
     uint64 addr;
     uint32 len;
@@ -105,11 +150,29 @@ struct virtio_blk_req {
     uint64 sector;
 } __attribute__((packed));
 
+enum {
+    TRANSPORT_NONE = 0,
+    TRANSPORT_MMIO,
+    TRANSPORT_PCI,
+};
+
+static int transport;
+
+/* MMIO transport */
 static volatile uint8 *mmio_base;
+static uint32 device_version;
+
+/* PCI transport */
+static uint8 pci_bus, pci_dev, pci_func;
+static volatile uint8 *pci_common;
+static volatile uint8 *pci_notify;
+static volatile uint8 *pci_device_cfg;
+static uint32 pci_notify_mul;
+
+/* 共用状态 */
 static uint64 blk_capacity;
 static uint16 queue_size;
 static uint16 last_used;
-static uint32 device_version;
 static int blk_ready;
 
 /*
@@ -117,7 +180,6 @@ static int blk_ready;
  *   desc 在偏移 0；
  *   avail 紧跟 desc；
  *   used 放在下一个 4K 页（legacy 的 QueueAlign 要求）。
- * 8192 字节对 QUEUE_SIZE=8 足够。
  */
 static uint8 vq_mem[VQ_MEM_SIZE] __attribute__((aligned(4096)));
 static struct vring_desc *desc;
@@ -126,6 +188,8 @@ static struct vring_used *used;
 
 static struct virtio_blk_req blk_req;
 static volatile uint8 blk_status;
+
+/* ---------------- 通用 MMIO 读写 ---------------- */
 
 static uint32 mmio_read32(uint32 off)
 {
@@ -144,12 +208,270 @@ static void mmio_write64(uint32 off, uint64 val)
     mmio_write32(off + 4, (uint32)(val >> 32));
 }
 
-static void set_status(uint32 status)
+/* ---------------- PCI 配置空间 ---------------- */
+
+static volatile uint8 *pci_ecam_addr(int bus, int dev, int func, int off)
 {
-    mmio_write32(VIRTIO_MMIO_STATUS, status);
+    return (volatile uint8 *)(PCI_ECAM_BASE +
+                              ((uint64)bus << 20) +
+                              ((uint64)dev << 15) +
+                              ((uint64)func << 12) + (uint64)off);
 }
 
-static int probe_device(void)
+static uint8 pci_cfg8(int bus, int dev, int func, int off)
+{
+    return *pci_ecam_addr(bus, dev, func, off);
+}
+
+static uint16 pci_cfg16(int bus, int dev, int func, int off)
+{
+    return (uint16)pci_cfg8(bus, dev, func, off) |
+           ((uint16)pci_cfg8(bus, dev, func, off + 1) << 8);
+}
+
+static uint32 pci_cfg32(int bus, int dev, int func, int off)
+{
+    return (uint32)pci_cfg8(bus, dev, func, off) |
+           ((uint32)pci_cfg8(bus, dev, func, off + 1) << 8) |
+           ((uint32)pci_cfg8(bus, dev, func, off + 2) << 16) |
+           ((uint32)pci_cfg8(bus, dev, func, off + 3) << 24);
+}
+
+static void pci_cfg_write16(int bus, int dev, int func, int off, uint16 v)
+{
+    *pci_ecam_addr(bus, dev, func, off) = (uint8)v;
+    *pci_ecam_addr(bus, dev, func, off + 1) = (uint8)(v >> 8);
+}
+
+static void pci_cfg_write32(int bus, int dev, int func, int off, uint32 v)
+{
+    *pci_ecam_addr(bus, dev, func, off) = (uint8)v;
+    *pci_ecam_addr(bus, dev, func, off + 1) = (uint8)(v >> 8);
+    *pci_ecam_addr(bus, dev, func, off + 2) = (uint8)(v >> 16);
+    *pci_ecam_addr(bus, dev, func, off + 3) = (uint8)(v >> 24);
+}
+
+static int pci_bar_size(int bus, int dev, int func, int bar_off, uint32 *out)
+{
+    uint32 orig = pci_cfg32(bus, dev, func, bar_off);
+    uint32 mask;
+    uint32 size;
+
+    pci_cfg_write32(bus, dev, func, bar_off, 0xffffffff);
+    mask = pci_cfg32(bus, dev, func, bar_off);
+    pci_cfg_write32(bus, dev, func, bar_off, orig);
+
+    if (mask == 0 || mask == 0xffffffff)
+        return -1;
+    size = ~(mask & ~0xfUL) + 1;
+    if (size == 0 || size > PCI_MMIO_SIZE)
+        return -1;
+    *out = size;
+    return 0;
+}
+
+static int pci_find_blk(void)
+{
+    /* QEMU virt 只有一个 PCIe root complex（bus 0） */
+    for (int dev = 0; dev < 32; dev++) {
+        uint16 vendor = pci_cfg16(0, dev, 0, PCI_VENDOR_ID);
+        uint16 device;
+
+        if (vendor != 0x1af4)
+            continue;
+        device = pci_cfg16(0, dev, 0, PCI_DEVICE_ID);
+        if (device != 0x1001 && device != 0x1042)
+            continue;
+
+        pci_bus = 0;
+        pci_dev = (uint8)dev;
+        pci_func = 0;
+        return 0;
+    }
+    return -1;
+}
+
+static int pci_setup_transport(void)
+{
+    uint32 bar_size = 0;
+    uint32 bar_base;
+    uint16 cap;
+    int found_common = 0, found_notify = 0, found_device = 0;
+
+    if (pci_find_blk() != 0)
+        return -1;
+
+    /*
+     * Bar4 是 transitional 设备的现代配置区。固件（OpenSBI）不做
+     * PCI 枚举，BAR 上电后通常未分配，需要这里自己 sizing + 分配。
+     */
+    if (pci_bar_size(pci_bus, pci_dev, pci_func, PCI_BAR0 + 4 * 4,
+                     &bar_size) != 0)
+        return -1;
+
+    bar_base = PCI_MMIO_BASE;
+    pci_cfg_write32(pci_bus, pci_dev, pci_func, PCI_BAR0 + 4 * 4, bar_base);
+
+    pci_cfg_write16(pci_bus, pci_dev, pci_func, PCI_COMMAND,
+                    pci_cfg16(pci_bus, pci_dev, pci_func, PCI_COMMAND) |
+                        PCI_CMD_MEMORY_SPACE | PCI_CMD_BUS_MASTER);
+
+    /* 遍历 capability list，找 modern 的 common/notify/device 区 */
+    cap = (uint16)(pci_cfg8(pci_bus, pci_dev, pci_func, PCI_CAP_PTR) & 0xfc);
+    for (int guard = 0; guard < 48 && cap >= 0x40; guard++) {
+        uint8 id = pci_cfg8(pci_bus, pci_dev, pci_func, cap);
+        uint8 next = pci_cfg8(pci_bus, pci_dev, pci_func, cap + 1);
+
+        if (id == PCI_CAP_ID_VENDOR) {
+            uint8 cfg_type = pci_cfg8(pci_bus, pci_dev, pci_func, cap + 3);
+            uint8 bar = pci_cfg8(pci_bus, pci_dev, pci_func, cap + 4);
+            uint32 off = pci_cfg32(pci_bus, pci_dev, pci_func, cap + 8);
+            uint32 base = (bar == 4) ? bar_base : 0;
+
+            if (bar != 4)
+                goto next_cap;
+
+            if (cfg_type == VIRTIO_PCI_CAP_COMMON_CFG) {
+                pci_common = (volatile uint8 *)(uint64)(base + off);
+                found_common = 1;
+            } else if (cfg_type == VIRTIO_PCI_CAP_NOTIFY_CFG) {
+                pci_notify = (volatile uint8 *)(uint64)(base + off);
+                pci_notify_mul = pci_cfg32(pci_bus, pci_dev, pci_func,
+                                           cap + 16);
+                found_notify = 1;
+            } else if (cfg_type == VIRTIO_PCI_CAP_DEVICE_CFG) {
+                pci_device_cfg = (volatile uint8 *)(uint64)(base + off);
+                found_device = 1;
+            }
+        }
+next_cap:
+        if (next == 0 || next == cap)
+            break;
+        cap = (uint16)(next & 0xfc);
+    }
+
+    if (!found_common || !found_notify || !found_device)
+        return -1;
+
+    transport = TRANSPORT_PCI;
+    printf("virtio-blk: PCI bus=%d dev=%d func=%d, bar4=%p size=0x%x\n",
+           (int)pci_bus, (int)pci_dev, (int)pci_func,
+           (uint64)bar_base, (unsigned)bar_size);
+    return 0;
+}
+
+/* ---------------- 传输层抽象 ---------------- */
+
+static uint32 common_read32(uint32 off)
+{
+    return *(volatile uint32 *)(pci_common + off);
+}
+
+static void common_write32(uint32 off, uint32 v)
+{
+    *(volatile uint32 *)(pci_common + off) = v;
+    __sync_synchronize();
+}
+
+static void common_write64(uint32 off, uint64 v)
+{
+    common_write32(off, (uint32)v);
+    common_write32(off + 4, (uint32)(v >> 32));
+}
+
+static void vt_set_status(uint32 status)
+{
+    if (transport == TRANSPORT_MMIO)
+        mmio_write32(VIRTIO_MMIO_STATUS, status);
+    else
+        *(volatile uint8 *)(pci_common + VPCI_DEVICE_STATUS) = (uint8)status;
+}
+
+static uint32 vt_get_status(void)
+{
+    if (transport == TRANSPORT_MMIO)
+        return mmio_read32(VIRTIO_MMIO_STATUS);
+    return *(volatile uint8 *)(pci_common + VPCI_DEVICE_STATUS);
+}
+
+static uint32 vt_read_features(int sel)
+{
+    if (transport == TRANSPORT_MMIO) {
+        mmio_write32(VIRTIO_MMIO_DEVICE_FEATURES_SEL, (uint32)sel);
+        return mmio_read32(VIRTIO_MMIO_DEVICE_FEATURES);
+    }
+    common_write32(VPCI_DEV_FEATURE_SEL, (uint32)sel);
+    return common_read32(VPCI_DEV_FEATURE);
+}
+
+static void vt_write_driver_features(int sel, uint32 v)
+{
+    if (transport == TRANSPORT_MMIO) {
+        mmio_write32(VIRTIO_MMIO_DRIVER_FEATURES_SEL, (uint32)sel);
+        mmio_write32(VIRTIO_MMIO_DRIVER_FEATURES, v);
+    } else {
+        common_write32(VPCI_DRV_FEATURE_SEL, (uint32)sel);
+        common_write32(VPCI_DRV_FEATURE, v);
+    }
+}
+
+static uint16 vt_queue_size_max(void)
+{
+    if (transport == TRANSPORT_MMIO) {
+        mmio_write32(VIRTIO_MMIO_QUEUE_SEL, 0);
+        return (uint16)mmio_read32(VIRTIO_MMIO_QUEUE_NUM_MAX);
+    }
+    *(volatile uint16 *)(pci_common + VPCI_QUEUE_SEL) = 0;
+    return *(volatile uint16 *)(pci_common + VPCI_QUEUE_SIZE);
+}
+
+static void vt_setup_queue(uint16 qn)
+{
+    if (transport == TRANSPORT_MMIO) {
+        mmio_write32(VIRTIO_MMIO_QUEUE_NUM, qn);
+        if (device_version == VIRTIO_VERSION_MODERN) {
+            mmio_write64(VIRTIO_MMIO_QUEUE_DESC_LOW, (uint64)(uintptr)desc);
+            mmio_write64(VIRTIO_MMIO_QUEUE_AVAIL_LOW, (uint64)(uintptr)avail);
+            mmio_write64(VIRTIO_MMIO_QUEUE_USED_LOW, (uint64)(uintptr)used);
+            mmio_write32(VIRTIO_MMIO_QUEUE_READY, 1);
+        } else {
+            mmio_write32(VIRTIO_MMIO_GUEST_PAGE_SIZE, 4096);
+            mmio_write32(VIRTIO_MMIO_QUEUE_ALIGN, 4096);
+            mmio_write32(VIRTIO_MMIO_QUEUE_PFN,
+                         (uint32)((uint64)(uintptr)vq_mem >> 12));
+        }
+    } else {
+        *(volatile uint16 *)(pci_common + VPCI_QUEUE_SIZE) = qn;
+        common_write64(VPCI_QUEUE_DESC, (uint64)(uintptr)desc);
+        common_write64(VPCI_QUEUE_DRIVER, (uint64)(uintptr)avail);
+        common_write64(VPCI_QUEUE_DEVICE, (uint64)(uintptr)used);
+        *(volatile uint16 *)(pci_common + VPCI_QUEUE_ENABLE) = 1;
+    }
+}
+
+static void vt_queue_notify(void)
+{
+    if (transport == TRANSPORT_MMIO) {
+        mmio_write32(VIRTIO_MMIO_QUEUE_NOTIFY, 0);
+    } else {
+        uint16 off = *(volatile uint16 *)(pci_common +
+                                          VPCI_QUEUE_NOTIFY_OFF);
+        volatile uint8 *addr = pci_notify + (uint64)off * pci_notify_mul;
+        *(volatile uint16 *)addr = 0;
+        __sync_synchronize();
+    }
+}
+
+static uint32 vt_read_device_config32(uint32 off)
+{
+    if (transport == TRANSPORT_MMIO)
+        return mmio_read32(VIRTIO_MMIO_CONFIG + off);
+    return *(volatile uint32 *)(pci_device_cfg + off);
+}
+
+/* ---------------- 初始化 ---------------- */
+
+static int probe_mmio(void)
 {
     for (int i = 0; i < VIRTIO_MMIO_COUNT; i++) {
         volatile uint8 *base = (volatile uint8 *)(VIRTIO_MMIO_BASE +
@@ -175,6 +497,7 @@ static int probe_device(void)
             continue;
 
         device_version = version;
+        transport = TRANSPORT_MMIO;
         printf("virtio-blk: found at %p (mmio v%d)\n",
                (uint64)base, (int)version);
         return 0;
@@ -185,126 +508,96 @@ static int probe_device(void)
 
 static int negotiate_features(void)
 {
-    uint32 lo, hi;
+    uint32 hi = vt_read_features(1);
 
-    mmio_write32(VIRTIO_MMIO_DEVICE_FEATURES_SEL, 0);
-    lo = mmio_read32(VIRTIO_MMIO_DEVICE_FEATURES);
-    mmio_write32(VIRTIO_MMIO_DEVICE_FEATURES_SEL, 1);
-    hi = mmio_read32(VIRTIO_MMIO_DEVICE_FEATURES);
-
-    (void)lo;
-
-    if (device_version == VIRTIO_VERSION_MODERN) {
+    if (transport == TRANSPORT_PCI || device_version == VIRTIO_VERSION_MODERN) {
         if (!(hi & 1u)) {
             printf("virtio-blk: missing VIRTIO_F_VERSION_1\n");
             return -1;
         }
         /* 只协商 VIRTIO_F_VERSION_1（bit 32） */
-        mmio_write32(VIRTIO_MMIO_DRIVER_FEATURES_SEL, 0);
-        mmio_write32(VIRTIO_MMIO_DRIVER_FEATURES, 0);
-        mmio_write32(VIRTIO_MMIO_DRIVER_FEATURES_SEL, 1);
-        mmio_write32(VIRTIO_MMIO_DRIVER_FEATURES, 1);
+        vt_write_driver_features(0, 0);
+        vt_write_driver_features(1, 1);
     } else {
         /* legacy：不需要额外特性 */
-        mmio_write32(VIRTIO_MMIO_DRIVER_FEATURES_SEL, 0);
-        mmio_write32(VIRTIO_MMIO_DRIVER_FEATURES, 0);
-        mmio_write32(VIRTIO_MMIO_DRIVER_FEATURES_SEL, 1);
-        mmio_write32(VIRTIO_MMIO_DRIVER_FEATURES, 0);
+        vt_write_driver_features(0, 0);
+        vt_write_driver_features(1, 0);
     }
-    return 0;
-}
-
-static int setup_queue(void)
-{
-    uint32 max, qn;
-    uint64 used_addr;
-
-    mmio_write32(VIRTIO_MMIO_QUEUE_SEL, 0);
-    max = mmio_read32(VIRTIO_MMIO_QUEUE_NUM_MAX);
-    if (max == 0)
-        return -1;
-
-    qn = QUEUE_SIZE;
-    while (qn > max)
-        qn >>= 1;
-    if (qn < 2)
-        return -1;
-    queue_size = (uint16)qn;
-
-    for (uint32 i = 0; i < VQ_MEM_SIZE; i++)
-        vq_mem[i] = 0;
-
-    desc = (struct vring_desc *)vq_mem;
-    avail = (struct vring_avail *)(vq_mem + 16 * qn);
-    used_addr = (uint64)(uintptr)vq_mem + 4096;
-    used = (struct vring_used *)used_addr;
-    last_used = 0;
-
-    mmio_write32(VIRTIO_MMIO_QUEUE_NUM, qn);
-
-    if (device_version == VIRTIO_VERSION_MODERN) {
-        mmio_write64(VIRTIO_MMIO_QUEUE_DESC_LOW, (uint64)(uintptr)desc);
-        mmio_write64(VIRTIO_MMIO_QUEUE_AVAIL_LOW, (uint64)(uintptr)avail);
-        mmio_write64(VIRTIO_MMIO_QUEUE_USED_LOW, (uint64)(uintptr)used);
-        mmio_write32(VIRTIO_MMIO_QUEUE_READY, 1);
-    } else {
-        /* legacy：整块 vring 连续，QueuePFN = 物理地址 >> 12 */
-        mmio_write32(VIRTIO_MMIO_GUEST_PAGE_SIZE, 4096);
-        mmio_write32(VIRTIO_MMIO_QUEUE_ALIGN, 4096);
-        mmio_write32(VIRTIO_MMIO_QUEUE_PFN,
-                     (uint32)((uint64)(uintptr)vq_mem >> 12));
-    }
-
     return 0;
 }
 
 int virtio_blk_init(void)
 {
     uint32 status = 0;
+    uint16 max, qn;
 
-    if (probe_device() != 0)
-        return -1;
-
-    /* reset */
-    set_status(0);
-    while (mmio_read32(VIRTIO_MMIO_STATUS) != 0)
-        ;
-
-    status |= VIRTIO_STATUS_ACKNOWLEDGE;
-    set_status(status);
-    status |= VIRTIO_STATUS_DRIVER;
-    set_status(status);
-
-    if (negotiate_features() != 0) {
-        status |= VIRTIO_STATUS_FAILED;
-        set_status(status);
-        return -1;
-    }
-
-    if (device_version == VIRTIO_VERSION_MODERN) {
-        status |= VIRTIO_STATUS_FEATURES_OK;
-        set_status(status);
-        if (!(mmio_read32(VIRTIO_MMIO_STATUS) & VIRTIO_STATUS_FEATURES_OK)) {
-            printf("virtio-blk: FEATURES_OK rejected\n");
-            status |= VIRTIO_STATUS_FAILED;
-            set_status(status);
+    if (probe_mmio() != 0) {
+        if (pci_setup_transport() != 0) {
+            printf("virtio-blk: no block device (mmio/pci)\n");
             return -1;
         }
     }
 
-    if (setup_queue() != 0) {
-        printf("virtio-blk: queue setup failed\n");
+    /* reset */
+    vt_set_status(0);
+    while (vt_get_status() != 0)
+        ;
+
+    status |= VIRTIO_STATUS_ACKNOWLEDGE;
+    vt_set_status(status);
+    status |= VIRTIO_STATUS_DRIVER;
+    vt_set_status(status);
+
+    if (negotiate_features() != 0) {
         status |= VIRTIO_STATUS_FAILED;
-        set_status(status);
+        vt_set_status(status);
         return -1;
     }
 
+    if (transport == TRANSPORT_PCI || device_version == VIRTIO_VERSION_MODERN) {
+        status |= VIRTIO_STATUS_FEATURES_OK;
+        vt_set_status(status);
+        if (!(vt_get_status() & VIRTIO_STATUS_FEATURES_OK)) {
+            printf("virtio-blk: FEATURES_OK rejected\n");
+            status |= VIRTIO_STATUS_FAILED;
+            vt_set_status(status);
+            return -1;
+        }
+    }
+
+    max = vt_queue_size_max();
+    if (max == 0) {
+        printf("virtio-blk: queue unavailable\n");
+        status |= VIRTIO_STATUS_FAILED;
+        vt_set_status(status);
+        return -1;
+    }
+    qn = QUEUE_SIZE;
+    while (qn > max)
+        qn >>= 1;
+    if (qn < 2) {
+        printf("virtio-blk: queue too small\n");
+        status |= VIRTIO_STATUS_FAILED;
+        vt_set_status(status);
+        return -1;
+    }
+    queue_size = qn;
+
+    for (uint32 i = 0; i < VQ_MEM_SIZE; i++)
+        vq_mem[i] = 0;
+    desc = (struct vring_desc *)vq_mem;
+    avail = (struct vring_avail *)(vq_mem + 16 * qn);
+    used = (struct vring_used *)(vq_mem + 4096);
+    last_used = 0;
+
+    vt_setup_queue(qn);
+
     status |= VIRTIO_STATUS_DRIVER_OK;
-    set_status(status);
+    vt_set_status(status);
 
     /* config space 前 8 字节：capacity，单位 512 字节扇区 */
-    blk_capacity = (uint64)mmio_read32(VIRTIO_MMIO_CONFIG) |
-                   ((uint64)mmio_read32(VIRTIO_MMIO_CONFIG + 4) << 32);
+    blk_capacity = (uint64)vt_read_device_config32(0) |
+                   ((uint64)vt_read_device_config32(4) << 32);
 
     blk_ready = 1;
     printf("virtio-blk: ready, capacity=%d sectors\n", (int)blk_capacity);
@@ -357,7 +650,7 @@ static int blk_request(uint32 type, uint64 sector, void *buf, uint32 bytes)
     avail->idx++;
     __sync_synchronize();
 
-    mmio_write32(VIRTIO_MMIO_QUEUE_NOTIFY, 0);
+    vt_queue_notify();
 
     while (*(volatile uint16 *)&used->idx == last_used) {
         if (--timeout == 0) {

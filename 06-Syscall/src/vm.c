@@ -6,8 +6,8 @@
 #define PTE_PPN_SHIFT 10
 #define PTE_FLAGS_MASK 0x3ffUL
 
-#define PAGE_TABLE_POOL 64
-#define USER_POOL_SIZE (16 * 1024 * 1024)
+#define PAGE_TABLE_POOL 96
+#define USER_POOL_SIZE (64 * 1024 * 1024)
 
 static uint64 root_pt[512] __attribute__((aligned(4096)));
 static uint64 pt_pool[PAGE_TABLE_POOL][512] __attribute__((aligned(4096)));
@@ -83,6 +83,24 @@ int vm_map_page(uint64 va, uint64 pa, uint64 flags)
     return 0;
 }
 
+int vm_unmap_page(uint64 va)
+{
+    uint64 *pte;
+
+    va &= ~0xfffUL;
+    pte = walk(va, 0);
+    if (!pte || !(*pte & PTE_V))
+        return -1;
+    *pte = 0;
+    sfence_vma();
+    return 0;
+}
+
+uint64 vm_alloc_user_page(void)
+{
+    return vm_alloc_user_pages(1);
+}
+
 static void map_kernel_identity(void)
 {
     uint64 *l1;
@@ -121,6 +139,25 @@ static void map_mmio(void)
                        PTE_V | PTE_R | PTE_W | PTE_A | PTE_D);
 }
 
+/*
+ * virtio-blk-pci 的 BAR4 被驱动分配在 0x40000000（QEMU virt 的
+ * PCIe MMIO 窗口起点）。开启 Sv39 后必须让 S-mode 仍能访问这段
+ * 物理地址，否则后续 ext4/runner 读盘会 page fault。
+ * 只映射前 2MB（一个 2MB 大页），足够所有 virtio 寄存器。
+ */
+static void map_pci_mmio(void)
+{
+    uint64 *l1 = pt_alloc();
+
+    if (!l1)
+        return;
+
+    root_pt[(0x40000000UL >> 30) & 0x1ff] =
+        pte_make((uint64)(uintptr)l1, PTE_V);
+    l1[(0x40000000UL >> 21) & 0x1ff] =
+        pte_make(0x40000000UL, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D);
+}
+
 void vm_init(void)
 {
     memset(root_pt, 0, sizeof(root_pt));
@@ -130,6 +167,7 @@ void vm_init(void)
 
     map_kernel_identity();
     map_mmio();
+    map_pci_mmio();
     pt_reserved = pt_used;
 
     /* S-mode 需要访问 U=1 的页（用户栈 / 用户缓冲区），打开 SUM */

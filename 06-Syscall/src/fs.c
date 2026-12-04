@@ -1,6 +1,7 @@
 #include "fs.h"
 #include "sbi.h"
 #include "print.h"
+#include "process.h"
 
 /*
  * 节点：目录或文件。
@@ -16,18 +17,31 @@ typedef struct {
     unsigned char data[FS_FILE_MAX];
 } fs_node;
 
+#define FS_MAX_PIPES 8
+#define FS_PIPE_SIZE 4096
+
 typedef struct {
     int used;
-    int node;
-    int offset;
-    int flags;
-} fs_fd;
+    int readers;
+    int writers;
+    int rpos;
+    int wpos;
+    int count;
+    unsigned char buf[FS_PIPE_SIZE];
+} fs_pipe;
 
 static fs_node nodes[FS_MAX_NODES];
 static int node_count;
 
-static fs_fd fd_table[FS_MAX_FDS];
 static int cwd_node = 0;
+
+/* 当前进程的 fd 表 */
+static fs_fd *fdt(void)
+{
+    return current_process ? current_process->fds : 0;
+}
+
+static fs_pipe pipes[FS_MAX_PIPES];
 
 static int str_equal(const char *a, const char *b)
 {
@@ -109,8 +123,21 @@ void fs_init(void)
         nodes[i].parent = -1;
         nodes[i].size = 0;
     }
-    for (int i = 0; i < FS_MAX_FDS; i++)
-        fd_table[i].used = 0;
+    if (current_process) {
+        for (int i = 0; i < FS_MAX_FDS; i++) {
+            current_process->fds[i].used = 0;
+            current_process->fds[i].kind = FD_KIND_NODE;
+            current_process->fds[i].pipe = -1;
+        }
+    }
+    for (int i = 0; i < FS_MAX_PIPES; i++) {
+        pipes[i].used = 0;
+        pipes[i].readers = 0;
+        pipes[i].writers = 0;
+        pipes[i].rpos = 0;
+        pipes[i].wpos = 0;
+        pipes[i].count = 0;
+    }
 
     /* 根目录 */
     fs_create_node(-1, "/", FS_DIR);
@@ -180,7 +207,7 @@ static int fs_lookup(int start, const char *path)
  * 在 start 目录下创建 path 指定的文件。
  * path 的最后一段是文件名，前面的部分是父目录。
  */
-static int fs_create_path(int start, const char *path)
+static int fs_create_path(int start, const char *path, int type)
 {
     char parent_path[FS_PATH_MAX];
     char leaf[FS_NAME_MAX];
@@ -221,13 +248,13 @@ static int fs_create_path(int start, const char *path)
     if (leaf[0] == 0 || str_equal(leaf, ".") || str_equal(leaf, ".."))
         return -1;
 
-    return fs_create_node(parent, leaf, FS_FILE);
+    return fs_create_node(parent, leaf, type);
 }
 
 static int fs_alloc_fd(void)
 {
     for (int i = 3; i < FS_MAX_FDS; i++) {
-        if (!fd_table[i].used)
+        if (!fdt()[i].used)
             return i;
     }
     return -1;
@@ -239,8 +266,8 @@ static int fs_resolve_dirfd(int dirfd, const char *path)
         return 0;
     if (dirfd == AT_FDCWD)
         return cwd_node;
-    if (dirfd >= 0 && dirfd < FS_MAX_FDS && fd_table[dirfd].used)
-        return fd_table[dirfd].node;
+    if (dirfd >= 0 && dirfd < FS_MAX_FDS && fdt()[dirfd].used)
+        return fdt()[dirfd].node;
     return -1;
 }
 
@@ -261,9 +288,11 @@ int fs_openat(int dirfd, const char *path, int flags, int mode)
     if (node < 0) {
         if (!(flags & O_CREATE))
             return -ENOENT;
-        node = fs_create_path(start, path);
+        node = fs_create_path(start, path, FS_FILE);
         if (node < 0)
             return -ENOSPC;
+    } else if ((flags & O_CREATE) && (flags & O_EXCL)) {
+        return -EEXIST;
     }
 
     if ((flags & O_DIRECTORY) && nodes[node].type != FS_DIR)
@@ -275,10 +304,20 @@ int fs_openat(int dirfd, const char *path, int flags, int mode)
     if (fd < 0)
         return -EMFILE;
 
-    fd_table[fd].used = 1;
-    fd_table[fd].node = node;
-    fd_table[fd].offset = 0;
-    fd_table[fd].flags = flags;
+    fdt()[fd].used = 1;
+    fdt()[fd].node = node;
+    fdt()[fd].offset = 0;
+    fdt()[fd].flags = flags;
+    fdt()[fd].kind = FD_KIND_NODE;
+    fdt()[fd].pipe = -1;
+
+    if (nodes[node].type == FS_FILE) {
+        if ((flags & O_TRUNC) && (flags & (O_WRONLY | O_RDWR)))
+            nodes[node].size = 0;
+        if (flags & O_APPEND)
+            fdt()[fd].offset = nodes[node].size;
+    }
+
     return fd;
 }
 
@@ -291,10 +330,23 @@ int fs_close(int fd)
     if (fd < 3)
         return 0;
 
-    if (!fd_table[fd].used)
+    if (!fdt()[fd].used)
         return -EBADF;
 
-    fd_table[fd].used = 0;
+    if (fdt()[fd].kind != FD_KIND_NODE) {
+        int pi = fdt()[fd].pipe;
+
+        if (pi >= 0 && pi < FS_MAX_PIPES) {
+            if (fdt()[fd].kind == FD_KIND_PIPE_R && pipes[pi].readers > 0)
+                pipes[pi].readers--;
+            if (fdt()[fd].kind == FD_KIND_PIPE_W && pipes[pi].writers > 0)
+                pipes[pi].writers--;
+            if (pipes[pi].readers == 0 && pipes[pi].writers == 0)
+                pipes[pi].used = 0;
+        }
+    }
+
+    fdt()[fd].used = 0;
     return 0;
 }
 
@@ -305,23 +357,49 @@ int fs_read(int fd, void *buf, int count)
 
     if (fd == 0)
         return 0; /* 没有键盘输入，读标准输入返回 0 */
-    if (fd < 0 || fd >= FS_MAX_FDS || !fd_table[fd].used || buf == 0 || count < 0)
+    if (fd < 0 || fd >= FS_MAX_FDS || !fdt()[fd].used || buf == 0 || count < 0)
         return -EBADF;
 
-    node = &nodes[fd_table[fd].node];
+    if (fdt()[fd].kind != FD_KIND_NODE) {
+        int pi = fdt()[fd].pipe;
+        fs_pipe *pp;
+        int spins = 0;
+
+        if (fdt()[fd].kind != FD_KIND_PIPE_R || pi < 0 || pi >= FS_MAX_PIPES)
+            return -EBADF;
+        pp = &pipes[pi];
+        while (pp->count == 0) {
+            if (pp->writers == 0)
+                return 0;
+            yield();
+            if (++spins > 100000)
+                return -EAGAIN;
+        }
+        n = count < pp->count ? count : pp->count;
+        for (int i = 0; i < n; i++) {
+            ((unsigned char *)buf)[i] = pp->buf[pp->rpos];
+            pp->rpos = (pp->rpos + 1) % FS_PIPE_SIZE;
+        }
+        pp->count -= n;
+        return n;
+    }
+
+    node = &nodes[fdt()[fd].node];
     if (node->type == FS_DIR)
         return -EISDIR;
+    if ((fdt()[fd].flags & O_ACCMODE) == O_WRONLY)
+        return -EBADF;
 
-    n = node->size - fd_table[fd].offset;
+    n = node->size - fdt()[fd].offset;
     if (n < 0)
         n = 0;
     if (n > count)
         n = count;
 
     for (int i = 0; i < n; i++)
-        ((unsigned char *)buf)[i] = node->data[fd_table[fd].offset + i];
+        ((unsigned char *)buf)[i] = node->data[fdt()[fd].offset + i];
 
-    fd_table[fd].offset += n;
+    fdt()[fd].offset += n;
     return n;
 }
 
@@ -343,25 +421,52 @@ int fs_write(int fd, const void *buf, int count)
     }
     if (fd == 0)
         return -EBADF;
-    if (fd < 0 || fd >= FS_MAX_FDS || !fd_table[fd].used)
+    if (fd < 0 || fd >= FS_MAX_FDS || !fdt()[fd].used)
         return -EBADF;
 
-    node = &nodes[fd_table[fd].node];
+    if (fdt()[fd].kind != FD_KIND_NODE) {
+        int pi = fdt()[fd].pipe;
+        fs_pipe *pp;
+        int spins = 0;
+
+        if (fdt()[fd].kind != FD_KIND_PIPE_W || pi < 0 || pi >= FS_MAX_PIPES)
+            return -EBADF;
+        pp = &pipes[pi];
+        while (pp->count + count > FS_PIPE_SIZE) {
+            if (pp->readers == 0)
+                return -EPIPE;
+            yield();
+            if (++spins > 100000)
+                return -EAGAIN;
+        }
+        for (int i = 0; i < count; i++) {
+            pp->buf[pp->wpos] = ((const unsigned char *)buf)[i];
+            pp->wpos = (pp->wpos + 1) % FS_PIPE_SIZE;
+        }
+        pp->count += count;
+        return count;
+    }
+
+    node = &nodes[fdt()[fd].node];
     if (node->type == FS_DIR)
         return -EISDIR;
+    if ((fdt()[fd].flags & O_ACCMODE) == O_RDONLY)
+        return -EBADF;
+    if (fdt()[fd].flags & O_APPEND)
+        fdt()[fd].offset = node->size;
 
     n = count;
-    if (fd_table[fd].offset + n > FS_FILE_MAX)
-        n = FS_FILE_MAX - fd_table[fd].offset;
+    if (fdt()[fd].offset + n > FS_FILE_MAX)
+        n = FS_FILE_MAX - fdt()[fd].offset;
     if (n < 0)
         return -ENOSPC;
 
     for (int i = 0; i < n; i++)
-        node->data[fd_table[fd].offset + i] = ((const unsigned char *)buf)[i];
+        node->data[fdt()[fd].offset + i] = ((const unsigned char *)buf)[i];
 
-    fd_table[fd].offset += n;
-    if (fd_table[fd].offset > node->size)
-        node->size = fd_table[fd].offset;
+    fdt()[fd].offset += n;
+    if (fdt()[fd].offset > node->size)
+        node->size = fdt()[fd].offset;
     return n;
 }
 
@@ -379,7 +484,7 @@ static int fs_child_at(int dir, int n)
     return -1;
 }
 
-static int fs_put_dirent(char *buf, int max, int pos, int ino,
+static int fs_put_dirent(char *buf, int max, int pos, int ino, int next,
                          const char *name, int type)
 {
     int namelen = str_len(name);
@@ -391,7 +496,7 @@ static int fs_put_dirent(char *buf, int max, int pos, int ino,
 
     d = (struct linux_dirent64 *)(buf + pos);
     d->d_ino = (uint64)ino;
-    d->d_off = 0;
+    d->d_off = (int64)next;
     d->d_reclen = (uint16)reclen;
     d->d_type = (uint8)type;
     for (int i = 0; i <= namelen; i++)
@@ -407,14 +512,14 @@ int fs_getdents64(int fd, void *buf, int count)
     int dir, pos = 0, idx;
     int start_offset;
 
-    if (fd < 0 || fd >= FS_MAX_FDS || !fd_table[fd].used || buf == 0 || count <= 0)
+    if (fd < 0 || fd >= FS_MAX_FDS || !fdt()[fd].used || buf == 0 || count <= 0)
         return -EINVAL;
 
-    dir = fd_table[fd].node;
+    dir = fdt()[fd].node;
     if (nodes[dir].type != FS_DIR)
         return -ENOTDIR;
 
-    start_offset = fd_table[fd].offset;
+    start_offset = fdt()[fd].offset;
     idx = start_offset;
 
     while (1) {
@@ -438,7 +543,8 @@ int fs_getdents64(int fd, void *buf, int count)
             type = (nodes[child].type == FS_DIR) ? DT_DIR : DT_REG;
         }
 
-        n = fs_put_dirent((char *)buf, count, pos, child + 1, name, type);
+        n = fs_put_dirent((char *)buf, count, pos, child + 1, idx + 1,
+                          name, type);
         if (n < 0) {
             /* 缓冲区放不下下一条了：第一次就放不下则报错，否则返回已填好的部分 */
             if (idx == start_offset)
@@ -449,6 +555,337 @@ int fs_getdents64(int fd, void *buf, int count)
         idx++;
     }
 
-    fd_table[fd].offset = idx;
+    fdt()[fd].offset = idx;
     return pos;
+}
+
+/* -------------------- 目录 / 元数据 / fd 操作 -------------------- */
+
+#define ENOTEMPTY 39
+#define ESPIPE    29
+
+int fs_chdir(const char *path)
+{
+    int node;
+
+    if (path == 0 || path[0] == 0)
+        return -ENOENT;
+
+    node = fs_lookup(cwd_node, path);
+    if (node < 0)
+        return -ENOENT;
+    if (nodes[node].type != FS_DIR)
+        return -ENOTDIR;
+
+    cwd_node = node;
+    return 0;
+}
+
+int fs_getcwd(char *buf, int size)
+{
+    int chain[FS_MAX_NODES];
+    int n = 0, len = 0;
+    int cur = cwd_node;
+
+    if (buf == 0 || size <= 0)
+        return -EINVAL;
+
+    while (cur >= 0 && cur != 0 && n < FS_MAX_NODES) {
+        chain[n++] = cur;
+        cur = nodes[cur].parent;
+    }
+
+    if (len < size)
+        buf[len++] = '/';
+
+    for (int i = n - 1; i >= 0; i--) {
+        const char *name = nodes[chain[i]].name;
+        int nl = str_len(name);
+
+        for (int j = 0; j < nl; j++) {
+            if (len < size - 1)
+                buf[len++] = name[j];
+        }
+        if (i > 0 && len < size - 1)
+            buf[len++] = '/';
+    }
+
+    if (len > size - 1)
+        return -ERANGE;
+    buf[len] = 0;
+    return len + 1;   /* 包含结尾 NUL，与 Linux 一致 */
+}
+
+int fs_mkdirat(int dirfd, const char *path, int mode)
+{
+    int start, node;
+
+    (void)mode;
+    if (path == 0 || path[0] == 0)
+        return -ENOENT;
+
+    start = fs_resolve_dirfd(dirfd, path);
+    if (start < 0)
+        return -EBADF;
+
+    node = fs_lookup(start, path);
+    if (node >= 0)
+        return -EEXIST;
+
+    node = fs_create_path(start, path, FS_DIR);
+    if (node < 0)
+        return -ENOSPC;
+    return 0;
+}
+
+int fs_unlinkat(int dirfd, const char *path, int flags)
+{
+    int start, node;
+
+    if (path == 0 || path[0] == 0)
+        return -ENOENT;
+
+    start = fs_resolve_dirfd(dirfd, path);
+    if (start < 0)
+        return -EBADF;
+
+    node = fs_lookup(start, path);
+    if (node < 0)
+        return -ENOENT;
+    if (node == 0)
+        return -EACCES;
+
+    if (nodes[node].type == FS_DIR) {
+        if (!(flags & AT_REMOVEDIR))
+            return -EISDIR;
+        /* 目录必须为空（"." 和 ".." 不算） */
+        for (int i = 0; i < node_count; i++) {
+            if (nodes[i].used && nodes[i].parent == node)
+                return -ENOTEMPTY;
+        }
+    } else if (flags & AT_REMOVEDIR) {
+        return -ENOTDIR;
+    }
+
+    nodes[node].used = 0;
+    return 0;
+}
+
+int fs_lseek(int fd, int64 offset, int whence)
+{
+    fs_node *node;
+    int64 base, newpos;
+
+    if (fd < 0 || fd >= FS_MAX_FDS || !fdt()[fd].used)
+        return -EBADF;
+    if (fdt()[fd].kind != FD_KIND_NODE)
+        return -ESPIPE;
+
+    node = &nodes[fdt()[fd].node];
+    if (node->type == FS_DIR)
+        return -EISDIR;
+
+    if (whence == SEEK_SET)
+        base = 0;
+    else if (whence == SEEK_CUR)
+        base = fdt()[fd].offset;
+    else if (whence == SEEK_END)
+        base = node->size;
+    else
+        return -EINVAL;
+
+    newpos = base + offset;
+    if (newpos < 0)
+        return -EINVAL;
+
+    fdt()[fd].offset = (int)newpos;
+    return (int)newpos;
+}
+
+static int fs_fd_copy(int dst, int src)
+{
+    fdt()[dst] = fdt()[src];
+    fdt()[dst].used = 1;
+
+    if (fdt()[dst].kind == FD_KIND_PIPE_R) {
+        int pi = fdt()[dst].pipe;
+        if (pi >= 0 && pi < FS_MAX_PIPES)
+            pipes[pi].readers++;
+    } else if (fdt()[dst].kind == FD_KIND_PIPE_W) {
+        int pi = fdt()[dst].pipe;
+        if (pi >= 0 && pi < FS_MAX_PIPES)
+            pipes[pi].writers++;
+    }
+    return dst;
+}
+
+int fs_dup(int fd)
+{
+    int nfd;
+
+    if (fd < 0 || fd >= FS_MAX_FDS || !fdt()[fd].used)
+        return -EBADF;
+
+    nfd = fs_alloc_fd();
+    if (nfd < 0)
+        return -EMFILE;
+    return fs_fd_copy(nfd, fd);
+}
+
+int fs_dup3(int oldfd, int newfd, int flags)
+{
+    (void)flags;
+
+    if (oldfd < 0 || oldfd >= FS_MAX_FDS || !fdt()[oldfd].used)
+        return -EBADF;
+    if (newfd < 0 || newfd >= FS_MAX_FDS)
+        return -EBADF;
+    if (oldfd == newfd)
+        return -EINVAL;
+
+    if (fdt()[newfd].used)
+        fs_close(newfd);
+    return fs_fd_copy(newfd, oldfd);
+}
+
+int fs_fstat(int fd, struct kstat *st)
+{
+    fs_node *node;
+
+    if (st == 0)
+        return -EINVAL;
+    if (fd < 0 || fd >= FS_MAX_FDS)
+        return -EBADF;
+
+    if (fd < 3) {
+        for (unsigned int i = 0; i < sizeof(*st); i++)
+            ((unsigned char *)st)[i] = 0;
+        st->st_mode = 0020620;   /* S_IFCHR | rw------- */
+        st->st_nlink = 1;
+        st->st_blksize = 512;
+        return 0;
+    }
+
+    if (!fdt()[fd].used)
+        return -EBADF;
+
+    for (unsigned int i = 0; i < sizeof(*st); i++)
+        ((unsigned char *)st)[i] = 0;
+
+    if (fdt()[fd].kind != FD_KIND_NODE) {
+        st->st_mode = 0010600;   /* S_IFIFO | rw------- */
+        st->st_nlink = 1;
+        st->st_blksize = FS_PIPE_SIZE;
+        return 0;
+    }
+
+    node = &nodes[fdt()[fd].node];
+    st->st_ino = (uint64)(fdt()[fd].node + 1);
+    st->st_nlink = 1;
+    st->st_blksize = FS_FILE_MAX;
+    if (node->type == FS_DIR) {
+        st->st_mode = 0040755;
+        st->st_nlink = 2;
+        st->st_size = 0;
+    } else {
+        st->st_mode = 0100644;
+        st->st_size = node->size;
+        st->st_blocks = (node->size + 511) / 512;
+    }
+    return 0;
+}
+
+int fs_pipe2(int *fds, int flags)
+{
+    int rfd, wfd, pi;
+
+    (void)flags;
+    if (fds == 0)
+        return -EINVAL;
+
+    for (pi = 0; pi < FS_MAX_PIPES; pi++) {
+        if (!pipes[pi].used)
+            break;
+    }
+    if (pi >= FS_MAX_PIPES)
+        return -EMFILE;
+
+    rfd = fs_alloc_fd();
+    if (rfd < 0)
+        return -EMFILE;
+    fdt()[rfd].used = 1;
+    fdt()[rfd].kind = FD_KIND_PIPE_R;
+    fdt()[rfd].pipe = pi;
+    fdt()[rfd].offset = 0;
+    fdt()[rfd].flags = 0;
+
+    wfd = fs_alloc_fd();
+    if (wfd < 0) {
+        fdt()[rfd].used = 0;
+        return -EMFILE;
+    }
+    fdt()[wfd].used = 1;
+    fdt()[wfd].kind = FD_KIND_PIPE_W;
+    fdt()[wfd].pipe = pi;
+    fdt()[wfd].offset = 0;
+    fdt()[wfd].flags = 0;
+
+    pipes[pi].used = 1;
+    pipes[pi].readers = 1;
+    pipes[pi].writers = 1;
+    pipes[pi].rpos = 0;
+    pipes[pi].wpos = 0;
+    pipes[pi].count = 0;
+
+    fds[0] = rfd;
+    fds[1] = wfd;
+    return 0;
+}
+
+/* fork：把父进程 fd 表复制给子进程，管道两端引用计数各加一 */
+void fs_copy_fds(struct pcb_s *dst, struct pcb_s *src)
+{
+    if (!dst || !src)
+        return;
+
+    for (int i = 0; i < FS_MAX_FDS; i++) {
+        dst->fds[i] = src->fds[i];
+        if (!dst->fds[i].used || dst->fds[i].kind == FD_KIND_NODE)
+            continue;
+        {
+            int pi = dst->fds[i].pipe;
+
+            if (pi < 0 || pi >= FS_MAX_PIPES)
+                continue;
+            if (dst->fds[i].kind == FD_KIND_PIPE_R)
+                pipes[pi].readers++;
+            else if (dst->fds[i].kind == FD_KIND_PIPE_W)
+                pipes[pi].writers++;
+        }
+    }
+}
+
+/* 进程退出：关闭它打开的 fd，并把管道引用计数减回去 */
+void fs_close_all(struct pcb_s *p)
+{
+    if (!p)
+        return;
+
+    for (int i = 3; i < FS_MAX_FDS; i++) {
+        if (!p->fds[i].used)
+            continue;
+        if (p->fds[i].kind != FD_KIND_NODE) {
+            int pi = p->fds[i].pipe;
+
+            if (pi >= 0 && pi < FS_MAX_PIPES) {
+                if (p->fds[i].kind == FD_KIND_PIPE_R && pipes[pi].readers > 0)
+                    pipes[pi].readers--;
+                if (p->fds[i].kind == FD_KIND_PIPE_W && pipes[pi].writers > 0)
+                    pipes[pi].writers--;
+                if (pipes[pi].readers == 0 && pipes[pi].writers == 0)
+                    pipes[pi].used = 0;
+            }
+        }
+        p->fds[i].used = 0;
+    }
 }

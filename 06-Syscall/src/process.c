@@ -68,6 +68,9 @@ static void free_proc(pcb_t *p)
     p->brk_base = 0;
     p->brk_cur = 0;
     p->brk_limit = 0;
+    p->brk_mapped = 0;
+    p->mmap_top = 0;
+    fs_close_all(p);
 }
 
 /*
@@ -88,6 +91,7 @@ void zombie_process(pcb_t *p, int status)
     p->pending_signal = 0;
     p->interrupted = 0;
     p->has_sigframe = 0;
+    fs_close_all(p);   /* 退出时关闭本进程的 fd（Linux 语义） */
 
     for (int i = 1; i < MAX_PROCESSES; i++) {
         pcb_t *q = &process_table[i];
@@ -479,6 +483,10 @@ int fork_process(struct trapframe *parent_tf)
     child->brk_base = parent->brk_base;
     child->brk_cur = parent->brk_cur;
     child->brk_limit = parent->brk_limit;
+    child->brk_mapped = parent->brk_mapped;
+    child->mmap_top = parent->mmap_top;
+
+    fs_copy_fds(child, parent);
 
     printf("Process %d forked from %d\n", child->pid, parent->pid);
     return child->pid;

@@ -43,4 +43,8 @@ int64 mm_brk(uint64 addr);
 uint64 mm_mmap(uint64 addr, uint64 length, int prot, int flags,
                int fd, int64 offset);
 
+/* munmap / mprotect */
+int64 mm_munmap(uint64 addr, uint64 length);
+int64 mm_mprotect(uint64 addr, uint64 length, int prot);
+
 #endif /* MM_H */

@@ -349,3 +349,65 @@ Process 2 forked from 1
 **仍未实现**：virtio-blk、EXT4 只读解析、ELF loader、Sv39 页表、
 `xxxx_testcode.sh` 调度器、OS COMP TEST GROUP 标记、LoongArch 底座。
 在这些补齐之前，官方磁盘上的测试点无法运行，得分仍为 0。
+
+## 十三、12-04 评测 0 分根因与修复
+
+### 根因
+
+`测评记录.md` 的首次评测（12-04 09:22）41 秒跑完、四列全 0。本地复现后确认：
+
+- 评测机用 `-drive file=...,if=virtio` 挂载测试盘时，QEMU virt 实际创建的是
+  **virtio-blk-pci**（00:01.0，1af4:1001），BAR 由 guest 自行分配；
+- 旧驱动只扫描 virtio-mmio（0x10001000 起的 8 个槽位），于是打印
+  `virtio-blk: no block device`；
+- `ext4_init()` 随之失败，`runner_has_tests()` 返回 0，内核回退到内置自测，
+  打印完自测就关机——**没有任何官方测例输出**，评测方自然全判 0。
+  41 秒 ≈ 11 个测试组 × 4 种配置各自启动一次自测后关机。
+
+### 已修复
+
+| 类别 | 改动 |
+|---|---|
+| 磁盘 | `virtio.c` 新增 **virtio-pci** 传输层：PCIe ECAM 枚举、BAR0/4 sizing 与分配、modern virtio-pci capability（common/notify/device）、队列 enable；mmio 路径保留 |
+| 分页 | `vm.c` 把 PCIe MMIO 窗口 0x40000000 恒等映射进内核页表；用户页池扩到 64MB |
+| 用户堆 | `mm.c` 重写：brk/mmap 通过 `vm_alloc_user_pages + vm_map_page` 返回**真正映射进用户页表**的 VA。旧实现返回内核 .bss 物理地址，U-mode 写入触发 store page fault，被 trap handler 静默 `epc+=4` 跳过 |
+| 初始栈 | `elf.c` 构造 argc/argv/envp/auxv（AT_PHDR/PHENT/PHNUM/PAGESZ/ENTRY/RANDOM/EXECFN 等），栈扩到 1MB；PT_INTERP 明确报 `-2` |
+| fd 表 | 从全局改为**每进程**（pcb->fds），fork 复制并维护管道引用计数，exit 关闭 |
+| 系统调用 | 新增 getcwd/chdir/mkdirat/unlinkat/lseek/dup/dup3/fcntl/pipe2/fstat/newfstatat/ioctl/mount/umount2/execve/munmap/mprotect/uname/gettimeofday/clock_gettime/nanosleep/times/getuid..gettid/set_tid_address/prlimit64/getrandom 等 |
+| 文件语义 | O_TRUNC/O_APPEND/O_EXCL、读写权限检查、管道读写（空/满时 yield）、getdents 的 d_off |
+| 脚本 | runner 支持 `;`/`&&` 拆命令、`cd` 虚拟 cwd、引号参数、把整条命令作为 argv 传给 ELF（`busybox ls` 这类） |
+
+### 本地验证
+
+自建 ext4 镜像（`mkfs.ext4` + `debugfs write`）覆盖 basic 组测点，
+在三种挂盘方式下均通过：
+
+```
+-drive ...,if=virtio                       # PCI，修复前失败
+-device virtio-blk-device,drive=hd0        # MMIO
+（无盘）                                     # 回退内置自测，无回归
+```
+
+综合测例输出（节选）：
+
+```
+[stack] argc=3 argv0=./utest2 argv1=alpha
+[OK] auxv AT_PAGESZ=4096
+[OK] chdir docs / getcwd / read in docs dir
+[OK] mkdir / getdents / rmdir
+[OK] creat / write / lseek / read / fstat
+[OK] dup / pipe2 / uname / gettimeofday / times / nanosleep
+[OK] mmap rw / munmap
+[OK] fork/wait exit=7
+[OK] clone thread exit=11
+```
+
+### 仍未打通（下一优先级）
+
+1. **动态链接**：basic 的 glibc 版本是 PT_INTERP 动态 ELF，目前直接报错；
+   需要加载 ld.so、从磁盘读 libc.so、支持文件-backed mmap。
+2. **文件系统仍是内存 FS**：`open/read/write` 不落 ext4。basic 自包含测例可以，
+   但 busybox/lua 需要读写磁盘上的文件，需要 ext4 只读层 + 可写 overlay。
+3. **脚本子集有限**：重定向 `>`、管道 `|`、`for` 循环尚未实现；
+   busybox 测试依赖这些语法。
+4. **LoongArch**：仍无 `la/`，`kernel-la` 是 RV ELF 占位，LA 四列结构性地为 0。
