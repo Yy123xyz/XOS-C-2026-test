@@ -126,8 +126,8 @@ void handle_exception() {
             syscall();
             break;
         default:
-            printf("Exception occurred! Cause: %d \n",cause_code);
-            print_csr(tf);
+            printf("Exception: cause=%d pid=%d epc=%p ra=%p\n",
+                   cause_code, current_pid, tf->epc, tf->gpr.ra);
             tf->epc=tf->epc+4;
             break;
     }

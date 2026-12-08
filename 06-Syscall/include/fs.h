@@ -9,7 +9,7 @@
  * 不涉及磁盘，也不涉及 VFS 层，所有文件都放在内核的静态数组里。
  */
 
-#define FS_MAX_NODES   16          /* 最多多少个文件/目录 */
+#define FS_MAX_NODES   48          /* 最多多少个文件/目录 */
 #define FS_NAME_MAX    32          /* 文件名最大长度 */
 #define FS_FILE_MAX    4096        /* 单个文件最大字节数 */
 #define FS_MAX_FDS     16          /* 每个进程最多打开多少个文件 */
@@ -39,6 +39,7 @@
 
 /* Linux 风格错误码（返回值为负） */
 #define ENOENT  2
+#define EIO     5
 #define EBADF   9
 #define EACCES  13
 #define EEXIST  17
@@ -48,10 +49,13 @@
 #define ENOSPC  28
 #define EMFILE  24
 
-/* 打开文件描述符：普通文件节点或管道的一端 */
-#define FD_KIND_NODE   0
-#define FD_KIND_PIPE_R 1
-#define FD_KIND_PIPE_W 2
+/* 打开文件描述符：内存节点、管道的一端，或 EXT4 磁盘上的只读文件 */
+#define FD_KIND_NODE    0
+#define FD_KIND_PIPE_R  1
+#define FD_KIND_PIPE_W  2
+#define FD_KIND_EXT4    3
+#define FD_KIND_CONSOLE 4   /* dup(1)/dup(2) 出来的串口 fd */
+#define FD_KIND_CLOSED  5   /* 0/1/2 被显式 close 后，允许重新分配 */
 
 typedef struct {
     int used;
@@ -60,6 +64,10 @@ typedef struct {
     int flags;
     int kind;
     int pipe;
+    uint32 ext4_ino;       /* FD_KIND_EXT4：inode 号 */
+    uint32 ext4_is_dir;    /* FD_KIND_EXT4：是否是目录 */
+    uint64 ext4_size;      /* FD_KIND_EXT4：文件大小 */
+    char ext4_path[FS_PATH_MAX];  /* FD_KIND_EXT4：相对磁盘根的路径 */
 } fs_fd;
 
 /* 和 Linux getdents64 一致的目录项布局 */
@@ -79,6 +87,8 @@ struct linux_dirent64 {
 #define ECHILD_ 10
 #define ENAMETOOLONG 36
 #define EPIPE   32
+#define ESPIPE  29
+#define ENODEV  19
 #define ENOEXEC 8
 #define ENOSYS  38
 
@@ -124,10 +134,32 @@ int fs_read(int fd, void *buf, int count);
 int fs_write(int fd, const void *buf, int count);
 int fs_getdents64(int fd, void *buf, int count);
 
+/*
+ * 文件-backed mmap 的支撑接口：
+ *   - fs_fd_ext4_info：查询 fd 对应的 EXT4 inode/大小（非 EXT4 fd 返回 -1）
+ *   - fs_read_at：按绝对偏移读取，不改变 fd 的读写位置
+ */
+int fs_fd_ext4_info(int fd, uint32 *ino, uint64 *size);
+int fs_fd_file_size(int fd, uint64 *size);   /* 任意普通文件（内存/EXT4） */
+int fs_mem_exists(const char *path);         /* 内存 FS 中是否存在（exec 的 applet 回退） */
+int fs_fd_readable(int fd);                  /* ppoll/read 用：是否可读 */
+int fs_read_at(int fd, uint64 off, void *buf, uint32 len);
+
+/* faccessat：检查路径是否存在；成功 0，失败 -ENOENT */
+int fs_faccessat(int dirfd, const char *path, int mode);
+
 int fs_chdir(const char *path);
 int fs_getcwd(char *buf, int size);
+/* runner 同步脚本 cd：把 EXT4 逻辑 cwd 设为 rel（相对磁盘根） */
+void fs_set_ext4_cwd(const char *rel);
+/* 把 path 解析成 EXT4 根下的路径（考虑 ext4_cwd），结果写入 out */
+void fs_resolve_ext4_path(const char *path, char *out, int max);
 int fs_mkdirat(int dirfd, const char *path, int mode);
 int fs_unlinkat(int dirfd, const char *path, int flags);
+int fs_renameat(int olddirfd, const char *oldpath, int newdirfd,
+                const char *newpath);
+int fs_fchdir(int fd);
+int fs_ftruncate(int fd, int64 length);
 int fs_lseek(int fd, int64 offset, int whence);
 int fs_dup(int fd);
 int fs_dup3(int oldfd, int newfd, int flags);

@@ -68,3 +68,7 @@ QEMUGDB = $(shell if $(QEMU) -help | grep -q '^-gdb'; \
 debug: build
 	$(QEMU) -machine virt -nographic -kernel $(BUILDDIR)/kernel.elf -m 1G -smp 1 -bios default -no-reboot -S $(QEMUGDB) &
 	sleep 1
+
+# 头文件依赖：改 include/*.h 后必须重编所有引用它的 .o，
+# 否则不同目标文件对 pcb_t 等结构体的偏移理解不一致，运行期诡异崩溃。
+-include $(OBJS:.o=.d)

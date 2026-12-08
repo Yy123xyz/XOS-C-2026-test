@@ -1,7 +1,9 @@
 #include "defs.h"
 #include "trap.h"
+#include "riscv.h"
 #include "pmm.h"
 #include "process.h"
+#include "vm.h"
 #include <string.h>
 #include <stdint.h>
 
@@ -26,12 +28,24 @@ pcb_t * curr_proc(){
     return current_process;
 }
 
-/* 从进程表里找一个空槽位（0 号槽位固定给 idle） */
+static void free_proc(pcb_t *p);
+
+/*
+ * 从进程表里找一个空槽位（0 号槽位固定给 idle）。
+ * 线程（共享页表）退出后不会被 wait，直接回收其槽位供后续线程复用。
+ */
 static pcb_t *alloc_pcb(void)
 {
     for (int i = 1; i < MAX_PROCESSES; i++) {
         if (process_table[i].state == PROC_FREE)
             return &process_table[i];
+    }
+    for (int i = 1; i < MAX_PROCESSES; i++) {
+        if (process_table[i].state == PROC_ZOMBIE &&
+            process_table[i].vm_root_shared) {
+            free_proc(&process_table[i]);
+            return &process_table[i];
+        }
     }
     return NULL;
 }
@@ -52,6 +66,13 @@ static void free_proc(pcb_t *p)
     if (p->stack_addr != 0 && p->stack_size != 0)
         pm_free_pages(p->stack_addr, (int)(p->stack_size / PAGE_SIZE));
 
+    /* 回收本进程的用户页和页表；共享页表的线程不销毁地址空间 */
+    if (p->vm_root && !p->vm_root_shared) {
+        vm_destroy_root(p->vm_root);
+    }
+    p->vm_root = NULL;
+    p->vm_root_shared = 0;
+
     p->trapframe = NULL;
     p->stack_addr = 0;
     p->stack_size = 0;
@@ -64,12 +85,15 @@ static void free_proc(pcb_t *p)
     p->pending_signal = 0;
     p->interrupted = 0;
     p->has_sigframe = 0;
-    p->sig_handler = 0;
+    p->vfork_wait = 0;
+    memset(p->sig_handlers, 0, sizeof(p->sig_handlers));
     p->brk_base = 0;
     p->brk_cur = 0;
     p->brk_limit = 0;
     p->brk_mapped = 0;
     p->mmap_top = 0;
+    p->cwd_node = 0;
+    p->ext4_cwd[0] = 0;
     fs_close_all(p);
 }
 
@@ -124,7 +148,8 @@ void deliver_signal(pcb_t *p)
     if (!p || !p->trapframe || p->pending_signal == 0)
         return;
 
-    if (p->sig_handler <= SIG_IGN) {
+    if (p->pending_signal <= 0 || p->pending_signal > 64 ||
+        p->sig_handlers[p->pending_signal] <= SIG_IGN) {
         p->pending_signal = 0;
         return;
     }
@@ -133,7 +158,7 @@ void deliver_signal(pcb_t *p)
     p->has_sigframe = 1;
 
     p->trapframe->gpr.a0 = (uint64)p->pending_signal;
-    p->trapframe->epc = p->sig_handler;
+    p->trapframe->epc = p->sig_handlers[p->pending_signal];
     p->trapframe->gpr.ra = (uint64)sigreturn_trampoline;
     p->pending_signal = 0;
     p->interrupted = 0;
@@ -160,6 +185,15 @@ void exit_process(int status)
     if (!p || p->pid == 0) {
         while (1)
             ;
+    }
+
+    /*
+     * CLONE_CHILD_CLEARTID：线程退出时把用户态的 tid 清零。
+     * pthread_join 在 futex 上轮询这个值，清零后即可返回。
+     */
+    if (p->clear_child_tid && p->vm_root) {
+        *(volatile int *)(uintptr)p->clear_child_tid = 0;
+        p->clear_child_tid = 0;
     }
 
     /* 与 Linux wait 状态编码保持一致：正常退出码放在高 8 位 */
@@ -190,7 +224,9 @@ int wait_process(int pid, int *status, int options)
 
         for (int i = 1; i < MAX_PROCESSES; i++) {
             pcb_t *p = &process_table[i];
-            if (p->state == PROC_FREE || p->parent_pid != current_pid)
+            /* 线程不是 waitable child：pthread_join 靠 futex 等 tid 清零 */
+            if (p->state == PROC_FREE || p->parent_pid != current_pid ||
+                p->vm_root_shared)
                 continue;
             has_child = 1;
             if (p->state == PROC_ZOMBIE && (pid <= 0 || p->pid == pid)) {
@@ -224,6 +260,49 @@ int process_getppid(void)
 }
 
 /*
+ * 测试点结束后的兜底清理：测例可能 fork 出没有 wait 的孤儿进程，
+ * 它们已经被过继给 idle，但仍会参与调度。下一个测试点会重置整个
+ * 用户页池，如果这些进程还活着就会跑在已释放的地址空间上。
+ */
+int has_zombie_child(int parent_pid)
+{
+    for (int i = 1; i < MAX_PROCESSES; i++) {
+        pcb_t *p = &process_table[i];
+
+        if (p->state == PROC_ZOMBIE && p->parent_pid == parent_pid &&
+            !p->vm_root_shared)
+            return 1;
+    }
+    return 0;
+}
+
+void process_cleanup_except(int keep_pid)
+{
+    for (int i = 1; i < MAX_PROCESSES; i++) {
+        pcb_t *p = &process_table[i];
+
+        if (p->state == PROC_FREE || p->pid == keep_pid ||
+            p->pid == current_pid)
+            continue;
+
+        if (p->vm_root && !p->vm_root_shared)
+            vm_destroy_root(p->vm_root);
+        p->vm_root = NULL;
+        p->vm_root_shared = 0;
+
+        if (p->stack_addr && p->stack_size)
+            pm_free_pages(p->stack_addr,
+                          (int)(p->stack_size / PAGE_SIZE));
+
+        fs_close_all(p);
+        memset(p, 0, sizeof(*p));
+        p->state = PROC_FREE;
+        p->pid = -1;
+        p->parent_pid = -1;
+    }
+}
+
+/*
  * kill 的最小语义：
  *   - sig == 0 只做存在性检查；
  *   - 注册了处理函数：记录 pending，目标被调度/返回用户态时投递；
@@ -232,6 +311,7 @@ int process_getppid(void)
 int send_signal(int pid, int sig)
 {
     pcb_t *p = find_proc_by_pid(pid);
+    uint64 h;
 
     if (!p)
         return -ESRCH;
@@ -240,7 +320,10 @@ int send_signal(int pid, int sig)
     if (sig == 0)
         return 0;
 
-    if (p->sig_handler > SIG_IGN) {
+    h = (sig > 0 && sig <= 64) ? p->sig_handlers[sig] : 0;
+
+    /* SIGKILL 不可捕获/忽略；其它信号才走用户 handler 或 SIG_IGN */
+    if (sig != SIGKILL && h > SIG_IGN) {
         p->pending_signal = sig;
         if (p->pid != current_pid && p->state == PROC_BLOCKED) {
             /* 让阻塞中的 wait4 返回 -EINTR，回到 syscall 出口再投递 */
@@ -249,8 +332,7 @@ int send_signal(int pid, int sig)
         }
         return 0;
     }
-
-    if (p->sig_handler == SIG_IGN && sig != SIGKILL)
+    if (sig != SIGKILL && h == SIG_IGN)
         return 0;
 
     if (p->pid == current_pid) {
@@ -298,6 +380,7 @@ void create_idle_process(void) {
     idle_pcb->parent_pid = -1;
     idle_pcb->stack_addr = stack_addr;
     idle_pcb->stack_size = stack_size;
+    idle_pcb->vm_root = 0;   /* idle 使用 boot 页表 */
     current_process = idle_pcb;
     current_pid = 0;
 }
@@ -313,7 +396,8 @@ void init_process_management(void) {
 }
 
 int create_process(proc_func_t entry, void *arg) {
-    uint64 stack_size = 8 * 1024;
+    /* 内核栈：trap handler 现在运行在这里，需要容纳 fs/ext4/elf 调用链 */
+    uint64 stack_size = 16 * 1024;
     uint64 stack_addr;
     pcb_t *pcb = alloc_pcb();
 
@@ -361,7 +445,7 @@ int create_process(proc_func_t entry, void *arg) {
  * 创建一个真正的 U-mode 用户进程：入口和用户栈都由 ELF loader 提供。
  * 内核 PCB/栈仍然是 S-mode 恒等映射的地址。
  */
-int create_user_process(uint64 entry, uint64 sp)
+int create_user_process(uint64 entry, uint64 sp, uint64 *root)
 {
     int pid = create_process((proc_func_t)(uintptr)entry, 0);
     pcb_t *p;
@@ -375,76 +459,76 @@ int create_user_process(uint64 entry, uint64 sp)
 
     p->trapframe->epc = entry;
     p->trapframe->gpr.sp = sp;
+    /* Linux/RISC-V 进程入口约定 a0 = 0（rtld_fini） */
+    p->trapframe->gpr.a0 = 0;
     /* SPP=0 -> U-mode；SUM 让 S-mode 的 trap handler 能访问用户栈/缓冲区 */
     p->trapframe->status = SSTATUS_SPIE | SSTATUS_SUM;
     p->parent_pid = current_pid;
+    p->vm_root = root;
+    /* 继承 runner 设置好的脚本工作目录 */
+    if (current_process) {
+        p->cwd_node = current_process->cwd_node;
+        memcpy(p->ext4_cwd, current_process->ext4_cwd, FS_PATH_MAX);
+    }
     return pid;
 }
 
-static int in_stack_range(uint64 addr, uint64 lo, uint64 hi)
+static int in_kstack(uint64 a, uint64 lo, uint64 hi)
 {
-    return addr >= lo && addr < hi;
+    return a >= lo && a < hi;
 }
 
 /*
- * 把复制到子进程栈里的 trapframe / 栈帧链修正到新栈地址。
+ * S-mode 内核任务（内置自测）的“用户栈”就是内核栈本身。
+ * fork 复制内核栈后，trapframe 里的 sp / s0 / 帧指针链仍指向父栈，
+ * 必须整体加上 delta 换到子进程的新栈；否则子进程会继续踩父进程栈。
  *
- * trapframe 里 sp、s0 等寄存器可能指向父进程的用户栈；栈帧之间
- * 保存的 frame pointer（saved s0）也一样。子进程必须在自己的栈上
- * 继续运行，所以凡是落在父栈区间里的值，整体加上 delta。
+ * U-mode 进程不做这一步：它们的寄存器都是用户 VA，用户地址空间
+ * 已经是复制出来的独立副本。
  */
-static void relocate_user_stack(struct trapframe *tf, uint64 old_lo,
-                                uint64 old_hi, int64 delta)
+static void relocate_kernel_stack(struct trapframe *tf, uint64 lo,
+                                  uint64 hi, int64 delta)
 {
     uintptr *gpr = (uintptr *)&tf->gpr;
     uint64 fp;
 
     for (int i = 1; i < 32; i++) {
-        if (in_stack_range(gpr[i], old_lo, old_hi))
+        if (in_kstack(gpr[i], lo, hi))
             gpr[i] = (uintptr)((int64)gpr[i] + delta);
     }
 
-    /*
-     * GCC 在 -fno-omit-frame-pointer 下生成的标准 prologue：
-     *   addi sp, sp, -N; sd ra, N-8(sp); sd s0, N-16(sp); addi s0, sp, N
-     * 因此上一帧的 frame pointer 保存在 [s0-16]。
-     */
     fp = tf->gpr.s0;
-    for (int guard = 0; guard < 128; guard++) {
+    for (int guard = 0; guard < 256; guard++) {
         uint64 *saved;
         uint64 prev;
 
-        /* fp 已经是新栈地址，减掉 delta 回到父栈区间再判断 */
-        if (!in_stack_range(fp - (uint64)delta, old_lo, old_hi))
+        if (!in_kstack(fp - (uint64)delta, lo, hi))
             break;
-
-        saved = (uint64 *)(fp - 16);
+        saved = (uint64 *)(uintptr)(fp - 16);
         prev = *saved;
-        if (!in_stack_range(prev, old_lo, old_hi))
+        if (!in_kstack(prev, lo, hi))
             break;
-
         *saved = prev + (uint64)delta;
         fp = prev + (uint64)delta;
     }
 }
 
 /*
- * 极简 fork：
- *   - 分配一块新的用户栈，把父进程整块栈（含 trapframe）复制过去；
- *   - 修正副本里指向父栈的地址；
- *   - 子进程的返回值为 0，父进程拿到子进程 pid。
- *
- * 没有页表，所以 text/data 是天然共享的；这里至少让两个进程
- * 拥有各自的用户栈，避免互相踩栈。
+ * fork：
+ *   - 子进程拿到独立的页表根，用户地址空间整体复制一份
+ *     （fork 语义需要父子写时隔离；这里用 eager copy 换实现简单）；
+ *   - 内核栈（含 trapframe）复制到新的内核栈；
+ *   - 子进程 a0 = 0，父进程拿到子进程 pid。
  */
-int fork_process(struct trapframe *parent_tf)
+int fork_process_ex(struct trapframe *parent_tf, int share_vm, uint64 child_sp)
 {
-    uint64 stack_size = 8 * 1024;
+    uint64 stack_size = 16 * 1024;
     uint64 stack_addr;
     uint64 new_tf_addr;
-    int64 delta;
     pcb_t *parent;
     pcb_t *child;
+    uint64 *child_root = NULL;
+    int shared = 0;
 
     child = alloc_pcb();
     if (!child)
@@ -455,41 +539,85 @@ int fork_process(struct trapframe *parent_tf)
         return -1;
 
     parent = current_process;
+
+    if (share_vm && parent->vm_root) {
+        /* 线程：共享父进程页表，不复制用户内存 */
+        child_root = parent->vm_root;
+        shared = 1;
+    } else if (parent->vm_root) {
+        /* 进程：先复制用户地址空间，失败时回滚 */
+        child_root = vm_new_root();
+        if (!child_root) {
+            pm_free_pages(stack_addr, (int)(stack_size / PAGE_SIZE));
+            return -1;
+        }
+        if (vm_copy_user(child_root, parent->vm_root) != 0) {
+            vm_destroy_root(child_root);
+            pm_free_pages(stack_addr, (int)(stack_size / PAGE_SIZE));
+            return -1;
+        }
+    }
+
     memset(child, 0, sizeof(*child));
 
-    for (uint64 i = 0; i < stack_size; i++)
-        ((char *)stack_addr)[i] = ((char *)parent->stack_addr)[i];
+    memcpy((void *)(uintptr)stack_addr,
+           (void *)(uintptr)parent->stack_addr, stack_size);
 
     new_tf_addr = stack_addr + stack_size - sizeof(struct trapframe);
-    delta = (int64)new_tf_addr - (int64)(uint64)parent_tf;
 
     child->trapframe = (struct trapframe *)new_tf_addr;
-    relocate_user_stack(child->trapframe, parent->stack_addr,
-                        parent->stack_addr + stack_size, delta);
-
-    /* fork 在子进程里返回 0 */
+    /* fork：用户内存是父进程的副本，VA 不变，只需改返回值 */
     child->trapframe->gpr.a0 = 0;
+    /*
+     * clone 的第二个参数是子进程/线程栈：
+     *   - 普通 clone(fn, stack, ...)（不带 CLONE_VM）也必须换栈，
+     *     用户态 __clone 把 fn/arg 存在新栈上，靠子进程 sp 取回；
+     *   - fork() 走 a1=0，保持父进程栈副本。
+     */
+    if (child_sp)
+        child->trapframe->gpr.sp = child_sp;
+
+    /* S-mode 内核任务：把 trapframe 里的栈指针/帧链换到子进程内核栈 */
+    if (child->trapframe->status & SSTATUS_SPP) {
+        int64 delta = (int64)new_tf_addr - (int64)(uintptr)parent_tf;
+
+        relocate_kernel_stack(child->trapframe, parent->stack_addr,
+                              parent->stack_addr + stack_size, delta);
+    }
+    (void)parent_tf;
 
     child->context.ra = (uint64)procret;
     child->context.sp = stack_addr;
     child->state = PROC_READY;
     child->pid = next_pid++;
     child->parent_pid = parent->pid;
-    child->sig_handler = parent->sig_handler;  /* 信号处理函数按 POSIX 继承 */
+    /* 信号处理函数按 POSIX 继承（每个信号各自独立） */
+    memcpy(child->sig_handlers, parent->sig_handlers,
+           sizeof(child->sig_handlers));
     child->stack_addr = stack_addr;
     child->stack_size = stack_size;
+    child->vm_root = child_root;
+    child->vm_root_shared = shared;
 
-    /* 无 MMU，子进程和父进程共享同一块 brk 堆 */
+    /* 堆和 mmap 状态也复制 */
     child->brk_base = parent->brk_base;
     child->brk_cur = parent->brk_cur;
     child->brk_limit = parent->brk_limit;
     child->brk_mapped = parent->brk_mapped;
     child->mmap_top = parent->mmap_top;
+    /* POSIX：fork 继承父进程的当前目录（之后各自独立） */
+    child->cwd_node = parent->cwd_node;
+    memcpy(child->ext4_cwd, parent->ext4_cwd, FS_PATH_MAX);
 
     fs_copy_fds(child, parent);
 
     printf("Process %d forked from %d\n", child->pid, parent->pid);
     return child->pid;
+}
+
+int fork_process(struct trapframe *parent_tf)
+{
+    return fork_process_ex(parent_tf, 0, 0);
 }
 
 void yield(void) {
@@ -517,6 +645,8 @@ void context_switch_to_idle(void) {
     printf("scheduler: process %d -> idle\n", old_pcb->pid);
 #endif
 
+    /* idle 使用 boot 页表；内核栈在恒等映射区间，切换 satp 安全 */
+    vm_switch(&process_table[0]);
     context_switch(&old_pcb->context, &process_table[0].context);
 }
 
@@ -591,6 +721,8 @@ void scheduler(void) {
                old_pcb ? old_pcb->pid : -1, current_pid);
 #endif
 
+        /* 切到目标进程的地址空间，再恢复它的内核上下文 */
+        vm_switch(next_pcb);
         context_switch(&old_pcb->context, &next_pcb->context);
     }
 }

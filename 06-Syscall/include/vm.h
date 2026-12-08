@@ -5,21 +5,28 @@
 
 /*
  * 极简 Sv39 内存管理：
- *   - 内核/现有的 U-mode 任务继续使用恒等映射（VA == PA）；
- *   - 为后续用户 ELF 提供 4K 页映射和一段静态用户物理页池。
+ *   - 内核恒等映射，MMIO 恒等映射；
+ *   - 每个用户进程一个独立的页表根（satp 在上下文切换时切换）；
+ *   - 用户物理页来自静态页池，用位图分配/回收。
  */
 
 #define PTE_A (1UL << 6)
 #define PTE_D (1UL << 7)
 
+struct pcb_s;
+
 /* 建立内核页表并打开分页 */
 void vm_init(void);
 
-/* 把 va 映射到 pa，flags 用 PTE_R/W/X/U 等；成功 0，失败 -1 */
+/* 把 va 映射到 pa，flags 用 PTE_R/W/X/U 等；成功 0，失败 -1。
+ * 目标页表：优先 vm_set_load_root 指定的根，其次当前进程的根。 */
 int vm_map_page(uint64 va, uint64 pa, uint64 flags);
 
 /* 解除 va 的映射；成功 0，未映射 -1 */
 int vm_unmap_page(uint64 va);
+
+/* 修改 [va, va+len) 已映射页的 R/W/X 权限（prot 用 PROT_* 位） */
+int vm_mprotect(uint64 va, uint64 len, int prot);
 
 /* 从用户页池分配 n 个连续物理页，返回物理地址；失败 0 */
 uint64 vm_alloc_user_pages(int npages);
@@ -27,7 +34,27 @@ uint64 vm_alloc_user_pages(int npages);
 /* 从用户页池分配 1 页（已清零），返回物理地址；失败 0 */
 uint64 vm_alloc_user_page(void);
 
-/* 重置用户页池（运行下一个测试点前调用） */
+/* ---------------- 每进程地址空间 ---------------- */
+
+/* 新建一个页表根：复制内核/MMIO 映射，用户区为空。失败返回 0 */
+uint64 *vm_new_root(void);
+
+/* 临时把 vm_map_page 的目标页表切到 root（装载新进程时用）；传 0 恢复 */
+void vm_set_load_root(uint64 *root);
+
+/* 上下文切换时切到 p 的地址空间（p 为 0 或内核任务时用 boot 根） */
+void vm_switch(struct pcb_s *p);
+
+/* 复制 src 地址空间的全部用户页到 dst（fork 用） */
+int vm_copy_user(uint64 *dst, uint64 *src);
+
+/* 释放 root 里映射的所有用户物理页（不释放页表本身），并清空用户映射 */
+void vm_free_user(uint64 *root);
+
+/* 释放 root 的全部用户页和页表页 */
+void vm_destroy_root(uint64 *root);
+
+/* 重置用户页池和页表池（两个测试点之间、确认无用户进程时调用） */
 void vm_reset_user(void);
 
 /* 用户页池统计 */

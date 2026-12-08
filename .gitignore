@@ -8,3 +8,6 @@
 /kernel-la
 /kernel.elf
 /kernel.bin
+
+# 本地评测日志（tools/local_eval.sh 生成）
+/tools/results/

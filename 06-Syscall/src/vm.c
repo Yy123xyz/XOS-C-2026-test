@@ -1,4 +1,6 @@
 #include "vm.h"
+#include "process.h"
+#include "mm.h"
 #include "riscv.h"
 #include "string.h"
 #include "print.h"
@@ -6,17 +8,34 @@
 #define PTE_PPN_SHIFT 10
 #define PTE_FLAGS_MASK 0x3ffUL
 
-#define PAGE_TABLE_POOL 96
-#define USER_POOL_SIZE (64 * 1024 * 1024)
+/*
+ * 页表池：每个 4KB 页表页从这里分配，位图管理。
+ * 1024 页 = 4MB，足够成百上千次 fork 复用。
+ */
+#define PAGE_TABLE_POOL 1024
+#define PT_BITMAP_WORDS ((PAGE_TABLE_POOL + 63) / 64)
 
-static uint64 root_pt[512] __attribute__((aligned(4096)));
+/*
+ * 用户物理页池：位图分配，支持 fork 复制和进程退出回收。
+ */
+#define USER_POOL_SIZE (128 * 1024 * 1024)
+#define USER_POOL_PAGES (USER_POOL_SIZE / 4096)
+
+static uint64 boot_root[512] __attribute__((aligned(4096)));
 static uint64 pt_pool[PAGE_TABLE_POOL][512] __attribute__((aligned(4096)));
-static int pt_used;
-static int pt_reserved;
-static uint64 *user_l1;
+static uint64 pt_bits[PT_BITMAP_WORDS];
+static int pt_reserved_pages;
+static uint64 *boot_l1;
+static uint64 *load_root;
 
 static uint8 user_pool[USER_POOL_SIZE] __attribute__((aligned(4096)));
-static uint32 user_pool_used;
+static uint64 user_bits[USER_POOL_PAGES / 64];
+static uint64 user_used_pages;
+
+/* virtio-mmio 恒等映射所在的一级页表下标 */
+#define MMIO_VA   0x10000000UL
+#define MMIO_IDX  ((MMIO_VA >> 21) & 0x1ff)
+#define MMIO_PTE  pte_make(MMIO_VA, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D)
 
 static inline uint64 pte_pa(uint64 pte)
 {
@@ -28,21 +47,45 @@ static inline uint64 pte_make(uint64 pa, uint64 flags)
     return ((pa >> 12) << PTE_PPN_SHIFT) | flags;
 }
 
-static uint64 *pt_alloc(void)
+static inline int bit_test(const uint64 *bm, uint64 i)
 {
-    uint64 *p;
-
-    if (pt_used >= PAGE_TABLE_POOL)
-        return 0;
-    p = pt_pool[pt_used++];
-    memset(p, 0, 4096);
-    return p;
+    return (int)((bm[i / 64] >> (i % 64)) & 1);
 }
 
-/* 走到 va 对应的 PTE；alloc 非 0 时按需分配中间页表 */
-static uint64 *walk(uint64 va, int alloc)
+static inline void bit_set(uint64 *bm, uint64 i)
 {
-    uint64 *p = root_pt;
+    bm[i / 64] |= (1ULL << (i % 64));
+}
+
+static inline void bit_clear(uint64 *bm, uint64 i)
+{
+    bm[i / 64] &= ~(1ULL << (i % 64));
+}
+
+static uint64 *pt_alloc(void)
+{
+    for (int i = 0; i < PAGE_TABLE_POOL; i++) {
+        if (!bit_test(pt_bits, (uint64)i)) {
+            bit_set(pt_bits, (uint64)i);
+            memset(pt_pool[i], 0, 4096);
+            return pt_pool[i];
+        }
+    }
+    return 0;
+}
+
+static void pt_free(uint64 *p)
+{
+    int i = (int)((p - (uint64 *)pt_pool) / 512);
+
+    if (i >= 0 && i < PAGE_TABLE_POOL)
+        bit_clear(pt_bits, (uint64)i);
+}
+
+/* 在指定根页表里走到 va 对应的 PTE；alloc 非 0 时按需分配中间页表 */
+static uint64 *walk_in(uint64 *root, uint64 va, int alloc)
+{
+    uint64 *p = root;
 
     for (int level = 2; level > 0; level--) {
         uint64 idx = (va >> (12 + 9 * level)) & 0x1ff;
@@ -66,6 +109,16 @@ static uint64 *walk(uint64 va, int alloc)
     return &p[(va >> 12) & 0x1ff];
 }
 
+/* 当前应写入哪个页表：装载新进程时由外部指定，否则用当前进程的根 */
+static uint64 *active_root(void)
+{
+    if (load_root)
+        return load_root;
+    if (current_process && current_process->vm_root)
+        return current_process->vm_root;
+    return boot_root;
+}
+
 int vm_map_page(uint64 va, uint64 pa, uint64 flags)
 {
     uint64 *pte;
@@ -75,7 +128,7 @@ int vm_map_page(uint64 va, uint64 pa, uint64 flags)
     if (pa & 0xfff)
         return -1;
 
-    pte = walk(va, 1);
+    pte = walk_in(active_root(), va, 1);
     if (!pte)
         return -1;
 
@@ -88,7 +141,7 @@ int vm_unmap_page(uint64 va)
     uint64 *pte;
 
     va &= ~0xfffUL;
-    pte = walk(va, 0);
+    pte = walk_in(active_root(), va, 0);
     if (!pte || !(*pte & PTE_V))
         return -1;
     *pte = 0;
@@ -96,10 +149,101 @@ int vm_unmap_page(uint64 va)
     return 0;
 }
 
+/*
+ * 修改已映射页的权限。glibc 分配线程栈时先 mmap(PROT_NONE)，
+ * 再 mprotect(PROT_READ|PROT_WRITE)；如果 mprotect 是空操作，
+ * 线程一写栈就 store page fault。
+ */
+int vm_mprotect(uint64 va, uint64 len, int prot)
+{
+    uint64 start = va & ~0xfffUL;
+    uint64 end = PGROUNDUP(va + len);
+
+    for (uint64 v = start; v < end; v += PGSIZE) {
+        uint64 *pte = walk_in(active_root(), v, 0);
+        uint64 flags;
+
+        if (!pte || !(*pte & PTE_V))
+            continue;
+        if (!(*pte & (PTE_R | PTE_W | PTE_X)) &&
+            (*pte & PTE_V))
+            continue;   /* 指向下一级页表，不是叶子 */
+
+        flags = *pte & ~(PTE_R | PTE_W | PTE_X);
+        if (prot & PROT_WRITE)
+            flags |= PTE_R | PTE_W;   /* RISC-V：W=1 时 R 必须为 1 */
+        else if (prot & PROT_READ)
+            flags |= PTE_R;
+        if (prot & PROT_EXEC)
+            flags |= PTE_X;
+        *pte = flags;
+    }
+
+    sfence_vma();
+    return 0;
+}
+
+/* ---------------- 用户物理页池 ---------------- */
+
+uint64 vm_alloc_user_pages(int npages)
+{
+    uint64 start = 0, i = 0;
+
+    if (npages <= 0 || npages > USER_POOL_PAGES)
+        return 0;
+
+    /* 先在已使用区间里找一段连续空闲页（回收后的空洞） */
+    while (i + (uint64)npages <= user_used_pages) {
+        if (bit_test(user_bits, i)) {
+            i++;
+            continue;
+        }
+        {
+            uint64 j = i;
+
+            while (j < i + (uint64)npages && !bit_test(user_bits, j))
+                j++;
+            if (j == i + (uint64)npages) {
+                start = i;
+                goto found;
+            }
+            i = j + 1;
+        }
+    }
+
+    /* 没有空洞，从高水位往后扩展 */
+    if ((uint64)npages > USER_POOL_PAGES - user_used_pages)
+        return 0;
+    start = user_used_pages;
+    user_used_pages += (uint64)npages;
+
+found:
+    for (i = 0; i < (uint64)npages; i++)
+        bit_set(user_bits, start + i);
+
+    {
+        uint64 pa = (uint64)(uintptr)(user_pool + start * 4096);
+
+        memset((void *)(uintptr)pa, 0, (uint64)npages * 4096);
+        return pa;
+    }
+}
+
 uint64 vm_alloc_user_page(void)
 {
     return vm_alloc_user_pages(1);
 }
+
+static void vm_free_user_page(uint64 pa)
+{
+    uint64 base = (uint64)(uintptr)user_pool;
+
+    if (pa < base || pa >= base + USER_POOL_SIZE)
+        return;
+    bit_clear(user_bits, (pa - base) / 4096);
+}
+
+/* ---------------- 根页表 ---------------- */
 
 static void map_kernel_identity(void)
 {
@@ -111,40 +255,30 @@ static void map_kernel_identity(void)
     if (!l1)
         return;
 
-    /* 恒等映射前 128MB：0x80000000..0x88000000，2MB 大页 */
-    root_pt[(0x80000000UL >> 30) & 0x1ff] = pte_make((uint64)(uintptr)l1, PTE_V);
-    for (int i = 0; i < 64; i++) {
+    /*
+     * 恒等映射整段 0x80000000..0xC0000000（1GB，2MB 大页）。
+     * 用户页池 / 页表池都在内核 .bss 里，必须让 S-mode 能访问；
+     * 同时对未来扩大的内核堆留足余量。
+     */
+    boot_root[(0x80000000UL >> 30) & 0x1ff] =
+        pte_make((uint64)(uintptr)l1, PTE_V);
+    for (int i = 0; i < 512; i++) {
         uint64 pa = 0x80000000UL + (uint64)i * (2 * 1024 * 1024);
+
         l1[i] = pte_make(pa, flags);
     }
 }
 
 static void map_mmio(void)
 {
-    uint64 *l1 = pt_alloc();
-    uint64 idx;
-
-    if (!l1)
+    boot_l1 = pt_alloc();
+    if (!boot_l1)
         return;
 
-    root_pt[0] = pte_make((uint64)(uintptr)l1, PTE_V);
-    user_l1 = l1;
-
-    /*
-     * virtio-mmio 在 0x10001000..0x10008000。
-     * 用 2MB 恒等映射覆盖 0x10000000..0x10200000，只读可写、不可执行。
-     */
-    idx = (0x10000000UL >> 21) & 0x1ff;
-    l1[idx] = pte_make(0x10000000UL,
-                       PTE_V | PTE_R | PTE_W | PTE_A | PTE_D);
+    boot_root[0] = pte_make((uint64)(uintptr)boot_l1, PTE_V);
+    boot_l1[MMIO_IDX] = MMIO_PTE;
 }
 
-/*
- * virtio-blk-pci 的 BAR4 被驱动分配在 0x40000000（QEMU virt 的
- * PCIe MMIO 窗口起点）。开启 Sv39 后必须让 S-mode 仍能访问这段
- * 物理地址，否则后续 ext4/runner 读盘会 page fault。
- * 只映射前 2MB（一个 2MB 大页），足够所有 virtio 寄存器。
- */
 static void map_pci_mmio(void)
 {
     uint64 *l1 = pt_alloc();
@@ -152,7 +286,7 @@ static void map_pci_mmio(void)
     if (!l1)
         return;
 
-    root_pt[(0x40000000UL >> 30) & 0x1ff] =
+    boot_root[(0x40000000UL >> 30) & 0x1ff] =
         pte_make((uint64)(uintptr)l1, PTE_V);
     l1[(0x40000000UL >> 21) & 0x1ff] =
         pte_make(0x40000000UL, PTE_V | PTE_R | PTE_W | PTE_A | PTE_D);
@@ -160,56 +294,186 @@ static void map_pci_mmio(void)
 
 void vm_init(void)
 {
-    memset(root_pt, 0, sizeof(root_pt));
+    memset(boot_root, 0, sizeof(boot_root));
     memset(pt_pool, 0, sizeof(pt_pool));
-    pt_used = 0;
-    user_pool_used = 0;
+    memset(pt_bits, 0, sizeof(pt_bits));
+    memset(user_bits, 0, sizeof(user_bits));
+    user_used_pages = 0;
+    load_root = 0;
 
     map_kernel_identity();
     map_mmio();
     map_pci_mmio();
-    pt_reserved = pt_used;
+    pt_reserved_pages = 3;   /* kernel l1 / boot user l1 / PCIe l1 */
 
     /* S-mode 需要访问 U=1 的页（用户栈 / 用户缓冲区），打开 SUM */
     w_sstatus(r_sstatus() | SSTATUS_SUM);
 
-    w_satp(MAKE_SATP(root_pt));
+    w_satp(MAKE_SATP(boot_root));
     sfence_vma();
-    printf("vm: Sv39 enabled\n");
+    printf("vm: Sv39 enabled (per-process roots)\n");
 }
 
-uint64 vm_alloc_user_pages(int npages)
+uint64 *vm_new_root(void)
 {
-    uint32 bytes;
-    uint64 pa;
+    uint64 *root = pt_alloc();
+    uint64 *l1 = pt_alloc();
 
-    if (npages <= 0)
+    if (!root || !l1)
         return 0;
 
-    bytes = (uint32)npages * 4096;
-    if (user_pool_used + bytes > USER_POOL_SIZE)
-        return 0;
+    root[0] = pte_make((uint64)(uintptr)l1, PTE_V);
+    root[1] = boot_root[1];
+    root[2] = boot_root[2];
+    l1[MMIO_IDX] = MMIO_PTE;
+    return root;
+}
 
-    pa = (uint64)(uintptr)(user_pool + user_pool_used);
-    user_pool_used += bytes;
-    memset(user_pool + user_pool_used - bytes, 0, bytes);
-    return pa;
+void vm_set_load_root(uint64 *root)
+{
+    load_root = root;
+}
+
+void vm_switch(struct pcb_s *p)
+{
+    uint64 *root = (p && p->vm_root) ? p->vm_root : boot_root;
+
+    w_satp(MAKE_SATP(root));
+    sfence_vma();
+    /* 复制出来的代码页换了物理页，刷新指令缓存 */
+    asm volatile("fence.i" ::: "memory");
+}
+
+int vm_copy_user(uint64 *dst, uint64 *src)
+{
+    uint64 *sl1, *dl1;
+
+    if (!dst || !src || !(src[0] & PTE_V) || !(dst[0] & PTE_V))
+        return -1;
+
+    sl1 = (uint64 *)(uintptr)pte_pa(src[0]);
+    dl1 = (uint64 *)(uintptr)pte_pa(dst[0]);
+
+    for (int i = 0; i < 512; i++) {
+        uint64 se = sl1[i];
+
+        if (i == MMIO_IDX) {
+            dl1[i] = se;
+            continue;
+        }
+        if (!(se & PTE_V))
+            continue;
+        if (se & (PTE_R | PTE_W | PTE_X)) {
+            /* 非用户大页（只可能是内核/MMIO），共享即可 */
+            dl1[i] = se;
+            continue;
+        }
+
+        {
+            uint64 *sl0 = (uint64 *)(uintptr)pte_pa(se);
+            uint64 *dl0 = pt_alloc();
+
+            if (!dl0)
+                return -1;
+
+            for (int j = 0; j < 512; j++) {
+                uint64 le = sl0[j];
+
+                if (!(le & PTE_V))
+                    continue;
+
+                if (le & PTE_U) {
+                    uint64 old_pa = pte_pa(le);
+                    uint64 new_pa = vm_alloc_user_page();
+
+                    if (!new_pa)
+                        return -1;
+                    memcpy((void *)(uintptr)new_pa,
+                           (void *)(uintptr)old_pa, PGSIZE);
+                    dl0[j] = pte_make(new_pa, le & PTE_FLAGS_MASK);
+                } else {
+                    dl0[j] = le;
+                }
+            }
+            dl1[i] = pte_make((uint64)(uintptr)dl0, PTE_V);
+        }
+    }
+    return 0;
+}
+
+void vm_free_user(uint64 *root)
+{
+    uint64 *l1;
+
+    if (!root || !(root[0] & PTE_V))
+        return;
+
+    l1 = (uint64 *)(uintptr)pte_pa(root[0]);
+    for (int i = 0; i < 512; i++) {
+        uint64 e = l1[i];
+
+        if (i == MMIO_IDX || !(e & PTE_V))
+            continue;
+        if (e & (PTE_R | PTE_W | PTE_X)) {
+            l1[i] = 0;
+            continue;
+        }
+
+        {
+            uint64 *l0 = (uint64 *)(uintptr)pte_pa(e);
+
+            for (int j = 0; j < 512; j++) {
+                uint64 le = l0[j];
+
+                if ((le & PTE_V) && (le & PTE_U))
+                    vm_free_user_page(pte_pa(le));
+            }
+            pt_free(l0);
+            l1[i] = 0;
+        }
+    }
+}
+
+void vm_destroy_root(uint64 *root)
+{
+    uint64 *l1;
+
+    if (!root || root == boot_root || !(root[0] & PTE_V))
+        return;
+
+    l1 = (uint64 *)(uintptr)pte_pa(root[0]);
+    vm_free_user(root);
+    pt_free(l1);
+    root[0] = 0;
+    root[1] = 0;
+    root[2] = 0;
+    pt_free(root);
 }
 
 void vm_reset_user(void)
 {
     /*
-     * 清掉低地址用户映射（保留 MMIO 大页），释放用户页池和
-     * 用户页表。下一个测试点重新建立映射。
+     * 只在确认没有存活用户进程时调用（测试点之间）。
+     * 清空用户页池、页表池和 boot 根的用户映射。
      */
-    if (user_l1) {
-        memset(user_l1, 0, 4096);
-        user_l1[(0x10000000UL >> 21) & 0x1ff] =
-            pte_make(0x10000000UL,
-                     PTE_V | PTE_R | PTE_W | PTE_A | PTE_D);
+    memset(user_bits, 0, sizeof(user_bits));
+    user_used_pages = 0;
+
+    memset(pt_bits, 0, sizeof(pt_bits));
+    for (int i = 0; i < pt_reserved_pages; i++)
+        bit_set(pt_bits, (uint64)i);
+
+    if (boot_l1) {
+        memset(boot_l1, 0, 4096);
+        boot_l1[MMIO_IDX] = MMIO_PTE;
     }
-    pt_used = pt_reserved;
-    user_pool_used = 0;
+
+    /*
+     * 页表内容已经改变，必须刷新 TLB。否则上一个测试点留下的
+     * 旧翻译会继续命中，新测试点读写到已复用的物理页（表现为
+     * 静态测例之后跑动态测例时跳到 0 / 随机指令异常）。
+     */
+    sfence_vma();
 }
 
 uint64 vm_user_pool_size(void)
@@ -219,5 +483,5 @@ uint64 vm_user_pool_size(void)
 
 uint64 vm_user_pool_used(void)
 {
-    return user_pool_used;
+    return user_used_pages * 4096;
 }

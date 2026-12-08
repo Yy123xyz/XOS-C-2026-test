@@ -106,9 +106,36 @@
 trap_vector:
 	# save context.
     save_all
+
+    /*
+     * 按 trap 来源选择 C handler 的栈：
+     *
+     * - U-mode（SPP=0）：用进程的内核栈。save_all 之后 sp 正好指向
+     *   pcb->trapframe（内核栈顶），绝不能碰用户栈：旧实现把 sp 换回
+     *   用户 sp 再 call trap，内核栈帧会覆盖 sp 下方仍在使用的用户
+     *   数据（ld.so 的路径缓冲区就在这里，动态链接时必现）。
+     *
+     * - S-mode（SPP=1）：内核任务（内置自测 / idle）的栈本身就是
+     *   这块内核栈。若仍从 trapframe 顶部往下压 C 栈帧，会覆盖任务
+     *   自己的活动栈帧，所以沿用任务原来的 sp。
+     */
     move  a0, sp
-    csrrw sp, sscratch,sp
-    call trap
+    ld    t0, 32*SIZE_REG(sp)      # saved sstatus
+    li    t1, 0x100                # SSTATUS_SPP
+    and   t0, t0, t1
+    bnez  t0, .Ltrap_from_smode
+
+    /* U-mode：内核栈 + sscratch 指回 trapframe（防嵌套异常写用户栈） */
+    csrw  sscratch, sp
+    call  trap
+    j     .Ltrap_done
+
+.Ltrap_from_smode:
+    /* S-mode：换回任务自身的栈，老代码路径 */
+    csrrw sp, sscratch, sp
+    call  trap
+
+.Ltrap_done:
     move t6,a0
     # sp should be the same as before "jal trap"
     .globl __trapret

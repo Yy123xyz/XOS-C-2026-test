@@ -2,6 +2,7 @@
 #include "process.h"
 #include "riscv.h"
 #include "vm.h"
+#include "print.h"
 
 /*
  * 用户态 brk / mmap。
@@ -20,22 +21,26 @@
 #define BRK_VA_BASE     0x20000000UL
 #define BRK_VA_SLOT     0x01000000UL
 #define MMAP_VA_BASE    0x30000000UL
-#define MMAP_VA_SLOT    0x00800000UL
+/* 64MB：容纳 libc/ld.so、pthread 线程栈和 iozone 这类大缓冲 */
+#define MMAP_VA_SLOT    0x04000000UL
 #define USER_VA_LIMIT   0x40000000UL
 
-static uint64 slot_of(pcb_t *p)
-{
-    return (uint64)(p->pid & 15);
-}
-
+/*
+ * 每个进程有独立页表，不同进程使用相同 VA 不会冲突；
+ * fork 复制地址空间时子进程也必须沿用父进程的布局。
+ * 因此这里用固定基址，而不是按 pid 分槽——按 pid 分槽会让
+ * fork 出来的子进程 mmap_top 和基址不匹配（越界失败）。
+ */
 static uint64 brk_base_of(pcb_t *p)
 {
-    return BRK_VA_BASE + slot_of(p) * BRK_VA_SLOT;
+    (void)p;
+    return BRK_VA_BASE;
 }
 
 static uint64 mmap_base_of(pcb_t *p)
 {
-    return MMAP_VA_BASE + slot_of(p) * MMAP_VA_SLOT;
+    (void)p;
+    return MMAP_VA_BASE;
 }
 
 void mm_init(void)
@@ -95,14 +100,24 @@ uint64 mm_mmap(uint64 addr, uint64 length, int prot, int flags,
 {
     pcb_t *p = curr_proc();
     uint64 len, va, pa, pgflags;
+    uint64 fsize = 0;
     int npages;
+    int file_backed = !(flags & MAP_ANONYMOUS);
 
-    (void)offset;
-
+    /* 用户态 mmap 失败统一返回 MAP_FAILED(-1)（课程 libc 直接比较 -1） */
     if (p == 0 || length == 0)
-        return (uint64)-EINVAL;
-    if (!(flags & MAP_ANONYMOUS))
-        return (uint64)-ENODEV;
+        return (uint64)-1;
+
+    /*
+     * 文件映射：动态链接器用 open(ld.so/libc) + mmap(fd, offset)
+     * 把共享库加载进进程地址空间；basic 的 mmap 测例映射内存 FS 文件。
+     */
+    if (file_backed) {
+        if (fd < 0 || offset < 0 || (offset & 0xfff) != 0)
+            return (uint64)-1;
+        if (fs_fd_file_size(fd, &fsize) != 0)
+            return (uint64)-1;
+    }
 
     len = PGROUNDUP(length);
     npages = (int)(len / PGSIZE);
@@ -110,20 +125,23 @@ uint64 mm_mmap(uint64 addr, uint64 length, int prot, int flags,
     if (flags & MAP_FIXED) {
         va = PGROUNDDOWN(addr);
         if (va < 0x10000UL || va + len > USER_VA_LIMIT)
-            return (uint64)-EINVAL;
+            return (uint64)-1;
+        /* MAP_FIXED 语义：覆盖已有映射，先解除旧页 */
+        for (int i = 0; i < npages; i++)
+            vm_unmap_page(va + (uint64)i * PGSIZE);
     } else {
         if (p->mmap_top == 0)
             p->mmap_top = mmap_base_of(p);
         va = PGROUNDUP(p->mmap_top);
         if (va < mmap_base_of(p) ||
             va + len > mmap_base_of(p) + MMAP_VA_SLOT)
-            return (uint64)-ENOMEM;
+            return (uint64)-1;
         p->mmap_top = va + len;
     }
 
     pa = vm_alloc_user_pages(npages);
     if (!pa)
-        return (uint64)-ENOMEM;
+        return (uint64)-1;
 
     pgflags = PTE_U | PTE_A | PTE_D;
     if (prot & PROT_WRITE)
@@ -139,7 +157,21 @@ uint64 mm_mmap(uint64 addr, uint64 length, int prot, int flags,
     for (int i = 0; i < npages; i++) {
         if (vm_map_page(va + (uint64)i * PGSIZE, pa + (uint64)i * PGSIZE,
                         pgflags) != 0)
-            return (uint64)-ENOMEM;
+            return (uint64)-1;
+    }
+
+    if (file_backed) {
+        for (int i = 0; i < npages; i++) {
+            uint64 off = (uint64)offset + (uint64)i * PGSIZE;
+            uint64 dst = pa + (uint64)i * PGSIZE;
+            uint32 n;
+
+            if (off >= fsize)
+                break;   /* 剩余页保持 allocator 清零后的内容（.bss） */
+            n = (fsize - off > PGSIZE) ? PGSIZE : (uint32)(fsize - off);
+            if (fs_read_at(fd, off, (void *)(uintptr)dst, n) != (int)n)
+                return (uint64)-1;
+        }
     }
 
     return va;
@@ -162,9 +194,8 @@ int64 mm_munmap(uint64 addr, uint64 length)
 
 int64 mm_mprotect(uint64 addr, uint64 length, int prot)
 {
-    (void)addr;
-    (void)length;
-    (void)prot;
-    /* 极简实现：权限不细分，测例里的 PROT_NONE 检查较少 */
+    if (length == 0)
+        return -EINVAL;
+    vm_mprotect(addr, length, prot);
     return 0;
 }

@@ -6,7 +6,8 @@ ENTRY(_start)
 
 MEMORY
 {
-   ram   (wxa!ri) : ORIGIN = 0x80200000, LENGTH = 0x7E00000
+   /* 128MB 用户页池 + 4MB 页表池都放在 .bss，给足链接区空间 */
+   ram   (wxa!ri) : ORIGIN = 0x80200000, LENGTH = 0x20000000
 }
 
 

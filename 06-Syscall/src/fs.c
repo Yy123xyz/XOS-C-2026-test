@@ -1,4 +1,5 @@
 #include "fs.h"
+#include "ext4.h"
 #include "sbi.h"
 #include "print.h"
 #include "process.h"
@@ -33,7 +34,31 @@ typedef struct {
 static fs_node nodes[FS_MAX_NODES];
 static int node_count;
 
-static int cwd_node = 0;
+/*
+ * 当前目录是每进程状态（POSIX：chdir 只影响调用者）。
+ * boot 阶段还没有 current_process 时退回这两个全局变量。
+ */
+static int boot_cwd_node;
+static char boot_ext4_cwd[FS_PATH_MAX];
+
+static int *cwd_node_ptr(void)
+{
+    return current_process ? &current_process->cwd_node : &boot_cwd_node;
+}
+
+static char *ext4_cwd_ptr(void)
+{
+    return current_process ? current_process->ext4_cwd : boot_ext4_cwd;
+}
+
+#define cwd_node (*cwd_node_ptr())
+
+/*
+ * EXT4 上的当前工作目录（相对磁盘根，"" 表示根）。
+ * 内存 FS 的 cwd_node 和它互斥：进入磁盘目录后 cwd_node 回到根，
+ * 磁盘相对路径都拼到 ext4_cwd 后面解析。
+ */
+#define ext4_cwd (ext4_cwd_ptr())
 
 /* 当前进程的 fd 表 */
 static fs_fd *fdt(void)
@@ -128,6 +153,9 @@ void fs_init(void)
             current_process->fds[i].used = 0;
             current_process->fds[i].kind = FD_KIND_NODE;
             current_process->fds[i].pipe = -1;
+            current_process->fds[i].ext4_ino = 0;
+            current_process->fds[i].ext4_is_dir = 0;
+            current_process->fds[i].ext4_size = 0;
         }
     }
     for (int i = 0; i < FS_MAX_PIPES; i++) {
@@ -142,6 +170,7 @@ void fs_init(void)
     /* 根目录 */
     fs_create_node(-1, "/", FS_DIR);
     cwd_node = 0;
+    ext4_cwd[0] = 0;
 
     /* 预置一个只读文件，用来测试 open + read */
     int hello = fs_create_node(0, "hello.txt", FS_FILE);
@@ -154,6 +183,45 @@ void fs_init(void)
 
     /* 再放一个空文件，测试不带 O_CREATE 打开已存在文件 */
     fs_create_node(0, "empty.txt", FS_FILE);
+
+    /*
+     * 最小的 /proc 视图：busybox 的 df/free/ps 会先读这些。
+     * 内容能骗过解析即可，不追求真实内核状态。
+     */
+    {
+        int proc = fs_create_node(0, "proc", FS_DIR);
+        int mounts, meminfo, dev, misc;
+
+        mounts = fs_create_node(proc, "mounts", FS_FILE);
+        fs_set_file_data(mounts,
+            "rootfs / rootfs rw 0 0\n"
+            "/dev/root / ext4 rw 0 0\n");
+        meminfo = fs_create_node(proc, "meminfo", FS_FILE);
+        fs_set_file_data(meminfo,
+            "MemTotal: 1048576 kB\n"
+            "MemFree: 524288 kB\n"
+            "MemAvailable: 524288 kB\n"
+            "Buffers: 0 kB\n"
+            "Cached: 0 kB\n"
+            "SwapTotal: 0 kB\n"
+            "SwapFree: 0 kB\n");
+
+        dev = fs_create_node(0, "dev", FS_DIR);
+        fs_create_node(dev, "null", FS_FILE);   /* shell 后台任务会重定向到这里 */
+        misc = fs_create_node(dev, "misc", FS_DIR);
+        fs_create_node(misc, "rtc", FS_FILE);
+
+        /*
+         * PATH 里的 busybox applet 占位：execve 看到内存 FS 中的
+         * /bin/<name> 时会改跑 root 下的 busybox，由 argv[0] 选 applet。
+         */
+        {
+            int bin = fs_create_node(0, "bin", FS_DIR);
+            fs_create_node(bin, "ls", FS_FILE);
+            fs_create_node(bin, "sleep", FS_FILE);
+            fs_create_node(bin, "sh", FS_FILE);
+        }
+    }
 }
 
 /*
@@ -253,9 +321,17 @@ static int fs_create_path(int start, const char *path, int type)
 
 static int fs_alloc_fd(void)
 {
-    for (int i = 3; i < FS_MAX_FDS; i++) {
-        if (!fdt()[i].used)
-            return i;
+    /*
+     * POSIX：open 返回最小空闲 fd。0/1/2 默认是“隐式打开的控制台”，
+     * 只有被 close 过（FD_KIND_CLOSED）才参与分配——ash 启动后台
+     * 任务时会先 close(0) 再 open("/dev/null")，并断言返回 0。
+     */
+    for (int i = 0; i < FS_MAX_FDS; i++) {
+        if (fdt()[i].used)
+            continue;
+        if (i < 3 && fdt()[i].kind != FD_KIND_CLOSED)
+            continue;
+        return i;
     }
     return -1;
 }
@@ -271,6 +347,131 @@ static int fs_resolve_dirfd(int dirfd, const char *path)
     return -1;
 }
 
+/*
+ * 内存 FS 里找不到时，再去 EXT4 磁盘上找。
+ *
+ * 动态链接器（ld.so）需要 open("/lib/libc.so.6") 这类只读访问，
+ * 这里只支持只读打开；写操作仍然落在内存 FS（可写 overlay）。
+ * 路径按 EXT4 根目录解析，绝对路径直接可用。
+ */
+/*
+ * 把用户路径转成 EXT4 根目录下的路径：
+ *   - 绝对路径原样使用；
+ *   - 相对路径拼到 ext4_cwd 后面。
+ */
+/*
+ * 就地规范化 ext4 相对路径：去掉空段、"."，折叠 ".."。
+ * busybox/sh 传进来的路径经常是 "./run-all.sh"、"../lib/x"，
+ * ext4_lookup 按组件匹配，不认识 "." 和 ".."。
+ */
+static void fs_path_normalize(char *s, int max)
+{
+    char out[FS_PATH_MAX];
+    int n = 0, i = 0;
+
+    while (s[i]) {
+        int j, len;
+
+        while (s[i] == '/')
+            i++;
+        if (!s[i])
+            break;
+        j = i;
+        while (s[j] && s[j] != '/')
+            j++;
+        len = j - i;
+
+        if (len == 1 && s[i] == '.') {
+            /* 当前目录：跳过 */
+        } else if (len == 2 && s[i] == '.' && s[i + 1] == '.') {
+            while (n > 0 && out[n - 1] != '/')
+                n--;
+            if (n > 0)
+                n--;
+        } else {
+            if (n > 0 && n < max - 1)
+                out[n++] = '/';
+            for (int k = 0; k < len && n < max - 1; k++)
+                out[n++] = s[i + k];
+        }
+        i = j;
+    }
+    out[n] = 0;
+    for (int k = 0; k <= n; k++)
+        s[k] = out[k];
+}
+
+static const char *fs_ext4_path(const char *path, char *buf, int max)
+{
+    int n = 0;
+
+    if (path[0] == '/' || ext4_cwd[0] == 0) {
+        while (*path && n < max - 1)
+            buf[n++] = *path++;
+        buf[n] = 0;
+    } else {
+        while (ext4_cwd[n] && n < max - 1) {
+            buf[n] = ext4_cwd[n];
+            n++;
+        }
+        if (n < max - 1)
+            buf[n++] = '/';
+        while (*path && n < max - 1)
+            buf[n++] = *path++;
+        buf[n] = 0;
+    }
+
+    fs_path_normalize(buf, max);
+    return buf;
+}
+
+/* full 是已经相对 EXT4 根解析好的路径 */
+static int fs_open_ext4_full(const char *full, int flags)
+{
+    uint32 ino;
+    uint8 type;
+    uint64 size;
+    int fd;
+
+    if (!ext4_present())
+        return -1;
+    if ((flags & O_ACCMODE) != O_RDONLY)
+        return -1;
+    if (flags & (O_CREATE | O_TRUNC))
+        return -1;
+
+    if (ext4_lookup(full, &ino, &type, &size) != 0) {
+#ifdef FS_DEBUG
+        printf("fs: ext4 miss '%s'\n", full);
+#endif
+        return -1;
+    }
+
+    fd = fs_alloc_fd();
+    if (fd < 0)
+        return -EMFILE;
+
+    fdt()[fd].used = 1;
+    fdt()[fd].node = -1;
+    fdt()[fd].offset = 0;
+    fdt()[fd].flags = flags;
+    fdt()[fd].kind = FD_KIND_EXT4;
+    fdt()[fd].pipe = -1;
+    fdt()[fd].ext4_ino = ino;
+    fdt()[fd].ext4_is_dir = (type == EXT4_FT_DIR) ? 1 : 0;
+    fdt()[fd].ext4_size = size;
+    str_copy(fdt()[fd].ext4_path, full, FS_PATH_MAX);
+    return fd;
+}
+
+static int fs_open_ext4(const char *path, int flags)
+{
+    char full[FS_PATH_MAX];
+
+    path = fs_ext4_path(path, full, sizeof(full));
+    return fs_open_ext4_full(path, flags);
+}
+
 int fs_openat(int dirfd, const char *path, int flags, int mode)
 {
     int start, node, fd;
@@ -280,12 +481,56 @@ int fs_openat(int dirfd, const char *path, int flags, int mode)
     if (path == 0 || path[0] == 0)
         return -ENOENT;
 
+    /*
+     * dirfd 指向已经打开的 EXT4 目录时（basic 的 openat 测例），
+     * 把相对路径拼到该目录的磁盘路径后面。
+     */
+    if (dirfd >= 0 && dirfd < FS_MAX_FDS && fdt()[dirfd].used &&
+        fdt()[dirfd].kind == FD_KIND_EXT4 && fdt()[dirfd].ext4_is_dir) {
+        char full[FS_PATH_MAX];
+        int efd, n;
+
+        if (path[0] == '/') {
+            str_copy(full, path, FS_PATH_MAX);
+        } else {
+            str_copy(full, fdt()[dirfd].ext4_path, FS_PATH_MAX);
+            n = str_len(full);
+            if (n < FS_PATH_MAX - 1)
+                full[n++] = '/';
+            str_copy(full + n, path, FS_PATH_MAX - n);
+        }
+        fs_path_normalize(full, FS_PATH_MAX);
+
+        efd = fs_open_ext4_full(full, flags);
+        if (efd >= 0 || efd != -1)
+            return efd;
+
+        if (flags & O_CREATE) {
+            const char *base = full;
+
+            for (const char *q = full; *q; q++)
+                if (*q == '/')
+                    base = q + 1;
+            node = fs_create_path(0, base, FS_FILE);
+            if (node < 0)
+                return -ENOSPC;
+            goto make_node_fd;
+        }
+        return -ENOENT;
+    }
+
     start = fs_resolve_dirfd(dirfd, path);
     if (start < 0)
         return -EBADF;
 
     node = fs_lookup(start, path);
     if (node < 0) {
+        fd = fs_open_ext4(path, flags);
+        if (fd >= 0)
+            return fd;
+        if (fd != -1)
+            return fd;
+
         if (!(flags & O_CREATE))
             return -ENOENT;
         node = fs_create_path(start, path, FS_FILE);
@@ -300,6 +545,7 @@ int fs_openat(int dirfd, const char *path, int flags, int mode)
     if (nodes[node].type == FS_DIR && (flags & (O_WRONLY | O_RDWR)))
         return -EISDIR;
 
+make_node_fd:
     fd = fs_alloc_fd();
     if (fd < 0)
         return -EMFILE;
@@ -310,6 +556,10 @@ int fs_openat(int dirfd, const char *path, int flags, int mode)
     fdt()[fd].flags = flags;
     fdt()[fd].kind = FD_KIND_NODE;
     fdt()[fd].pipe = -1;
+    fdt()[fd].ext4_ino = 0;
+    fdt()[fd].ext4_is_dir = 0;
+    fdt()[fd].ext4_size = 0;
+    fdt()[fd].ext4_path[0] = 0;
 
     if (nodes[node].type == FS_FILE) {
         if ((flags & O_TRUNC) && (flags & (O_WRONLY | O_RDWR)))
@@ -326,14 +576,18 @@ int fs_close(int fd)
     if (fd < 0 || fd >= FS_MAX_FDS)
         return -EBADF;
 
-    /* 0/1/2 是标准输入输出，允许 close 但不真正释放 */
-    if (fd < 3)
-        return 0;
-
-    if (!fdt()[fd].used)
+    if (!fdt()[fd].used) {
+        if (fd < 3) {
+            /* 显式关闭 0/1/2（或重复 close）后允许 open 重新拿到它 */
+            fdt()[fd].kind = FD_KIND_CLOSED;
+            return 0;
+        }
         return -EBADF;
+    }
 
-    if (fdt()[fd].kind != FD_KIND_NODE) {
+    /* 管道/串口 fd 需要维护引用计数 */
+    if (fdt()[fd].kind != FD_KIND_NODE &&
+        fdt()[fd].kind != FD_KIND_CONSOLE) {
         int pi = fdt()[fd].pipe;
 
         if (pi >= 0 && pi < FS_MAX_PIPES) {
@@ -347,6 +601,7 @@ int fs_close(int fd)
     }
 
     fdt()[fd].used = 0;
+    fdt()[fd].kind = (fd < 3) ? FD_KIND_CLOSED : FD_KIND_NODE;
     return 0;
 }
 
@@ -355,10 +610,34 @@ int fs_read(int fd, void *buf, int count)
     fs_node *node;
     int n;
 
-    if (fd == 0)
-        return 0; /* 没有键盘输入，读标准输入返回 0 */
+    /* 标准输入未重定向时没有键盘，直接 EOF；重定向后按普通 fd 读 */
+    if (fd == 0 && !fdt()[0].used && fdt()[0].kind != FD_KIND_CLOSED)
+        return 0;
     if (fd < 0 || fd >= FS_MAX_FDS || !fdt()[fd].used || buf == 0 || count < 0)
         return -EBADF;
+
+    /* 串口 fd 只写，读直接 EOF */
+    if (fdt()[fd].kind == FD_KIND_CONSOLE)
+        return 0;
+
+    if (fdt()[fd].kind == FD_KIND_EXT4) {
+        int64 off = fdt()[fd].offset;
+        int64 remain;
+
+        if (fdt()[fd].ext4_is_dir)
+            return -EISDIR;
+        remain = (off >= 0 && (uint64)off < fdt()[fd].ext4_size)
+                     ? (int64)(fdt()[fd].ext4_size - (uint64)off)
+                     : 0;
+        n = (int)((count < remain) ? count : remain);
+        if (n <= 0)
+            return 0;
+        n = ext4_read(fdt()[fd].ext4_ino, (uint64)off, buf, (uint32)n);
+        if (n < 0)
+            return -EIO;
+        fdt()[fd].offset += n;
+        return n;
+    }
 
     if (fdt()[fd].kind != FD_KIND_NODE) {
         int pi = fdt()[fd].pipe;
@@ -403,6 +682,152 @@ int fs_read(int fd, void *buf, int count)
     return n;
 }
 
+/* 查询 fd 是否指向普通文件；用于 mmap 的文件映射 */
+int fs_fd_file_size(int fd, uint64 *size)
+{
+    if (size == 0)
+        return -EINVAL;
+    if (fd < 0 || fd >= FS_MAX_FDS || !fdt() || !fdt()[fd].used)
+        return -EBADF;
+
+    if (fdt()[fd].kind == FD_KIND_EXT4) {
+        if (fdt()[fd].ext4_is_dir)
+            return -EISDIR;
+        *size = fdt()[fd].ext4_size;
+        return 0;
+    }
+    if (fdt()[fd].kind == FD_KIND_NODE) {
+        fs_node *node = &nodes[fdt()[fd].node];
+
+        if (node->type != FS_FILE)
+            return -EISDIR;
+        *size = (uint64)node->size;
+        return 0;
+    }
+    return -ENODEV;
+}
+
+/* execve 用：路径是否落在内存 FS（bin 下的 busybox applet 占位） */
+int fs_mem_exists(const char *path)
+{
+    if (path == 0 || path[0] == 0)
+        return 0;
+    return fs_lookup(cwd_node, path) >= 0;
+}
+
+/* ppoll/read 用：fd 当前是否可读（有数据或 EOF） */
+int fs_fd_readable(int fd)
+{
+    if (fd < 0 || fd >= FS_MAX_FDS)
+        return 0;
+    if (fd == 0 && (!fdt() || (!fdt()[0].used &&
+                               fdt()[0].kind != FD_KIND_CLOSED)))
+        return 1;   /* 控制台 stdin：按可读处理 */
+    if (!fdt()[fd].used)
+        return 0;
+    if (fdt()[fd].kind == FD_KIND_CONSOLE)
+        return 1;
+    if (fdt()[fd].kind == FD_KIND_PIPE_R) {
+        int pi = fdt()[fd].pipe;
+
+        if (pi < 0 || pi >= FS_MAX_PIPES)
+            return 0;
+        return pipes[pi].count > 0 || pipes[pi].writers == 0;
+    }
+    if (fdt()[fd].kind == FD_KIND_NODE ||
+        fdt()[fd].kind == FD_KIND_EXT4)
+        return 1;
+    return 0;
+}
+
+/* 查询 fd 是否指向 EXT4 文件；用于 mmap 的文件映射 */
+int fs_fd_ext4_info(int fd, uint32 *ino, uint64 *size)
+{
+    if (fd < 0 || fd >= FS_MAX_FDS || !fdt()[fd].used)
+        return -EBADF;
+    if (fdt()[fd].kind != FD_KIND_EXT4 || fdt()[fd].ext4_is_dir)
+        return -1;
+
+    if (ino)
+        *ino = fdt()[fd].ext4_ino;
+    if (size)
+        *size = fdt()[fd].ext4_size;
+    return 0;
+}
+
+/*
+ * 按绝对偏移读取，不改变 fd 的读写位置。
+ * 目前用于文件-backed mmap：把 ELF/共享库的一页读进刚分配的用户页。
+ */
+int fs_read_at(int fd, uint64 off, void *buf, uint32 len)
+{
+    int n;
+
+    if (fd < 0 || fd >= FS_MAX_FDS || !fdt()[fd].used || buf == 0)
+        return -EBADF;
+
+    if (fdt()[fd].kind == FD_KIND_EXT4) {
+        int64 remain;
+
+        if (fdt()[fd].ext4_is_dir)
+            return -EISDIR;
+        remain = (off < fdt()[fd].ext4_size)
+                     ? (int64)(fdt()[fd].ext4_size - off)
+                     : 0;
+        if (remain <= 0)
+            return 0;
+        if ((uint64)remain < (uint64)len)
+            len = (uint32)remain;
+        if (len == 0)
+            return 0;
+        n = ext4_read(fdt()[fd].ext4_ino, off, buf, len);
+        return (n < 0) ? -EIO : n;
+    }
+
+    if (fdt()[fd].kind != FD_KIND_NODE)
+        return -ESPIPE;
+
+    {
+        fs_node *node = &nodes[fdt()[fd].node];
+
+        if (node->type == FS_DIR)
+            return -EISDIR;
+        if (off >= (uint64)node->size)
+            return 0;
+        if (off + len > (uint64)node->size)
+            len = (uint32)((uint64)node->size - off);
+        for (uint32 i = 0; i < len; i++)
+            ((unsigned char *)buf)[i] = node->data[off + i];
+        return (int)len;
+    }
+}
+
+int fs_faccessat(int dirfd, const char *path, int mode)
+{
+    char full[FS_PATH_MAX];
+    uint32 ino;
+    uint8 type;
+    uint64 size;
+    int node;
+
+    (void)mode;
+    if (path == 0 || path[0] == 0)
+        return -ENOENT;
+
+    if (dirfd == AT_FDCWD) {
+        node = fs_lookup(cwd_node, path);
+        if (node >= 0)
+            return 0;
+    }
+    if (ext4_present()) {
+        const char *p = fs_ext4_path(path, full, sizeof(full));
+
+        if (ext4_lookup(p, &ino, &type, &size) == 0)
+            return 0;
+    }
+    return -ENOENT;
+}
+
 int fs_write(int fd, const void *buf, int count)
 {
     fs_node *node;
@@ -413,16 +838,24 @@ int fs_write(int fd, const void *buf, int count)
     if (buf == 0)
         return -EINVAL;
 
-    /* 标准输出/标准错误直接打印到串口 */
-    if (fd == 1 || fd == 2) {
+    /* 标准输出/标准错误未重定向时直接打印到串口 */
+    if ((fd == 1 || fd == 2) &&
+        (!fdt() || (!fdt()[fd].used &&
+                    fdt()[fd].kind != FD_KIND_CLOSED))) {
         for (int i = 0; i < count; i++)
             console_putchar(((const char *)buf)[i]);
         return count;
     }
-    if (fd == 0)
+    if (fd == 0 && (!fdt() || !fdt()[0].used))
         return -EBADF;
     if (fd < 0 || fd >= FS_MAX_FDS || !fdt()[fd].used)
         return -EBADF;
+
+    if (fdt()[fd].kind == FD_KIND_CONSOLE) {
+        for (int i = 0; i < count; i++)
+            console_putchar(((const char *)buf)[i]);
+        return count;
+    }
 
     if (fdt()[fd].kind != FD_KIND_NODE) {
         int pi = fdt()[fd].pipe;
@@ -507,6 +940,43 @@ static int fs_put_dirent(char *buf, int max, int pos, int ino, int next,
     return reclen;
 }
 
+struct ext4_dents_state {
+    char *buf;
+    int max;
+    int start;      /* 用户请求的第一条序号（0="."，1=".."） */
+    int seen;       /* 已经遍历过的真实子项数 */
+    int pos;        /* 已写入字节数 */
+    int next;       /* 下一次调用应从哪个序号开始 */
+};
+
+static int ext4_dents_cb(const char *name, uint32 ino, uint8 type, void *arg)
+{
+    struct ext4_dents_state *s = (struct ext4_dents_state *)arg;
+    int cur, n;
+
+    /* 磁盘目录里的 "." / ".." 已由内核合成，跳过 */
+    if (name[0] == '.' && (name[1] == 0 || (name[1] == '.' && name[2] == 0)))
+        return 0;
+
+    cur = 2 + s->seen;
+    s->seen++;
+
+    if (cur < s->start)
+        return 0;
+
+    n = fs_put_dirent(s->buf, s->max, s->pos, (int)ino, cur + 1, name,
+                      type == EXT4_FT_DIR ? DT_DIR : DT_REG);
+    if (n < 0) {
+        /* 放不下这一条：保留它的序号，下次从它继续 */
+        s->next = cur;
+        return 1;
+    }
+
+    s->pos += n;
+    s->next = cur + 1;
+    return 0;
+}
+
 int fs_getdents64(int fd, void *buf, int count)
 {
     int dir, pos = 0, idx;
@@ -514,6 +984,43 @@ int fs_getdents64(int fd, void *buf, int count)
 
     if (fd < 0 || fd >= FS_MAX_FDS || !fdt()[fd].used || buf == 0 || count <= 0)
         return -EINVAL;
+
+    if (fdt()[fd].kind == FD_KIND_EXT4) {
+        struct ext4_dents_state st;
+
+        if (!fdt()[fd].ext4_is_dir)
+            return -ENOTDIR;
+
+        start_offset = fdt()[fd].offset;
+        idx = start_offset;
+
+        while (idx < 2) {
+            const char *name = (idx == 0) ? "." : "..";
+            uint32 ino = (idx == 0) ? fdt()[fd].ext4_ino : EXT4_ROOT_INO;
+            int n = fs_put_dirent((char *)buf, count, pos, (int)ino,
+                                  idx + 1, name, DT_DIR);
+
+            if (n < 0) {
+                if (idx == start_offset)
+                    return -EINVAL;
+                fdt()[fd].offset = idx;
+                return pos;
+            }
+            pos += n;
+            idx++;
+        }
+
+        st.buf = (char *)buf;
+        st.max = count;
+        st.start = idx;
+        st.seen = 0;
+        st.pos = pos;
+        st.next = idx;
+
+        ext4_iterate_dir(fdt()[fd].ext4_ino, ext4_dents_cb, &st);
+        fdt()[fd].offset = st.next;
+        return st.pos;
+    }
 
     dir = fdt()[fd].node;
     if (nodes[dir].type != FS_DIR)
@@ -562,23 +1069,80 @@ int fs_getdents64(int fd, void *buf, int count)
 /* -------------------- 目录 / 元数据 / fd 操作 -------------------- */
 
 #define ENOTEMPTY 39
-#define ESPIPE    29
 
 int fs_chdir(const char *path)
 {
+    char full[FS_PATH_MAX];
+    uint32 ino;
+    uint8 type;
+    uint64 fsize;
     int node;
 
     if (path == 0 || path[0] == 0)
         return -ENOENT;
 
     node = fs_lookup(cwd_node, path);
-    if (node < 0)
-        return -ENOENT;
-    if (nodes[node].type != FS_DIR)
-        return -ENOTDIR;
+    if (node >= 0) {
+        if (nodes[node].type != FS_DIR)
+            return -ENOTDIR;
+        cwd_node = node;
+        ext4_cwd[0] = 0;
+        return 0;
+    }
 
-    cwd_node = node;
-    return 0;
+    /* 内存 FS 没有，尝试磁盘目录 */
+    if (ext4_present()) {
+        const char *p = fs_ext4_path(path, full, sizeof(full));
+
+        if (ext4_lookup(p, &ino, &type, &fsize) == 0) {
+            int n = 0;
+
+            if (type != EXT4_FT_DIR)
+                return -ENOTDIR;
+            while (*p == '/')
+                p++;
+            while (p[n] && n < FS_PATH_MAX - 1) {
+                ext4_cwd[n] = p[n];
+                n++;
+            }
+            ext4_cwd[n] = 0;
+            cwd_node = 0;
+            return 0;
+        }
+    }
+    return -ENOENT;
+}
+
+void fs_resolve_ext4_path(const char *path, char *out, int max)
+{
+    const char *p = fs_ext4_path(path, out, max);
+    int n = 0;
+
+    if (p != out) {
+        while (p[n] && n < max - 1) {
+            out[n] = p[n];
+            n++;
+        }
+        out[n] = 0;
+    }
+}
+
+void fs_set_ext4_cwd(const char *rel)
+{
+    int n = 0;
+
+    cwd_node = 0;
+    if (!rel) {
+        ext4_cwd[0] = 0;
+        return;
+    }
+    while (*rel == '/')
+        rel++;
+    while (rel[n] && n < FS_PATH_MAX - 1) {
+        ext4_cwd[n] = rel[n];
+        n++;
+    }
+    ext4_cwd[n] = 0;
 }
 
 int fs_getcwd(char *buf, int size)
@@ -589,6 +1153,18 @@ int fs_getcwd(char *buf, int size)
 
     if (buf == 0 || size <= 0)
         return -EINVAL;
+
+    if (ext4_cwd[0]) {
+        int cl = str_len(ext4_cwd);
+
+        if (cl + 2 > size)
+            return -ERANGE;
+        buf[0] = '/';
+        for (int i = 0; i < cl; i++)
+            buf[1 + i] = ext4_cwd[i];
+        buf[1 + cl] = 0;
+        return cl + 2;
+    }
 
     while (cur >= 0 && cur != 0 && n < FS_MAX_NODES) {
         chain[n++] = cur;
@@ -671,6 +1247,117 @@ int fs_unlinkat(int dirfd, const char *path, int flags)
     return 0;
 }
 
+int fs_renameat(int olddirfd, const char *oldpath, int newdirfd,
+                const char *newpath)
+{
+    char parent_path[FS_PATH_MAX];
+    char leaf[FS_NAME_MAX];
+    const char *p;
+    const char *slash = 0;
+    int old_start, new_start, node, parent, existing;
+
+    if (!oldpath || !newpath || !oldpath[0] || !newpath[0])
+        return -ENOENT;
+
+    old_start = fs_resolve_dirfd(olddirfd, oldpath);
+    new_start = fs_resolve_dirfd(newdirfd, newpath);
+    if (old_start < 0 || new_start < 0)
+        return -EBADF;
+
+    node = fs_lookup(old_start, oldpath);
+    if (node < 0)
+        return -ENOENT;
+    if (node == 0)
+        return -EACCES;
+
+    /* 拆出目标父目录和叶子名 */
+    p = newpath;
+    while (*p) {
+        if (*p == '/')
+            slash = p;
+        p++;
+    }
+    if (slash) {
+        int plen = (int)(slash - newpath);
+
+        if (plen == 0)
+            plen = 1;
+        str_copy(parent_path, newpath, plen + 1);
+        parent_path[plen] = 0;
+        if (parent_path[0] == 0) {
+            parent_path[0] = '/';
+            parent_path[1] = 0;
+        }
+        str_copy(leaf, slash + 1, FS_NAME_MAX);
+        parent = fs_lookup(new_start, parent_path);
+    } else {
+        str_copy(leaf, newpath, FS_NAME_MAX);
+        parent = new_start;
+    }
+
+    if (parent < 0 || nodes[parent].type != FS_DIR)
+        return -ENOTDIR;
+    if (leaf[0] == 0 || str_equal(leaf, ".") || str_equal(leaf, ".."))
+        return -EINVAL;
+
+    existing = fs_find_child(parent, leaf);
+    if (existing >= 0) {
+        if (nodes[existing].type == FS_DIR)
+            return -EACCES;
+        nodes[existing].used = 0;
+    }
+
+    nodes[node].parent = parent;
+    str_copy(nodes[node].name, leaf, FS_NAME_MAX);
+    return 0;
+}
+
+int fs_fchdir(int fd)
+{
+    int node;
+
+    if (fd == AT_FDCWD)
+        return 0;
+    if (fd < 0 || fd >= FS_MAX_FDS || !fdt()[fd].used)
+        return -EBADF;
+
+    if (fdt()[fd].kind == FD_KIND_EXT4) {
+        /* 没有保存 ext4 目录路径，保持当前 cwd */
+        return fdt()[fd].ext4_is_dir ? 0 : -ENOTDIR;
+    }
+    if (fdt()[fd].kind != FD_KIND_NODE)
+        return -EBADF;
+
+    node = fdt()[fd].node;
+    if (nodes[node].type != FS_DIR)
+        return -ENOTDIR;
+    cwd_node = node;
+    ext4_cwd[0] = 0;
+    return 0;
+}
+
+int fs_ftruncate(int fd, int64 length)
+{
+    fs_node *node;
+
+    if (fd < 0 || fd >= FS_MAX_FDS || !fdt()[fd].used)
+        return -EBADF;
+    if (fdt()[fd].kind != FD_KIND_NODE)
+        return -EBADF;
+
+    node = &nodes[fdt()[fd].node];
+    if (node->type != FS_FILE)
+        return -EISDIR;
+    if (length < 0 || length > FS_FILE_MAX)
+        return -EINVAL;
+    if (length > node->size) {
+        for (int i = node->size; i < (int)length; i++)
+            node->data[i] = 0;
+    }
+    node->size = (int)length;
+    return 0;
+}
+
 int fs_lseek(int fd, int64 offset, int whence)
 {
     fs_node *node;
@@ -678,6 +1365,27 @@ int fs_lseek(int fd, int64 offset, int whence)
 
     if (fd < 0 || fd >= FS_MAX_FDS || !fdt()[fd].used)
         return -EBADF;
+
+    if (fdt()[fd].kind == FD_KIND_EXT4) {
+        int64 fsize = (int64)fdt()[fd].ext4_size;
+
+        if (fdt()[fd].ext4_is_dir)
+            return -EISDIR;
+        if (whence == SEEK_SET)
+            base = 0;
+        else if (whence == SEEK_CUR)
+            base = fdt()[fd].offset;
+        else if (whence == SEEK_END)
+            base = fsize;
+        else
+            return -EINVAL;
+        newpos = base + offset;
+        if (newpos < 0)
+            return -EINVAL;
+        fdt()[fd].offset = (int)newpos;
+        return (int)newpos;
+    }
+
     if (fdt()[fd].kind != FD_KIND_NODE)
         return -ESPIPE;
 
@@ -719,12 +1427,35 @@ static int fs_fd_copy(int dst, int src)
     return dst;
 }
 
+static int fs_make_console_fd(int fd)
+{
+    fdt()[fd].used = 1;
+    fdt()[fd].node = -1;
+    fdt()[fd].offset = 0;
+    fdt()[fd].flags = O_RDWR;
+    fdt()[fd].kind = FD_KIND_CONSOLE;
+    fdt()[fd].pipe = -1;
+    fdt()[fd].ext4_ino = 0;
+    fdt()[fd].ext4_is_dir = 0;
+    fdt()[fd].ext4_size = 0;
+    return fd;
+}
+
 int fs_dup(int fd)
 {
     int nfd;
 
-    if (fd < 0 || fd >= FS_MAX_FDS || !fdt()[fd].used)
+    if (fd < 0 || fd >= FS_MAX_FDS)
         return -EBADF;
+    /* 0/1/2 未重定向时也是“打开”的串口，dup(1) 应成功 */
+    if (!fdt()[fd].used) {
+        if (fd >= 3 || fdt()[fd].kind == FD_KIND_CLOSED)
+            return -EBADF;
+        nfd = fs_alloc_fd();
+        if (nfd < 0)
+            return -EMFILE;
+        return fs_make_console_fd(nfd);
+    }
 
     nfd = fs_alloc_fd();
     if (nfd < 0)
@@ -736,7 +1467,7 @@ int fs_dup3(int oldfd, int newfd, int flags)
 {
     (void)flags;
 
-    if (oldfd < 0 || oldfd >= FS_MAX_FDS || !fdt()[oldfd].used)
+    if (oldfd < 0 || oldfd >= FS_MAX_FDS)
         return -EBADF;
     if (newfd < 0 || newfd >= FS_MAX_FDS)
         return -EBADF;
@@ -745,6 +1476,12 @@ int fs_dup3(int oldfd, int newfd, int flags)
 
     if (fdt()[newfd].used)
         fs_close(newfd);
+
+    if (!fdt()[oldfd].used) {
+        if (oldfd >= 3 || fdt()[oldfd].kind == FD_KIND_CLOSED)
+            return -EBADF;
+        return fs_make_console_fd(newfd);
+    }
     return fs_fd_copy(newfd, oldfd);
 }
 
@@ -757,7 +1494,8 @@ int fs_fstat(int fd, struct kstat *st)
     if (fd < 0 || fd >= FS_MAX_FDS)
         return -EBADF;
 
-    if (fd < 3) {
+    if (fd < 3 && (!fdt() || (!fdt()[fd].used &&
+                              fdt()[fd].kind != FD_KIND_CLOSED))) {
         for (unsigned int i = 0; i < sizeof(*st); i++)
             ((unsigned char *)st)[i] = 0;
         st->st_mode = 0020620;   /* S_IFCHR | rw------- */
@@ -771,6 +1509,28 @@ int fs_fstat(int fd, struct kstat *st)
 
     for (unsigned int i = 0; i < sizeof(*st); i++)
         ((unsigned char *)st)[i] = 0;
+
+    if (fdt()[fd].kind == FD_KIND_CONSOLE) {
+        st->st_mode = 0020620;   /* S_IFCHR */
+        st->st_nlink = 1;
+        st->st_blksize = 512;
+        return 0;
+    }
+
+    if (fdt()[fd].kind == FD_KIND_EXT4) {
+        st->st_ino = fdt()[fd].ext4_ino;
+        st->st_nlink = 1;
+        st->st_blksize = ext4_block_size();
+        st->st_size = (int64)fdt()[fd].ext4_size;
+        if (fdt()[fd].ext4_is_dir) {
+            st->st_mode = 0040755;
+            st->st_nlink = 2;
+        } else {
+            st->st_mode = 0100644;
+            st->st_blocks = (int64)((fdt()[fd].ext4_size + 511) / 512);
+        }
+        return 0;
+    }
 
     if (fdt()[fd].kind != FD_KIND_NODE) {
         st->st_mode = 0010600;   /* S_IFIFO | rw------- */
@@ -788,7 +1548,8 @@ int fs_fstat(int fd, struct kstat *st)
         st->st_nlink = 2;
         st->st_size = 0;
     } else {
-        st->st_mode = 0100644;
+        /* 内存 FS 文件按可执行处理，busybox which 会检查 X_OK */
+        st->st_mode = 0100755;
         st->st_size = node->size;
         st->st_blocks = (node->size + 511) / 512;
     }
@@ -871,7 +1632,8 @@ void fs_close_all(struct pcb_s *p)
     if (!p)
         return;
 
-    for (int i = 3; i < FS_MAX_FDS; i++) {
+    /* 0/1/2 若被重定向（dup2 到管道/文件）也要在这里关闭并减引用 */
+    for (int i = 0; i < FS_MAX_FDS; i++) {
         if (!p->fds[i].used)
             continue;
         if (p->fds[i].kind != FD_KIND_NODE) {

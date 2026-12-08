@@ -19,6 +19,7 @@ typedef enum {
 #define SIGKILL     9
 #define SIGUSR1     10
 #define SIGTERM     15
+#define SIGCHLD     17
 
 #define WNOHANG     1
 #define ECHILD      10
@@ -60,10 +61,17 @@ typedef struct pcb_s {
     int pending_signal;          // 待投递的信号
     int interrupted;             // 阻塞中的系统调用被信号打断
     int has_sigframe;            // saved_tf 是否有效
+    int vfork_wait;              // CLONE_VFORK：父进程在 clone 里等子进程 exec/exit
     struct trapframe saved_tf;   // 进入处理函数前的用户现场
-    uint64 sig_handler;          // 用户注册的信号处理函数（0=默认，1=忽略）
+    /* 每个信号独立的处理函数（0=默认，1=忽略）；下标就是信号号 */
+    uint64 sig_handlers[65];
     uint64 stack_addr;           // 栈地址
     uint64 stack_size;           // 栈大小
+
+    /* 本进程独立的 Sv39 页表根；内核任务为 NULL，使用 boot 页表 */
+    uint64 *vm_root;
+    int vm_root_shared;          /* clone(CLONE_VM) 线程：与父进程共享页表 */
+    uint64 clear_child_tid;      /* CLONE_CHILD_CLEARTID：退出时清零并唤醒 join */
 
     /* brk 堆的状态（由 mm_brk 惰性初始化） */
     uint64 brk_base;
@@ -76,14 +84,24 @@ typedef struct pcb_s {
 
     /* 本进程的打开文件表（fork 时复制，退出时关闭） */
     fs_fd fds[FS_MAX_FDS];
+
+    /*
+     * 每进程的当前目录（POSIX：chdir 只影响调用者）。
+     * cwd_node 指向内存 FS 节点；进入 EXT4 目录后 ext4_cwd 生效。
+     */
+    int cwd_node;
+    char ext4_cwd[FS_PATH_MAX];
 } pcb_t;
 
 typedef uint64 (*proc_func_t)(void*);
 
 void init_process_management(void);
 int create_process(proc_func_t entry, void *arg);
-int create_user_process(uint64 entry, uint64 sp);
+int create_user_process(uint64 entry, uint64 sp, uint64 *root);
 int fork_process(struct trapframe *parent_tf);
+/* share_vm 非 0：clone(CLONE_VM) 线程，共享页表；child_sp 为线程栈 */
+int fork_process_ex(struct trapframe *parent_tf, int share_vm,
+                    uint64 child_sp);
 void yield(void);
 void scheduler(void);
 void context_switch_to_idle(void);
@@ -98,6 +116,10 @@ void deliver_signal(pcb_t *p);
 void restore_signal_frame(pcb_t *p);
 void zombie_process(pcb_t *p, int status);
 pcb_t *find_proc_by_pid(int pid);
+/* 测试点结束后清理除 keep_pid / 当前进程外的所有进程 */
+void process_cleanup_except(int keep_pid);
+/* rt_sigtimedwait 用：该进程是否有已退出、待回收的子进程 */
+int has_zombie_child(int parent_pid);
 
 void context_switch(struct context *, struct context *);
 

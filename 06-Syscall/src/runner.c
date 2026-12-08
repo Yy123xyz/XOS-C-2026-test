@@ -1,14 +1,22 @@
 #include "runner.h"
 #include "ext4.h"
+#include "fs.h"
 #include "elf.h"
 #include "vm.h"
 #include "process.h"
 #include "print.h"
 #include "string.h"
+#include "riscv.h"
 
-#define MAX_SCRIPTS 8
+#define MAX_SCRIPTS 32   /* 官方盘可能一次放全部 11 组脚本 */
 #define SCRIPT_NAME_MAX 64
 #define SCRIPT_BUF_SIZE (64 * 1024)
+
+/* 单个测试脚本最长运行时间：超时就放弃该组，继续下一组 */
+#define SCRIPT_LIMIT_SEC 30ULL
+/* 非优先组的总时间预算：防止多个挂死组把评测拖过超时 */
+#define TOTAL_BUDGET_SEC 120ULL
+#define TIMEBASE_HZ 10000000ULL
 
 #define MAX_ARGS 24
 #define ARG_MAX 192
@@ -147,29 +155,126 @@ static void script_chdir(const char *dir)
     }
 }
 
-static int run_one(const char *path, char **argv, int argc)
+/*
+ * 在新进程真正运行前，把脚本里的重定向装进它的 fd 表：
+ *   > file / >> file  -> fd 1
+ *   < file            -> fd 0
+ *
+ * 暂时把 current_process 指向子进程，借用 fs_* 的“当前进程 fd 表”
+ * 语义；此时内核中断关闭，不会发生调度，操作是安全的。
+ */
+static void child_redirect(pcb_t *child, const char *out, int append,
+                           const char *in)
+{
+    pcb_t *save_p = current_process;
+    int save_pid = current_pid;
+
+    if (!child)
+        return;
+
+    current_process = child;
+    current_pid = child->pid;
+
+    if (out && out[0]) {
+        int flags = O_WRONLY | O_CREATE | (append ? O_APPEND : O_TRUNC);
+        int fd = fs_openat(AT_FDCWD, out, flags, 0644);
+
+        if (fd >= 0) {
+            fs_dup3(fd, 1, 0);
+            fs_close(fd);
+        }
+    }
+    if (in && in[0]) {
+        int fd = fs_openat(AT_FDCWD, in, O_RDONLY, 0);
+
+        if (fd >= 0) {
+            fs_dup3(fd, 0, 0);
+            fs_close(fd);
+        }
+    }
+
+    current_process = save_p;
+    current_pid = save_pid;
+}
+
+/*
+ * 有上限地等待子进程。
+ * 官方盘里某些组（libcbench 线程、iozone -t、netperf……）可能在
+ * 当前内核上卡死；一旦卡住，后面的 basic/lua/busybox 都跑不到。
+ * 这里超时后 SIGKILL 掉脚本进程，由 run_one 统一清理后继续下一组。
+ */
+static int wait_bounded(int pid, int *status, uint64 limit_sec)
+{
+    uint64 deadline = r_time() + limit_sec * TIMEBASE_HZ;
+
+    for (;;) {
+        int r = wait_process(pid, status, WNOHANG);
+
+        if (r != 0)
+            return r;
+
+        if (r_time() >= deadline) {
+            printf("runner: script timeout after %d s, killing pid %d\n",
+                   (int)limit_sec, pid);
+            send_signal(pid, SIGKILL);
+            for (int i = 0; i < 2000; i++) {
+                r = wait_process(pid, status, WNOHANG);
+                if (r != 0)
+                    return r;
+                yield();
+            }
+            return -1;
+        }
+        yield();
+    }
+}
+
+static int run_one(const char *path, char **argv, int argc,
+                   const char *out_path, int out_append,
+                   const char *in_path)
 {
     uint64 entry = 0, sp = 0;
     int pid, status = 0, w;
     int r;
+    uint64 *root;
 
     printf("\n--- RUN %s ---\n", path);
 
+    /* 脚本里的 cd 同步给内核，测例里的相对路径才能落到正确目录 */
+    fs_set_ext4_cwd(script_cwd);
+
+    /* 每个测试点一个独立的用户地址空间 */
+    root = vm_new_root();
+    if (!root) {
+        printf("runner: no memory for page table\n");
+        return -1;
+    }
+
+    vm_set_load_root(root);
     r = elf_load_from_ext4(path, argv, argc, &entry, &sp);
+    vm_set_load_root(0);
     if (r != 0) {
         printf("runner: elf load failed: %s (%d)\n", path, r);
+        vm_destroy_root(root);
         return -1;
     }
 
-    pid = create_user_process(entry, sp);
+    pid = create_user_process(entry, sp, root);
     if (pid < 0) {
         printf("runner: create user process failed\n");
+        vm_destroy_root(root);
         return -1;
     }
 
-    w = wait_process(pid, &status, 0);
+    /* 重定向必须在子进程首次被调度前装好 */
+    child_redirect(find_proc_by_pid(pid), out_path, out_append, in_path);
+
+    w = wait_bounded(pid, &status, SCRIPT_LIMIT_SEC);
     printf("--- END %s: waitpid=%d status=0x%x ---\n",
            path, w, status);
+
+    /* 清掉测试遗留的孤儿进程，避免它们踩到已重置的地址空间 */
+    process_cleanup_except(pid);
 
     /* 回收这个测试点的用户页和页表，给下一个测试点复用 */
     vm_reset_user();
@@ -184,6 +289,64 @@ static int is_space(char c)
 static int is_quote(char c)
 {
     return c == '"' || c == '\'';
+}
+
+/* 读取重定向目标文件名（支持引号，遇到管道/重定向符停止） */
+static void read_target(char **ps, char *out, int max)
+{
+    char *s = *ps;
+    int n = 0;
+
+    while (is_space(*s))
+        s++;
+    if (is_quote(*s)) {
+        char q = *s++;
+
+        while (*s && *s != q) {
+            if (n < max - 1)
+                out[n++] = *s;
+            s++;
+        }
+        if (*s == q)
+            s++;
+    } else {
+        while (*s && !is_space(*s) && *s != '>' && *s != '<' &&
+               *s != '|' && *s != '&') {
+            if (n < max - 1)
+                out[n++] = *s;
+            s++;
+        }
+    }
+    out[n] = 0;
+    *ps = s;
+}
+
+/* shell 内建 echo 带重定向时，把文本写进内存文件（供 busybox cat 读） */
+static void echo_to_file(char **tok, int ntok, const char *path, int append)
+{
+    char text[ARG_MAX * 2];
+    int n = 0;
+    int flags, fd;
+
+    if (!path || !path[0])
+        return;
+
+    for (int i = 1; i < ntok; i++) {
+        if (i > 1 && n < (int)sizeof(text) - 2)
+            text[n++] = ' ';
+        for (int j = 0; tok[i][j] && n < (int)sizeof(text) - 2; j++)
+            text[n++] = tok[i][j];
+    }
+    if (n < (int)sizeof(text) - 1)
+        text[n++] = '\n';
+    text[n] = 0;
+
+    flags = O_WRONLY | O_CREATE | (append ? O_APPEND : O_TRUNC);
+    fd = fs_openat(AT_FDCWD, path, flags, 0644);
+    if (fd >= 0) {
+        fs_write(fd, text, n);
+        fs_close(fd);
+    }
 }
 
 /*
@@ -210,6 +373,12 @@ static void run_line(char *line)
         int ntok = 0;
         int cmd_index = -1;
         char path[ARG_MAX];
+        char out_path[ARG_MAX];
+        char in_path[ARG_MAX];
+        int out_append = 0;
+
+        out_path[0] = 0;
+        in_path[0] = 0;
 
         /* 按 ';' / '&&' / '||' 拆分命令 */
         while (*seg_end && *seg_end != ';' && *seg_end != '&')
@@ -275,6 +444,26 @@ static void run_line(char *line)
             continue;
         }
 
+        /* 解析重定向：> / >> / <（管道 '|' 暂不支持，忽略后半段） */
+        while (*s) {
+            while (is_space(*s))
+                s++;
+            if (*s == '>') {
+                s++;
+                out_append = 0;
+                if (*s == '>') {
+                    out_append = 1;
+                    s++;
+                }
+                read_target(&s, out_path, ARG_MAX);
+            } else if (*s == '<') {
+                s++;
+                read_target(&s, in_path, ARG_MAX);
+            } else {
+                break;
+            }
+        }
+
         /* 内建 cd */
         if (strcmp(tokens[0], "cd") == 0) {
             if (ntok > 1)
@@ -283,9 +472,15 @@ static void run_line(char *line)
             continue;
         }
 
-        /* 脚本自己的 echo/printf 不执行（标记由内核打印） */
+        /*
+         * shell 内建的 echo/printf：
+         *   - 不带重定向时忽略（GROUP 标记由内核打印，避免重复）；
+         *   - 带 > / >> 时真的写文件，busybox cat 等后续命令要用。
+         */
         if (strcmp(tokens[0], "echo") == 0 ||
             strcmp(tokens[0], "printf") == 0) {
+            if (out_path[0] && strcmp(tokens[0], "echo") == 0)
+                echo_to_file(tokens, ntok, out_path, out_append);
             seg = seg_end;
             continue;
         }
@@ -305,7 +500,7 @@ static void run_line(char *line)
 
             for (int i = cmd_index; i < ntok; i++)
                 argv[argc++] = tokens[i];
-            run_one(path, argv, argc);
+            run_one(path, argv, argc, out_path, out_append, in_path);
         }
 
         seg = seg_end;
@@ -337,8 +532,42 @@ static void run_script(const char *script)
     }
 }
 
+static void run_script_item(int i, int use_shell)
+{
+    if (use_shell) {
+        char *argv[3];
+
+        script_cwd[0] = 0;
+        argv[0] = (char *)"busybox";
+        argv[1] = (char *)"sh";
+        argv[2] = scripts[i];
+        run_one("busybox", argv, 3, 0, 0, 0);
+    } else {
+        char group[SCRIPT_NAME_MAX];
+        int len = (int)strlen(scripts[i]) - 12;
+        int j;
+
+        for (j = 0; j < len && j < SCRIPT_NAME_MAX - 1; j++)
+            group[j] = scripts[i][j];
+        group[j] = 0;
+
+        printf("#### OS COMP TEST GROUP START %s ####\n", group);
+        run_script(scripts[i]);
+        printf("#### OS COMP TEST GROUP END %s ####\n", group);
+    }
+}
+
 void run_tests_from_disk(void)
 {
+    /*
+     * 官方测例脚本是 POSIX shell（run-all.sh 的 for 循环、
+     * busybox 的 while/eval、lua 的 $1/$? 等）。内核里不要重复
+     * 实现一个不完整的 shell：磁盘上的 busybox 自带 ash，
+     * 直接 `busybox sh <脚本>` 执行最稳，脚本自己输出
+     * "#### OS COMP TEST GROUP ... ####" 标记。
+     */
+    int use_shell = file_is_elf("busybox");
+
     if (nscripts == 0) {
         if (runner_has_tests() == 0) {
             printf("runner: no test scripts\n");
@@ -349,23 +578,46 @@ void run_tests_from_disk(void)
             char *argv[1];
 
             argv[0] = (char *)"test.elf";
-            run_one("test.elf", argv, 1);
+            run_one("test.elf", argv, 1, 0, 0, 0);
             return;
         }
     }
 
-    for (int i = 0; i < nscripts; i++) {
-        char group[SCRIPT_NAME_MAX];
-        int len = (int)strlen(scripts[i]) - 12;
-        int j;
+    /*
+     * 先跑分值最高、最稳的三组，再跑其余性能/LTP 组。
+     * 某个重负载组即使超时，前面三组的输出也已经落盘。
+     */
+    {
+        static const char *prio[] = {
+            "basic_testcode.sh", "lua_testcode.sh", "busybox_testcode.sh",
+        };
+        int done[MAX_SCRIPTS];
 
-        for (j = 0; j < len && j < SCRIPT_NAME_MAX - 1; j++)
-            group[j] = scripts[i][j];
-        group[j] = 0;
+        memset(done, 0, sizeof(done));
 
-        printf("##### OS COMP TEST GROUP START %s #####\n", group);
-        run_script(scripts[i]);
-        printf("##### OS COMP TEST GROUP END %s #####\n", group);
+        for (int p = 0; p < 3; p++) {
+            for (int i = 0; i < nscripts; i++) {
+                if (done[i] || strcmp(scripts[i], prio[p]) != 0)
+                    continue;
+                done[i] = 1;
+                run_script_item(i, use_shell);
+            }
+        }
+        {
+            uint64 budget_start = r_time();
+
+            for (int i = 0; i < nscripts; i++) {
+                if (done[i])
+                    continue;
+                if (r_time() - budget_start >
+                    TOTAL_BUDGET_SEC * TIMEBASE_HZ) {
+                    printf("runner: time budget exhausted, skip %s\n",
+                           scripts[i]);
+                    continue;
+                }
+                run_script_item(i, use_shell);
+            }
+        }
     }
 
     vm_reset_user();

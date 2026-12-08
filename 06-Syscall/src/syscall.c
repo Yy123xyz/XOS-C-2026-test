@@ -53,6 +53,240 @@ struct rlimit64_k {
     uint64 rlim_max;
 };
 
+/* asm-generic 的 struct statfs（riscv64） */
+struct statfs_k {
+    int64  f_type;
+    int64  f_bsize;
+    uint64 f_blocks;
+    uint64 f_bfree;
+    uint64 f_bavail;
+    uint64 f_files;
+    uint64 f_ffree;
+    int32  f_fsid[2];
+    int64  f_namelen;
+    int64  f_frsize;
+    int64  f_flags;
+    int64  f_spare[4];
+};
+
+/* asm-generic 的 struct sysinfo（常被 busybox free/uptime 使用） */
+struct sysinfo_k {
+    int64  uptime;
+    uint64 loads[3];
+    uint64 totalram;
+    uint64 freeram;
+    uint64 sharedram;
+    uint64 bufferram;
+    uint64 totalswap;
+    uint64 freeswap;
+    uint16 procs;
+    uint16 pad;
+    uint64 totalhigh;
+    uint64 freehigh;
+    uint32 mem_unit;
+    char   _f[20 - 2 * 8 - 4];
+};
+
+static int64 syscall_statfs(struct statfs_k *st)
+{
+    if (!st)
+        return -EINVAL;
+
+    memset(st, 0, sizeof(*st));
+    st->f_type = 0xef53;     /* EXT4_SUPER_MAGIC */
+    st->f_bsize = 4096;
+    st->f_blocks = 16384;
+    st->f_bfree = 8192;
+    st->f_bavail = 8192;
+    st->f_files = 4096;
+    st->f_ffree = 2048;
+    st->f_namelen = 255;
+    st->f_frsize = 4096;
+    return 0;
+}
+
+static int64 syscall_sysinfo(struct sysinfo_k *si)
+{
+    if (!si)
+        return -EINVAL;
+
+    memset(si, 0, sizeof(*si));
+    si->uptime = (int64)(r_time() / TIMEBASE_HZ);
+    si->totalram = 512ULL * 1024 * 1024;
+    si->freeram = 256ULL * 1024 * 1024;
+    si->totalswap = 0;
+    si->procs = 1;
+    si->mem_unit = 1;
+    return 0;
+}
+
+struct iovec_k {
+    uint64 iov_base;
+    uint64 iov_len;
+};
+
+struct pollfd_k {
+    int fd;
+    short events;
+    short revents;
+};
+
+#define POLLIN 0x0001
+
+/* ppoll：busybox ash 的 read 内建先 poll stdin 再读 */
+static int64 syscall_ppoll(struct pollfd_k *fds, uint64 nfds,
+                           void *tmo, void *sigmask)
+{
+    int spins = 0;
+
+    (void)sigmask;
+    if (!fds)
+        return -EINVAL;
+    if (nfds > 64)
+        nfds = 64;
+
+    for (;;) {
+        int ready = 0;
+
+        for (uint64 i = 0; i < nfds; i++) {
+            short re = 0;
+
+            if (fds[i].fd >= 0 && (fds[i].events & POLLIN) &&
+                fs_fd_readable(fds[i].fd))
+                re |= POLLIN;
+            fds[i].revents = re;
+            if (re)
+                ready++;
+        }
+
+        /*
+         * tmo==NULL 表示无限等待：此时不能返回 0，否则 ash 的
+         * read 内建会把“还没轮到写端”误判成 EOF，整条管道循环
+         * 一条命令都不执行。让出 CPU 等写端就绪。
+         */
+        if (ready > 0 || tmo)
+            return ready;
+        if (++spins > 1000000)
+            return 0;
+        yield();
+    }
+}
+
+/* readv / writev：动态链接器的错误输出和部分 libc 代码会用到 */
+static int64 syscall_writev(int fd, struct iovec_k *iov, int cnt)
+{
+    int64 total = 0;
+
+    if (!iov || cnt < 0 || cnt > 64)
+        return -EINVAL;
+    for (int i = 0; i < cnt; i++) {
+        int64 r = fs_write(fd, (const void *)(uintptr)iov[i].iov_base,
+                           (int)iov[i].iov_len);
+
+        if (r < 0)
+            return total ? total : r;
+        total += r;
+    }
+    return total;
+}
+
+/*
+ * sendfile(out_fd, in_fd, offset, count)
+ * busybox 的 cat 在 stdout 是管道时会走 sendfile 把文件内容送进管道。
+ */
+static int64 syscall_sendfile(int out_fd, int in_fd, int64 *offset,
+                              uint64 count)
+{
+    static char buf[1024];
+    uint64 total = 0;
+    int64 off = 0;
+
+    if (count == 0)
+        return 0;
+    if (offset)
+        off = *offset;
+
+    while (total < count) {
+        uint64 want = count - total;
+        uint32 chunk = (uint32)(want > sizeof(buf) ? sizeof(buf) : want);
+        int n, w;
+
+        if (offset)
+            n = fs_read_at(in_fd, (uint64)off, buf, chunk);
+        else
+            n = fs_read(in_fd, buf, (int)chunk);
+        if (n <= 0)
+            break;
+
+        w = fs_write(out_fd, buf, n);
+        if (w < 0) {
+            if (total == 0)
+                return w;
+            break;
+        }
+        total += (uint64)w;
+        if (offset)
+            off += n;
+        if (w < n)
+            break;
+    }
+    if (offset)
+        *offset = off;
+    return (int64)total;
+}
+
+static int64 syscall_readv(int fd, struct iovec_k *iov, int cnt)
+{
+    int64 total = 0;
+
+    if (!iov || cnt < 0 || cnt > 64)
+        return -EINVAL;
+    for (int i = 0; i < cnt; i++) {
+        int64 r = fs_read(fd, (void *)(uintptr)iov[i].iov_base,
+                          (int)iov[i].iov_len);
+
+        if (r < 0)
+            return total ? total : r;
+        total += r;
+    }
+    return total;
+}
+
+/*
+ * 最小 futex：单核协作调度下用 yield 轮询实现 WAIT/WAKE。
+ * 足够让 pthread_join / pthread_cond 往前推进；没有优先级继承、
+ * 超时和 requeue 的完整语义。
+ */
+static int64 syscall_futex(int *uaddr, int op, int val)
+{
+    int cmd = op & 0x7f;
+
+    if (!uaddr)
+        return -EINVAL;
+
+    switch (cmd) {
+    case 0:   /* FUTEX_WAIT */
+    case 9:   /* FUTEX_WAIT_BITSET */
+    {
+        int spins = 0;
+
+        if (*(volatile int *)uaddr != val)
+            return -EAGAIN;
+        while (*(volatile int *)uaddr == val) {
+            yield();
+            if (++spins > 200000)
+                return -EAGAIN;
+        }
+        return 0;
+    }
+    case 1:   /* FUTEX_WAKE：val 是要唤醒的个数 */
+        return val < 0 ? -EINVAL : val;
+    default:
+        /* REQUEUE / PI / WAKE_OP 等：单核下按成功处理 */
+        return 0;
+    }
+}
+
 static int64 syscall_sched_yield(void)
 {
     yield();
@@ -86,9 +320,9 @@ static int64 syscall_sigaction(int sig, struct kernel_sigaction *act,
         return -EINVAL;
 
     if (old)
-        old->handler = current_process->sig_handler;
+        old->handler = current_process->sig_handlers[sig];
     if (act)
-        current_process->sig_handler = act->handler;
+        current_process->sig_handlers[sig] = act->handler;
     return 0;
 }
 
@@ -133,6 +367,35 @@ static int64 syscall_nanosleep(int64 sec, int64 nsec, int absolute)
     while (r_time() < target)
         yield();
     return 0;
+}
+
+/* 秒 -> struct rtc_time（busybox hwclock 用） */
+static void fill_rtc_time(uint64 sec, int *tm)
+{
+    uint64 days = sec / 86400;
+    uint64 rem = sec % 86400;
+    int64 z = (int64)days + 719468;
+    int64 era = z / 146097;
+    int64 doe = z - era * 146097;
+    int64 yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int64 y = yoe + era * 400;
+    int64 doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    int64 mp = (5 * doy + 2) / 153;
+    int64 d = doy - (153 * mp + 2) / 5 + 1;
+    int64 m = mp + (mp < 10 ? 3 : -9);
+
+    if (m <= 2)
+        y++;
+
+    tm[0] = (int)(rem % 60);              /* sec */
+    tm[1] = (int)((rem / 60) % 60);       /* min */
+    tm[2] = (int)(rem / 3600);            /* hour */
+    tm[3] = (int)d;                       /* mday */
+    tm[4] = (int)(m - 1);                 /* mon, 0-based */
+    tm[5] = (int)(y - 1900);              /* year */
+    tm[6] = (int)((days + 4) % 7);        /* wday, 1970-01-01 = Thu */
+    tm[7] = (int)doy;                     /* yday */
+    tm[8] = 0;                            /* isdst */
 }
 
 static int64 syscall_times(struct tms_k *tms)
@@ -194,7 +457,8 @@ static int64 syscall_newfstatat(int dirfd, const char *path,
 static int64 syscall_fcntl(int fd, int cmd, int arg)
 {
     switch (cmd) {
-    case 0:   /* F_DUPFD */
+    case 0:      /* F_DUPFD */
+    case 1030:   /* F_DUPFD_CLOEXEC：busybox ash 用来复制脚本 fd */
     {
         int nfd, r;
 
@@ -241,10 +505,64 @@ static int copy_user_str(char *dst, int max, const char *src)
 #define EXEC_MAX_ARGS 16
 #define EXEC_ARG_LEN  128
 
+/*
+ * exec 前的地址空间处理：
+ *   - CLONE_VM 的 vfork 子进程与父进程共享页表，父进程还在等；
+ *     不能释放共享页，给子进程换一张新的空页表再加载。
+ *   - 普通进程：释放旧用户页，保留页表根给 loader 重新映射。
+ */
+static int exec_setup_address_space(void)
+{
+    pcb_t *p = current_process;
+
+    if (!p)
+        return -1;
+
+    if (p->vm_root_shared) {
+        uint64 *nr = vm_new_root();
+
+        if (!nr)
+            return -1;
+        p->vm_root = nr;
+        p->vm_root_shared = 0;
+    } else if (p->vm_root) {
+        vm_free_user(p->vm_root);
+    } else {
+        vm_reset_user();
+    }
+
+    /*
+     * exec 后是新程序：brk/mmap 布局按当前 pid 的槽重新初始化，
+     * 否则会沿用父进程的 mmap_top（槽号变了，直接越界失败）。
+     */
+    p->brk_base = 0;
+    p->brk_cur = 0;
+    p->brk_limit = 0;
+    p->brk_mapped = 0;
+    p->mmap_top = 0;
+    return 0;
+}
+
+/* vfork 父进程阻塞在 clone 里，子进程 exec 成功后叫醒它 */
+static void exec_wake_vfork_parent(void)
+{
+    pcb_t *par;
+
+    if (!current_process)
+        return;
+    par = find_proc_by_pid(current_process->parent_pid);
+    if (par && par->vfork_wait) {
+        par->vfork_wait = 0;
+        if (par->state == PROC_BLOCKED)
+            par->state = PROC_READY;
+    }
+}
+
 static int64 syscall_execve(const char *upath, char **uargv,
                             struct trapframe *tf)
 {
     static char path[EXEC_ARG_LEN];
+    static char rpath[EXEC_ARG_LEN];
     static char argbuf[EXEC_MAX_ARGS][EXEC_ARG_LEN];
     static char *argv[EXEC_MAX_ARGS + 1];
     int argc = 0;
@@ -258,20 +576,16 @@ static int64 syscall_execve(const char *upath, char **uargv,
     if (copy_user_str(path, sizeof(path), upath) != 0)
         return -ENOENT;
 
-    p = path;
+    /* 相对路径按当前 EXT4 cwd 解析（脚本 cd 进来的目录） */
+    fs_resolve_ext4_path(path, rpath, sizeof(rpath));
+    p = rpath;
     while (*p == '/')
         p++;
 
-    if (ext4_lookup(p, &ino, &type, &fsize) != 0)
-        return -ENOENT;
-    if (type != EXT4_FT_REG_FILE)
-        return -EACCES;
-    if (ext4_read(ino, 0, magic, 4) != 4)
-        return -ENOEXEC;
-    if (magic[0] != 0x7f || magic[1] != 'E' ||
-        magic[2] != 'L' || magic[3] != 'F')
-        return -ENOEXEC;
-
+    /*
+     * 先把 argv 从用户栈拷到内核缓冲区：
+     * 后面可能切地址空间（applet 回退 / exec），用户栈就不再可用。
+     */
     if (uargv) {
         for (int i = 0; i < EXEC_MAX_ARGS; i++) {
             if (!uargv[i])
@@ -283,40 +597,280 @@ static int64 syscall_execve(const char *upath, char **uargv,
     }
     if (argc == 0)
         argv[argc++] = path;
+
+    if (ext4_lookup(p, &ino, &type, &fsize) != 0) {
+        /*
+         * /proc/self/exe：shell 遇到无 shebang 的脚本（如
+         * run-static.sh）时，会 exec 自己来把文件当脚本解释，
+         * argv 形如 ["ash", "./run-static.sh"]。重载 busybox 即可。
+         */
+        if (strcmp(path, "/proc/self/exe") == 0) {
+            if (exec_setup_address_space() != 0)
+                return -ENOMEM;
+            argv[argc] = 0;
+            if (elf_load_from_ext4("busybox", argv, argc,
+                                   &entry, &sp) == 0) {
+                vm_switch(current_process);
+                sfence_vma();
+                tf->epc = entry;
+                tf->gpr.sp = sp;
+                tf->gpr.a0 = 0;
+                tf->gpr.a1 = 0;
+                exec_wake_vfork_parent();
+                return 0;
+            }
+            return -ENOENT;
+        }
+
+        /*
+         * 内存 FS 里的 /bin/<applet> 占位（PATH 里的 ls/sleep/sh）：
+         * 改跑 root 下的 busybox，由 argv[0] 的 basename 选 applet。
+         */
+        const char *base = path;
+
+        for (const char *q = path; *q; q++)
+            if (*q == '/')
+                base = q + 1;
+
+        if (base[0] && fs_mem_exists(path)) {
+            if (exec_setup_address_space() != 0)
+                return -ENOMEM;
+            /* 调用者没给 argv 时，至少让 argv[0] 成为 applet 名 */
+            if (argc == 0)
+                argv[argc++] = path;
+            argv[argc] = 0;
+            if (elf_load_from_ext4("busybox", argv, argc, &entry, &sp) == 0) {
+                vm_switch(current_process);
+                sfence_vma();
+                tf->epc = entry;
+                tf->gpr.sp = sp;
+                tf->gpr.a0 = 0;
+                tf->gpr.a1 = 0;
+                exec_wake_vfork_parent();
+                return 0;
+            }
+        }
+        return -ENOENT;
+    }
+    if (type != EXT4_FT_REG_FILE)
+        return -EACCES;
+    if (ext4_read(ino, 0, magic, 4) != 4)
+        return -ENOEXEC;
+
+    /*
+     * 脚本解释器（#!）：把 exec 重定向到 ld.so/busybox 这类解释器。
+     *
+     *   #!/bin/sh              -> busybox 的 sh applet
+     *   #!/bin/busybox sh      -> busybox + "sh" 参数
+     *
+     * 磁盘上没有 /bin/sh、/bin/busybox 这些路径，解释器名是 sh/busybox
+     * 时统一落到根目录的 busybox 上；argv[0] 保留脚本里写的路径，
+     * 这样 busybox 能按 basename 选对 applet。
+     */
+    if (magic[0] == '#' && magic[1] == '!') {
+        static char line[EXEC_ARG_LEN];
+        static char interp[EXEC_ARG_LEN];
+        static char iopt[EXEC_ARG_LEN];
+        static char ipath[EXEC_ARG_LEN];
+        static char sargbuf[EXEC_MAX_ARGS + 4][EXEC_ARG_LEN];
+        static char *sargv[EXEC_MAX_ARGS + 5];
+        uint32 iino;
+        uint8 itype;
+        uint64 isize;
+        int n = ext4_read(ino, 0, (uint8 *)line, EXEC_ARG_LEN - 1);
+        int k = 2, i0, j = 0, sac = 0;
+
+        if (n <= 2)
+            return -ENOEXEC;
+        line[n] = 0;
+
+        while (k < n && (line[k] == ' ' || line[k] == '\t'))
+            k++;
+        i0 = k;
+        while (k < n && line[k] && line[k] != ' ' && line[k] != '\t' &&
+               line[k] != '\r' && line[k] != '\n')
+            k++;
+        if (k == i0 || k - i0 >= EXEC_ARG_LEN)
+            return -ENOEXEC;
+        for (int t = i0; t < k; t++)   /* 复制解释器路径 */
+            interp[j++] = line[t];
+        interp[j] = 0;
+
+        j = 0;
+        while (k < n && (line[k] == ' ' || line[k] == '\t'))
+            k++;
+        while (k < n && line[k] != '\r' && line[k] != '\n' &&
+               j < EXEC_ARG_LEN - 1)
+            iopt[j++] = line[k++];
+        while (j > 0 && (iopt[j - 1] == ' ' || iopt[j - 1] == '\t'))
+            j--;
+        iopt[j] = 0;
+
+        /* 解释器路径转成 ext4 相对路径 */
+        {
+            const char *q = interp;
+
+            while (*q == '/')
+                q++;
+            j = 0;
+            while (q[j] && j < EXEC_ARG_LEN - 1) {
+                ipath[j] = q[j];
+                j++;
+            }
+            ipath[j] = 0;
+        }
+        if (ext4_lookup(ipath, &iino, &itype, &isize) != 0) {
+            const char *base = ipath;
+
+            for (const char *q = ipath; *q; q++)
+                if (*q == '/')
+                    base = q + 1;
+            if (strcmp(base, "sh") == 0 || strcmp(base, "busybox") == 0) {
+                const char *bb = "busybox";
+
+                j = 0;
+                while (bb[j]) {
+                    ipath[j] = bb[j];
+                    j++;
+                }
+                ipath[j] = 0;
+            } else {
+                return -ENOENT;
+            }
+        }
+
+        /* 新 argv：解释器, [可选参数], 脚本路径, 原 argv[1..] */
+        copy_user_str(sargbuf[sac], EXEC_ARG_LEN, interp);
+        sargv[sac] = sargbuf[sac];
+        sac++;
+        if (iopt[0]) {
+            copy_user_str(sargbuf[sac], EXEC_ARG_LEN, iopt);
+            sargv[sac] = sargbuf[sac];
+            sac++;
+        }
+        copy_user_str(sargbuf[sac], EXEC_ARG_LEN, path);
+        sargv[sac] = sargbuf[sac];
+        sac++;
+        for (int i = 1; i < argc && sac < EXEC_MAX_ARGS + 4; i++) {
+            copy_user_str(sargbuf[sac], EXEC_ARG_LEN, argv[i]);
+            sargv[sac] = sargbuf[sac];
+            sac++;
+        }
+        sargv[sac] = 0;
+
+        if (exec_setup_address_space() != 0)
+            return -ENOMEM;
+        if (elf_load_from_ext4(ipath, sargv, sac, &entry, &sp) != 0)
+            return -ENOEXEC;
+
+        /* 用户页已换物理页：必须刷新 TLB，否则会继续执行旧代码 */
+        vm_switch(current_process);
+        sfence_vma();
+        tf->epc = entry;
+        tf->gpr.sp = sp;
+        tf->gpr.a0 = 0;
+        tf->gpr.a1 = 0;
+        exec_wake_vfork_parent();
+        return 0;
+    }
+
+    if (magic[0] != 0x7f || magic[1] != 'E' ||
+        magic[2] != 'L' || magic[3] != 'F')
+        return -ENOEXEC;
+
     argv[argc] = 0;
 
-    /* 旧用户地址空间（包括 argv 所在的栈）到这里已经不再使用 */
-    vm_reset_user();
+    /*
+     * 旧用户地址空间（包括 argv 所在的栈）到这里已经不再使用。
+     * 只释放本进程的映射，不能动其他进程的用户页。
+     */
+    if (exec_setup_address_space() != 0)
+        return -ENOMEM;
     if (elf_load_from_ext4(p, argv, argc, &entry, &sp) != 0)
         return -ENOEXEC;
 
+    /* 用户页已换物理页：必须刷新 TLB，否则会继续执行旧代码 */
+    vm_switch(current_process);
+    sfence_vma();
     tf->epc = entry;
     tf->gpr.sp = sp;
     tf->gpr.a0 = 0;
     tf->gpr.a1 = 0;
+    exec_wake_vfork_parent();
     return 0;
+}
+
+/*
+ * rt_sigtimedwait(set, info, timeout, sigsetsize)。
+ * libc-test 的 runtest 驱动会阻塞 SIGCHLD，然后靠它在超时内
+ * 等待子测试结束；不实现的话每个测试都会被驱动 SIGKILL 掉。
+ */
+static int64 syscall_sigtimedwait(const uint64 *uset, struct timespec_k *ts)
+{
+    uint64 set = uset ? *uset : 0;
+    uint64 timeout_ticks = 0;
+    uint64 deadline;
+
+    if (ts) {
+        if (ts->tv_sec < 0 || ts->tv_nsec < 0 ||
+            ts->tv_nsec >= 1000000000)
+            return -EINVAL;
+        timeout_ticks = (uint64)ts->tv_sec * TIMEBASE_HZ +
+                        (uint64)ts->tv_nsec /
+                            (1000000000ULL / TIMEBASE_HZ);
+    }
+    deadline = r_time() + timeout_ticks;
+
+    for (;;) {
+        if (current_process && current_process->pending_signal) {
+            int s = current_process->pending_signal;
+
+            if (s > 0 && s <= 64 && (set & (1ULL << (s - 1)))) {
+                current_process->pending_signal = 0;
+                return s;
+            }
+        }
+        /* SIGCHLD：有僵尸子进程就视为已投递 */
+        if ((set & (1ULL << (SIGCHLD - 1))) &&
+            has_zombie_child(current_pid))
+            return SIGCHLD;
+
+        if (ts && r_time() >= deadline)
+            return -EAGAIN;
+        yield();
+    }
 }
 
 static int64 syscall_clone(struct trapframe *tf, uint64 flags,
                            uint64 child_stack, uint64 ptid)
 {
     int pid;
+    int share_vm = (flags & 0x100) != 0;   /* CLONE_VM */
+    pcb_t *parent = current_process;
 
-    /* 线程类 clone：沿用 fork 的现场复制，但换到调用者给的线程栈 */
-    pid = fork_process(tf);
+    /*
+     * 线程（CLONE_VM）共享页表，只换线程栈；
+     * 普通 clone/fork 复制整个用户地址空间。
+     */
+    pid = fork_process_ex(tf, share_vm, child_stack);
     if (pid < 0)
         return -1;
-
-    if ((flags & 0x100) && child_stack) {   /* CLONE_VM */
-        pcb_t *child = find_proc_by_pid(pid);
-
-        if (child)
-            child->trapframe->gpr.sp = child_stack;
-    }
 
     /* CLONE_PARENT_SETTID：把 tid 写到父进程给的地址 */
     if ((flags & 0x100000) && ptid) {
         *(volatile int *)(uintptr)ptid = pid;
+    }
+
+    /*
+     * CLONE_VFORK：父进程挂起，直到子进程 exec 或退出。
+     * 否则父子会同时跑在共享地址空间上（musl 的 vfork/fork 都会用）。
+     */
+    if ((flags & 0x4000) && parent) {
+        parent->vfork_wait = 1;
+        parent->state = PROC_BLOCKED;
+        while (parent->state == PROC_BLOCKED)
+            yield();
+        parent->vfork_wait = 0;
     }
 
     return pid;
@@ -367,6 +921,21 @@ void syscall(void)
         ret = syscall_sched_yield();
         break;
 
+    /* 98：futex —— 单核最小实现 */
+    case SYSCALL_futex:
+        ret = syscall_futex((int *)a0, (int)a1, (int)a2);
+        break;
+
+    /* 137：rt_sigtimedwait(set, info, timeout, sigsetsize) */
+    case SYSCALL_rt_sigtimedwait:
+        ret = syscall_sigtimedwait((const uint64 *)a0,
+                                   (struct timespec_k *)a2);
+        break;
+
+    case SYSCALL_membarrier:
+        ret = 0;
+        break;
+
     case SYSCALL_PutChar:
         ret = syscall_putchar((int)a0);
         break;
@@ -402,6 +971,37 @@ void syscall(void)
         ret = fs_write((int)a0, (const void *)a1, (int)a2);
         break;
 
+    /* 65/66：readv / writev */
+    case SYSCALL_readv:
+        ret = syscall_readv((int)a0, (struct iovec_k *)a1, (int)a2);
+        break;
+
+    case SYSCALL_writev:
+        ret = syscall_writev((int)a0, (struct iovec_k *)a1, (int)a2);
+        break;
+
+    /* 67：pread64(fd, buf, count, offset) */
+    case SYSCALL_pread64:
+        ret = fs_read_at((int)a0, (uint64)a3, (void *)a1, (uint32)a2);
+        break;
+
+    /* 71：sendfile(out_fd, in_fd, offset, count) */
+    case SYSCALL_sendfile:
+        ret = syscall_sendfile((int)a0, (int)a1, (int64 *)a2, (uint64)a3);
+        break;
+
+    /* 73：ppoll(fds, nfds, timeout, sigmask) */
+    case SYSCALL_ppoll:
+        ret = syscall_ppoll((struct pollfd_k *)a0, (uint64)a1,
+                            (void *)a2, (void *)a3);
+        break;
+
+    /* 48/439：faccessat / faccessat2 */
+    case SYSCALL_faccessat:
+    case SYSCALL_faccessat2:
+        ret = fs_faccessat((int)a0, (const char *)a1, (int)a2);
+        break;
+
     /* 17：getcwd(buf, size) */
     case SYSCALL_getcwd:
         ret = fs_getcwd((char *)a0, (int)a1);
@@ -420,6 +1020,59 @@ void syscall(void)
     /* 35：unlinkat(dirfd, path, flags) */
     case SYSCALL_unlinkat:
         ret = fs_unlinkat((int)a0, (const char *)a1, (int)a2);
+        break;
+
+    /* 38/276：renameat / renameat2（内存 FS 内改名） */
+    case SYSCALL_renameat:
+    case SYSCALL_renameat2:
+        ret = fs_renameat((int)a0, (const char *)a1,
+                          (int)a2, (const char *)a3);
+        break;
+
+    /* 36/37：linkat / symlinkat：没有符号链接和硬链接 */
+    case SYSCALL_linkat:
+    case SYSCALL_symlinkat:
+        ret = -ENOSYS;
+        break;
+
+    /* 50：fchdir(fd) */
+    case SYSCALL_fchdir:
+        ret = fs_fchdir((int)a0);
+        break;
+
+    /* 45/46：truncate / ftruncate */
+    case SYSCALL_truncate:
+    {
+        int fd = fs_openat(AT_FDCWD, (const char *)a0, O_WRONLY, 0);
+
+        if (fd < 0)
+            ret = fd;
+        else {
+            ret = fs_ftruncate(fd, a1);
+            fs_close(fd);
+        }
+        break;
+    }
+
+    case SYSCALL_ftruncate:
+        ret = fs_ftruncate((int)a0, a1);
+        break;
+
+    /* 43/44：statfs(path, buf) / fstatfs(fd, buf)，缓冲区都在 a1 */
+    case SYSCALL_statfs:
+    case SYSCALL_fstatfs:
+        ret = syscall_statfs((struct statfs_k *)a1);
+        break;
+
+    /* 权限/时间戳类：内核没有权限模型，统一成功 */
+    case SYSCALL_fchmod:
+    case SYSCALL_fchmodat:
+    case SYSCALL_fchown:
+    case SYSCALL_fchownat:
+    case SYSCALL_utimensat:
+    case SYSCALL_fallocate:
+    case SYSCALL_chroot:
+        ret = 0;
         break;
 
     /* 62：lseek(fd, offset, whence) */
@@ -441,9 +1094,14 @@ void syscall(void)
         ret = syscall_fcntl((int)a0, (int)a1, (int)a2);
         break;
 
-    /* 29：ioctl —— 没有终端设备，统一 ENOTTY */
+    /* 29：ioctl —— 只实现 RTC_RD_TIME（hwclock 需要），其余 ENOTTY */
     case SYSCALL_ioctl:
-        ret = -ENOTTY;
+        if ((uint32)a1 == 0x80247009u && a2) {
+            fill_rtc_time(r_time() / TIMEBASE_HZ, (int *)a2);
+            ret = 0;
+        } else {
+            ret = -ENOTTY;
+        }
         break;
 
     /* 59：pipe2(fds, flags) */
@@ -490,6 +1148,134 @@ void syscall(void)
         ret = 0;
         break;
 
+    /* 没有权限模型：设置类调用直接成功 */
+    case SYSCALL_setuid:
+    case SYSCALL_setgid:
+    case SYSCALL_setreuid:
+    case SYSCALL_setresuid:
+    case SYSCALL_getresuid:
+    case SYSCALL_setresgid:
+    case SYSCALL_getresgid:
+    case SYSCALL_setfsuid:
+    case SYSCALL_setfsgid:
+    case SYSCALL_setgroups:
+        ret = 0;
+        break;
+
+    case SYSCALL_getgroups:
+        ret = 0;
+        break;
+
+    /* 进程组 / 会话 */
+    case SYSCALL_setpgid:
+        ret = 0;
+        break;
+
+    case SYSCALL_getpgid:
+    case SYSCALL_getsid:
+    case SYSCALL_setsid:
+        ret = (int64)current_pid;
+        break;
+
+    /* 资源限制：统一返回无限（getrlimit(resource, rlim)，缓冲区在 a1） */
+    case SYSCALL_getrlimit:
+        if (a1) {
+            struct rlimit64_k *rl = (struct rlimit64_k *)a1;
+
+            rl->rlim_cur = ~0ULL;
+            rl->rlim_max = ~0ULL;
+        }
+        ret = 0;
+        break;
+
+    case SYSCALL_setrlimit:
+        ret = 0;
+        break;
+
+    /* 165：getrusage —— 清零 144 字节的 struct rusage */
+    case SYSCALL_getrusage:
+        if (a1)
+            memset((void *)a1, 0, 144);
+        ret = 0;
+        break;
+
+    case SYSCALL_umask:
+        ret = 022;
+        break;
+
+    case SYSCALL_prctl:
+    case SYSCALL_personality:
+    case SYSCALL_sync:
+    case SYSCALL_fsync:
+    case SYSCALL_fdatasync:
+        ret = 0;
+        break;
+
+    case SYSCALL_getcpu:
+        if (a0)
+            *(int *)a0 = 0;
+        if (a1)
+            *(int *)a1 = 0;
+        ret = 0;
+        break;
+
+    case SYSCALL_sched_setaffinity:
+        ret = 0;
+        break;
+
+    case SYSCALL_sched_getaffinity:
+        if (a2 && a1 >= 8) {
+            *(uint64 *)a2 = 1;
+            ret = 8;
+        } else
+            ret = -EINVAL;
+        break;
+
+    case SYSCALL_sched_get_priority_max:
+    case SYSCALL_sched_get_priority_min:
+        ret = 0;
+        break;
+
+    case SYSCALL_clock_getres:
+        if (a1) {
+            struct timespec_k *ts = (struct timespec_k *)a1;
+
+            ts->tv_sec = 0;
+            ts->tv_nsec = 1000000000ULL / TIMEBASE_HZ;
+        }
+        ret = 0;
+        break;
+
+    case SYSCALL_getitimer:
+        if (a1)
+            memset((void *)a1, 0, 32);
+        ret = 0;
+        break;
+
+    case SYSCALL_setitimer:
+        ret = 0;
+        break;
+
+    /* 179：sysinfo */
+    case SYSCALL_sysinfo:
+        ret = syscall_sysinfo((struct sysinfo_k *)a0);
+        break;
+
+    /* 116：syslog —— dmesg 读内核日志，返回一段固定文本 */
+    case SYSCALL_syslog:
+        if (a0 == 3 && a1 && a2 > 0) {
+            const char *msg = "XOS-C kernel\n";
+            int n = 0;
+
+            while (msg[n] && n < (int)a2) {
+                ((char *)a1)[n] = msg[n];
+                n++;
+            }
+            ret = n;
+        } else
+            ret = 0;
+        break;
+
     case SYSCALL_gettid:
         ret = (int64)current_pid;
         break;
@@ -506,7 +1292,12 @@ void syscall(void)
 
     /* 220：fork() / clone() */
     case SYSCALL_fork:
-        if (a0 & (0x100 | 0x10000 | 0x200000))   /* CLONE_VM / THREAD */
+        /*
+         * a1 是 clone 的子进程栈。普通 fork() 传 0，走 fork_process；
+         * 只要给了栈（即使没有 CLONE_VM，例如基础组的 clone 测例），
+         * 也必须换栈，否则子进程会在父栈上取 fn/arg。
+         */
+        if (a1 || (a0 & (0x100 | 0x10000 | 0x200000)))
             ret = syscall_clone(trapframe, (uint64)a0, (uint64)a1, (uint64)a2);
         else
             ret = (int64)fork_process(trapframe);
@@ -521,6 +1312,41 @@ void syscall(void)
     /* 215：munmap(addr, length) */
     case SYSCALL_munmap:
         ret = mm_munmap((uint64)a0, (uint64)a1);
+        break;
+
+    /* 216：mremap —— 只支持扩大时搬到一个新的匿名映射 */
+    case SYSCALL_mremap:
+    {
+        uint64 old_addr = (uint64)a0;
+        uint64 old_size = (uint64)a1;
+        uint64 new_size = (uint64)a2;
+
+        if (new_size <= old_size)
+            ret = (int64)old_addr;
+        else {
+            uint64 na = mm_mmap(0, new_size, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+            if ((int64)na < 0)
+                ret = (int64)na;
+            else {
+                if (old_size)
+                    memcpy((void *)(uintptr)na,
+                           (void *)(uintptr)old_addr, old_size);
+                mm_munmap(old_addr, old_size);
+                ret = (int64)na;
+            }
+        }
+        break;
+    }
+
+    /* 内存锁 / 驻留查询：没有换页，直接成功 */
+    case SYSCALL_mlock:
+    case SYSCALL_munlock:
+    case SYSCALL_mlockall:
+    case SYSCALL_munlockall:
+    case SYSCALL_mincore:
+        ret = 0;
         break;
 
     /* 226：mprotect(addr, length, prot) */
@@ -590,9 +1416,23 @@ void syscall(void)
         ret = 0;
         break;
 
+    case SYSCALL_get_robust_list:
+        if (a1)
+            *(uint64 *)a1 = 0;
+        if (a2)
+            *(uint64 *)a2 = 0;
+        ret = 0;
+        break;
+
     case SYSCALL_prlimit64:
         if (a2) {
             struct rlimit64_k *rl = (struct rlimit64_k *)a2;
+
+            rl->rlim_cur = ~0ULL;
+            rl->rlim_max = ~0ULL;
+        }
+        if (a3) {
+            struct rlimit64_k *rl = (struct rlimit64_k *)a3;
 
             rl->rlim_cur = ~0ULL;
             rl->rlim_max = ~0ULL;
@@ -611,8 +1451,15 @@ void syscall(void)
         break;
     }
 
+    /*
+     * 新 glibc 会在启动时探测 riscv_hwprobe / statx / rseq / futex。
+     * 明确返回 -ENOSYS（不打印 unknown），让 libc 走兼容路径。
+     */
     case SYSCALL_rseq:
-    case SYSCALL_futex:
+    case SYSCALL_riscv_hwprobe:
+    case SYSCALL_statx:
+    case SYSCALL_clone3:
+    case SYSCALL_openat2:
         ret = -ENOSYS;
         break;
 
@@ -621,6 +1468,11 @@ void syscall(void)
         ret = -ENOSYS;
         break;
     }
+
+#ifdef SYSCALL_TRACE
+    printf("sys %d(%p,%p,%p) -> %p\n", (int)id,
+           (uint64)a0, (uint64)a1, (uint64)a2, (uint64)ret);
+#endif
 
     trapframe->gpr.a0 = (uint64)ret;
 
