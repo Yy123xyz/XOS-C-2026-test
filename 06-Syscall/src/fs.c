@@ -988,6 +988,12 @@ int fs_write(int fd, const void *buf, int count)
         n = FS_FILE_MAX - fdt()[fd].offset;
     if (n < 0)
         return -ENOSPC;
+    /*
+     * 文件已写满时必须返回错误而不是 0：stdio 的缓冲写看到 0 会
+     * 认为“没写进去”而反复重试，libc-bench 的 5M putc 会卡死。
+     */
+    if (n == 0 && count > 0)
+        return -ENOSPC;
 
     for (int i = 0; i < n; i++)
         node->data[fdt()[fd].offset + i] = ((const unsigned char *)buf)[i];

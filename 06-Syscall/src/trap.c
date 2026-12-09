@@ -128,8 +128,8 @@ void handle_exception() {
         default: {
             int from_user = (tf->status & SSTATUS_SPP) == 0;
 
-            printf("Exception: cause=%d pid=%d epc=%p ra=%p%s\n",
-                   cause_code, current_pid, tf->epc, tf->gpr.ra,
+            printf("Exception: cause=%d pid=%d epc=%p ra=%p stval=%p%s\n",
+                   cause_code, current_pid, tf->epc, tf->gpr.ra, tf->stval,
                    from_user ? " (user)" : " (kernel)");
 
             /*

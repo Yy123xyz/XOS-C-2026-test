@@ -89,8 +89,10 @@ typedef struct pcb_s {
     uint64 brk_limit;
     uint64 brk_mapped;           /* 已经建好页映射的堆尾（VA） */
 
-    /* 匿名 mmap 的 bump 指针（VA） */
+    /* 匿名 mmap 的 bump 指针（VA，保留兼容） */
     uint64 mmap_top;
+    /* mmap VA 位图：64MB 槽位 / 4KB = 16384 位，munmap 后复用 */
+    uint64 mmap_bits[256];
 
     /* 本进程的打开文件表（fork 时复制，退出时关闭） */
     fs_fd fds[FS_MAX_FDS];
@@ -131,6 +133,11 @@ int wait_process(int pid, int *status, int options);
 int send_signal(int pid, int sig);
 /* 当前进程是否有可投递（未被屏蔽）的信号 */
 int signal_pending(void);
+/*
+ * CLONE_VM 线程共享地址空间，brk/mmap 状态必须共用同一份：
+ * 返回线程组里 pid 最小的 pcb（进程 leader）作为 mm 状态所有者。
+ */
+pcb_t *process_mm_owner(pcb_t *p);
 /*
  * 设置信号处理函数。POSIX 里 handler 是进程级的：共享地址空间的
  * 所有线程都要同步（CLONE_SIGHAND），否则 pthread_cancel 的

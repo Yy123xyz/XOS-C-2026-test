@@ -37,10 +37,77 @@ static uint64 brk_base_of(pcb_t *p)
     return BRK_VA_BASE;
 }
 
-static uint64 mmap_base_of(pcb_t *p)
+/*
+ * mmap 虚拟地址用位图分配（每个进程/线程组一份，线程共用 leader 的）。
+ * 不能只用 bump 指针：pthread_create/join 每轮都会 munmap 线程栈，
+ * libc-bench 要循环 2500 次，64MB 槽位不复用很快就耗尽。
+ */
+#define MMAP_SLOT_PAGES (MMAP_VA_SLOT / PGSIZE)
+
+static int mbit_test(const uint64 *bm, int i)
 {
-    (void)p;
-    return MMAP_VA_BASE;
+    return (int)((bm[i / 64] >> (i % 64)) & 1);
+}
+
+static void mbit_set(uint64 *bm, int i)
+{
+    bm[i / 64] |= 1ULL << (i % 64);
+}
+
+static void mbit_clear(uint64 *bm, int i)
+{
+    bm[i / 64] &= ~(1ULL << (i % 64));
+}
+
+static uint64 mmap_alloc_va(pcb_t *p, int npages)
+{
+    for (int i = 0; i + npages <= MMAP_SLOT_PAGES; ) {
+        if (mbit_test(p->mmap_bits, i)) {
+            i++;
+            continue;
+        }
+        {
+            int j = i;
+
+            while (j < i + npages && !mbit_test(p->mmap_bits, j))
+                j++;
+            if (j == i + npages) {
+                for (int k = i; k < i + npages; k++)
+                    mbit_set(p->mmap_bits, k);
+                return MMAP_VA_BASE + (uint64)i * PGSIZE;
+            }
+            i = j + 1;
+        }
+    }
+    return 0;
+}
+
+static void mmap_mark(pcb_t *p, uint64 va, int npages)
+{
+    if (va < MMAP_VA_BASE || va + (uint64)npages * PGSIZE >
+        MMAP_VA_BASE + MMAP_VA_SLOT)
+        return;
+    {
+        int start = (int)((va - MMAP_VA_BASE) / PGSIZE);
+
+        for (int i = 0; i < npages; i++)
+            mbit_set(p->mmap_bits, start + i);
+    }
+}
+
+static void mmap_unmark(pcb_t *p, uint64 va, int npages)
+{
+    if (va < MMAP_VA_BASE || va >= MMAP_VA_BASE + MMAP_VA_SLOT)
+        return;
+    {
+        int start = (int)((va - MMAP_VA_BASE) / PGSIZE);
+        int n = npages;
+
+        if (start + n > MMAP_SLOT_PAGES)
+            n = MMAP_SLOT_PAGES - start;
+        for (int i = 0; i < n; i++)
+            mbit_clear(p->mmap_bits, start + i);
+    }
 }
 
 void mm_init(void)
@@ -61,7 +128,8 @@ static int64 brk_init(pcb_t *p)
 
 int64 mm_brk(uint64 addr)
 {
-    pcb_t *p = curr_proc();
+    /* 线程共享地址空间：brk 状态统一用进程 leader 那份 */
+    pcb_t *p = process_mm_owner(curr_proc());
     uint64 end;
 
     if (p == 0)
@@ -98,7 +166,8 @@ int64 mm_brk(uint64 addr)
 uint64 mm_mmap(uint64 addr, uint64 length, int prot, int flags,
                int fd, int64 offset)
 {
-    pcb_t *p = curr_proc();
+    /* 线程共享地址空间：mmap_top 必须共用，否则线程栈会重叠 */
+    pcb_t *p = process_mm_owner(curr_proc());
     uint64 len, va, pa, pgflags;
     uint64 fsize = 0;
     int npages;
@@ -130,18 +199,18 @@ uint64 mm_mmap(uint64 addr, uint64 length, int prot, int flags,
         for (int i = 0; i < npages; i++)
             vm_unmap_page(va + (uint64)i * PGSIZE);
     } else {
-        if (p->mmap_top == 0)
-            p->mmap_top = mmap_base_of(p);
-        va = PGROUNDUP(p->mmap_top);
-        if (va < mmap_base_of(p) ||
-            va + len > mmap_base_of(p) + MMAP_VA_SLOT)
+        va = mmap_alloc_va(p, npages);
+        if (va == 0)
             return (uint64)-1;
-        p->mmap_top = va + len;
     }
 
     pa = vm_alloc_user_pages(npages);
-    if (!pa)
+    if (!pa) {
+        mmap_unmark(p, va, npages);
         return (uint64)-1;
+    }
+    if (flags & MAP_FIXED)
+        mmap_mark(p, va, npages);
 
     pgflags = PTE_U | PTE_A | PTE_D;
     if (prot & PROT_WRITE)
@@ -157,7 +226,7 @@ uint64 mm_mmap(uint64 addr, uint64 length, int prot, int flags,
     for (int i = 0; i < npages; i++) {
         if (vm_map_page(va + (uint64)i * PGSIZE, pa + (uint64)i * PGSIZE,
                         pgflags) != 0)
-            return (uint64)-1;
+            goto fail;
     }
 
     if (file_backed) {
@@ -170,15 +239,23 @@ uint64 mm_mmap(uint64 addr, uint64 length, int prot, int flags,
                 break;   /* 剩余页保持 allocator 清零后的内容（.bss） */
             n = (fsize - off > PGSIZE) ? PGSIZE : (uint32)(fsize - off);
             if (fs_read_at(fd, off, (void *)(uintptr)dst, n) != (int)n)
-                return (uint64)-1;
+                goto fail;
         }
     }
 
     return va;
+
+fail:
+    /* 映射/读取中途失败：解除已映射页并归还物理页，别留下泄漏 */
+    for (int i = 0; i < npages; i++)
+        vm_unmap_page(va + (uint64)i * PGSIZE);
+    mmap_unmark(p, va, npages);
+    return (uint64)-1;
 }
 
 int64 mm_munmap(uint64 addr, uint64 length)
 {
+    pcb_t *p = process_mm_owner(curr_proc());
     uint64 start, end;
 
     if (length == 0)
@@ -189,6 +266,7 @@ int64 mm_munmap(uint64 addr, uint64 length)
 
     for (uint64 va = start; va < end; va += PGSIZE)
         vm_unmap_page(va);
+    mmap_unmark(p, start, (int)((end - start) / PGSIZE));
     return 0;
 }
 

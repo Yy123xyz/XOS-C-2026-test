@@ -32,6 +32,8 @@ static uint8 user_pool[USER_POOL_SIZE] __attribute__((aligned(4096)));
 static uint64 user_bits[USER_POOL_PAGES / 64];
 static uint64 user_used_pages;
 
+static void vm_free_user_page(uint64 pa);
+
 /* virtio-mmio 恒等映射所在的一级页表下标 */
 #define MMIO_VA   0x10000000UL
 #define MMIO_IDX  ((MMIO_VA >> 21) & 0x1ff)
@@ -144,6 +146,15 @@ int vm_unmap_page(uint64 va)
     pte = walk_in(active_root(), va, 0);
     if (!pte || !(*pte & PTE_V))
         return -1;
+
+    /*
+     * munmap / MAP_FIXED 解除映射时必须把物理页还给用户页池。
+     * 之前只清 PTE，页池位图里的 bit 永远不释放；libc-bench 的
+     * 大块 malloc（mmap/munmap 反复）几十次就把 128MB 页池耗尽。
+     */
+    if (*pte & PTE_U)
+        vm_free_user_page(pte_pa(*pte));
+
     *pte = 0;
     sfence_vma();
     return 0;
@@ -212,8 +223,11 @@ uint64 vm_alloc_user_pages(int npages)
     }
 
     /* 没有空洞，从高水位往后扩展 */
-    if ((uint64)npages > USER_POOL_PAGES - user_used_pages)
+    if ((uint64)npages > USER_POOL_PAGES - user_used_pages) {
+        printf("vm: user pool exhausted (used=%d/%d pages, want %d)\n",
+               (int)user_used_pages, (int)USER_POOL_PAGES, npages);
         return 0;
+    }
     start = user_used_pages;
     user_used_pages += (uint64)npages;
 

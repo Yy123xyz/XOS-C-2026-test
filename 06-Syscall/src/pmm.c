@@ -1,6 +1,7 @@
 #include "types.h"
 #include "defs.h"
 #include "pmm.h"
+#include "string.h"
 #include <stdbool.h>
 
 typedef struct {
@@ -27,6 +28,32 @@ static inline uint64 align_page(uint64 address)
 	uint64 order = (1 << PAGE_SHIFT) - 1;
 	return (address + order) & (~order);
 }
+/*
+ * 简单页位图分配器。
+ *
+ * 原来的 buddy 实现在反复 alloc/free 4 页内核栈时会出错/泄漏：
+ * libc-bench 的 create/join 2500 线程测试会打出几千条
+ * "kernel stack alloc failed"。内核栈大小固定、数量大，用位图
+ * 做 first-fit 连续分配既简单又不会碎片泄漏。
+ */
+#define PM_HEAP_PAGES 16384
+static uint64 pm_bits[PM_HEAP_PAGES / 64];
+static uint64 pm_heap_base;
+static int pm_heap_pages;
+
+static int pm_bit(int i)
+{
+    return (int)((pm_bits[i / 64] >> (i % 64)) & 1);
+}
+
+static void pm_set(int i, int v)
+{
+    if (v)
+        pm_bits[i / 64] |= 1ULL << (i % 64);
+    else
+        pm_bits[i / 64] &= ~(1ULL << (i % 64));
+}
+
 // 初始化物理内存管理
 void pmm_init(void) {
     uint64 _heap_start_aligned = align_page(HEAP_START);
@@ -36,6 +63,10 @@ void pmm_init(void) {
 
 
     uint64 _alloc_end = _alloc_start + (PAGE_SIZE * _num_pages);
+
+    pm_heap_base = _alloc_start;
+    pm_heap_pages = (int)_num_pages;
+    memset(pm_bits, 0, sizeof(pm_bits));
 
 	printf("HEAP_START = %p(aligned to %p), HEAP_SIZE = %p,\n"
 	       "num of pages to be allocated for heap = %d\n",
@@ -159,26 +190,45 @@ void free_block(uint64 addr) {
 }
 
 uint64 pm_alloc_pages(int npages) {
-    int order = 0;
-    while ((1 << order) < npages) order++;
-    
-    for (int current_order = order; current_order < MAX_ORDER; current_order++) {
-        if (num_blocks[current_order] == 0) continue;
-        for (int i = 0; i < num_blocks[current_order]; i++) {
-            if (memory[current_order][i].free) {
-                for (int o = current_order; o > order; o--) {
-                    split_block(o);
-                }
-                uint64 addr = alloc_block(order);
-                if (addr) return addr;
+    if (npages <= 0 || npages > pm_heap_pages)
+        return 0;
+
+    for (int i = 0; i + npages <= pm_heap_pages; ) {
+        if (pm_bit(i)) {
+            i++;
+            continue;
+        }
+        {
+            int j = i;
+
+            while (j < i + npages && !pm_bit(j))
+                j++;
+            if (j == i + npages) {
+                uint64 pa = pm_heap_base + (uint64)i * PAGE_SIZE;
+
+                for (int k = i; k < i + npages; k++)
+                    pm_set(k, 1);
+                memset((void *)(uintptr)pa, 0,
+                       (uint64)npages * PAGE_SIZE);
+                return pa;
             }
+            i = j + 1;
         }
     }
     return 0;
 }
 
 void pm_free_pages(uint64 addr, int npages) {
-    free_block(addr);
+    int i;
+
+    if (npages <= 0 || addr < pm_heap_base ||
+        addr >= pm_heap_base + (uint64)pm_heap_pages * PAGE_SIZE)
+        return;
+    i = (int)((addr - pm_heap_base) / PAGE_SIZE);
+    if ((addr - pm_heap_base) % PAGE_SIZE != 0 || i + npages > pm_heap_pages)
+        return;
+    for (int k = 0; k < npages; k++)
+        pm_set(i + k, 0);
 }
 
 // 输出当前内存状态

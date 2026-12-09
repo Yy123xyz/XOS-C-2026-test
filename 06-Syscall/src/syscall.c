@@ -583,11 +583,22 @@ static int exec_setup_address_space(void)
      * exec 后是新程序：brk/mmap 布局按当前 pid 的槽重新初始化，
      * 否则会沿用父进程的 mmap_top（槽号变了，直接越界失败）。
      */
-    p->brk_base = 0;
-    p->brk_cur = 0;
-    p->brk_limit = 0;
-    p->brk_mapped = 0;
-    p->mmap_top = 0;
+    {
+        pcb_t *m = process_mm_owner(p);
+
+        m->brk_base = 0;
+        m->brk_cur = 0;
+        m->brk_limit = 0;
+        m->brk_mapped = 0;
+        m->mmap_top = 0;
+        memset(m->mmap_bits, 0, sizeof(m->mmap_bits));
+        p->brk_base = 0;
+        p->brk_cur = 0;
+        p->brk_limit = 0;
+        p->brk_mapped = 0;
+        p->mmap_top = 0;
+        memset(p->mmap_bits, 0, sizeof(p->mmap_bits));
+    }
     return 0;
 }
 

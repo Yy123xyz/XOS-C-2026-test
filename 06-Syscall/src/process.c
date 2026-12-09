@@ -120,6 +120,7 @@ static void free_proc(pcb_t *p)
     p->brk_limit = 0;
     p->brk_mapped = 0;
     p->mmap_top = 0;
+    memset(p->mmap_bits, 0, sizeof(p->mmap_bits));
     p->cwd_node = 0;
     p->ext4_cwd[0] = 0;
     fs_close_all(p);
@@ -283,6 +284,24 @@ void deliver_signal(pcb_t *p)
                            vm_sigreturn_trampoline();
     p->pending_signal = 0;
     p->interrupted = 0;
+}
+
+pcb_t *process_mm_owner(pcb_t *p)
+{
+    pcb_t *owner;
+
+    if (!p || !p->vm_root)
+        return p;
+    owner = p;
+    for (int i = 1; i < MAX_PROCESSES; i++) {
+        pcb_t *q = &process_table[i];
+
+        if (q->state == PROC_FREE || q->vm_root != p->vm_root)
+            continue;
+        if (q->pid < owner->pid)
+            owner = q;
+    }
+    return owner;
 }
 
 void process_set_sigaction(int sig, uint64 handler, uint32 flags,
@@ -873,13 +892,20 @@ int fork_process_ex(struct trapframe *parent_tf, int share_vm, uint64 child_sp)
     child->brk_limit = parent->brk_limit;
     child->brk_mapped = parent->brk_mapped;
     child->mmap_top = parent->mmap_top;
+    memcpy(child->mmap_bits, parent->mmap_bits, sizeof(child->mmap_bits));
     /* POSIX：fork 继承父进程的当前目录（之后各自独立） */
     child->cwd_node = parent->cwd_node;
     memcpy(child->ext4_cwd, parent->ext4_cwd, FS_PATH_MAX);
 
     fs_copy_fds(child, parent);
 
+    /*
+     * 不要每个 fork/线程都打印：libc-bench 的 2500 线程测试会刷爆
+     * 串口并拖慢评测。只在需要调试调度时打开。
+     */
+#if 0
     printf("Process %d forked from %d\n", child->pid, parent->pid);
+#endif
     return child->pid;
 }
 

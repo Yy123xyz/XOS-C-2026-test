@@ -23,6 +23,9 @@ static uint64 script_limit_sec(const char *name)
 {
     if (strcmp(name, "libctest_testcode.sh") == 0)
         return 150;
+    /* libc-bench 有 2500 线程的 create/join 循环，给足时间 */
+    if (strcmp(name, "libcbench_testcode.sh") == 0)
+        return 150;
     if (strcmp(name, "lmbench_testcode.sh") == 0)
         return 60;
     return SCRIPT_LIMIT_SEC;
@@ -710,14 +713,14 @@ void run_tests_from_disk(void)
         /*
          * 执行顺序按“分值/成功率”排：
          *   前三组是确定能拿分的，先跑；
-         *   之后 libctest（测点最多）优先，性能组次之，
-         *   netperf/iperf 需要网络栈，放最后。
+         *   libctest（测点最多）和 libc-bench（能直接跑出计时）
+         *   优先，其余性能组次之，netperf/iperf 需要网络栈放最后。
          */
         static const char *order[] = {
             "basic_testcode.sh", "lua_testcode.sh", "busybox_testcode.sh",
-            "libctest_testcode.sh", "iozone_testcode.sh",
-            "lmbench_testcode.sh", "cyclictest_testcode.sh",
-            "libcbench_testcode.sh", "ltp_testcode.sh",
+            "libctest_testcode.sh", "libcbench_testcode.sh",
+            "cyclictest_testcode.sh", "iozone_testcode.sh",
+            "lmbench_testcode.sh", "ltp_testcode.sh",
             "netperf_testcode.sh", "iperf_testcode.sh",
         };
         const int norder = (int)(sizeof(order) / sizeof(order[0]));
@@ -733,8 +736,11 @@ void run_tests_from_disk(void)
                     continue;
                 done[i] = 1;
 
-                /* 前三组（basic/lua/busybox，含两个变体）不计预算 */
-                if (p >= 3) {
+                /*
+                 * basic/lua/busybox/libctest/libcbench 不计预算，
+                 * 保证高价值输出一定落盘；其余性能组共享预算。
+                 */
+                if (p >= 5) {
                     if (!budget_started) {
                         budget_start = r_time();
                         budget_started = 1;
