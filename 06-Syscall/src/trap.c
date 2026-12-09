@@ -125,11 +125,32 @@ void handle_exception() {
             tf->epc=tf->epc+4;
             syscall();
             break;
-        default:
-            printf("Exception: cause=%d pid=%d epc=%p ra=%p\n",
-                   cause_code, current_pid, tf->epc, tf->gpr.ra);
+        default: {
+            int from_user = (tf->status & SSTATUS_SPP) == 0;
+
+            printf("Exception: cause=%d pid=%d epc=%p ra=%p%s\n",
+                   cause_code, current_pid, tf->epc, tf->gpr.ra,
+                   from_user ? " (user)" : " (kernel)");
+
+            /*
+             * 以前统一 epc += 4 会让进程在故障地址上无限“跳过”，
+             * 最终把内核拖死。用户态异常按信号终止线程组；
+             * 内核态异常多半是 exec 失败后继续使用已销毁的地址空间，
+             * 同样杀掉当前进程，避免整机卡在异常循环里。
+             */
+            if (current_process && current_process->pid != 0) {
+                int sig = SIGSEGV;
+
+                if (cause_code == IllegalInstruction)
+                    sig = SIGILL;
+                else if (cause_code == LoadMisaligned ||
+                         cause_code == StoreMisaligned)
+                    sig = SIGBUS;
+                exit_by_signal(sig);
+            }
             tf->epc=tf->epc+4;
             break;
+        }
     }
     // panic("Exception occurred!");
 }

@@ -40,9 +40,14 @@ static pcb_t *alloc_pcb(void)
         if (process_table[i].state == PROC_FREE)
             return &process_table[i];
     }
+    /*
+     * 槽位用完时回收：线程僵尸没人 wait；被收养到 idle（pid 0）的
+     * 僵尸也没有人会 wait，同样可以直接回收。
+     */
     for (int i = 1; i < MAX_PROCESSES; i++) {
         if (process_table[i].state == PROC_ZOMBIE &&
-            process_table[i].vm_root_shared) {
+            (process_table[i].vm_root_shared ||
+             process_table[i].parent_pid == 0)) {
             free_proc(&process_table[i]);
             return &process_table[i];
         }
@@ -103,6 +108,9 @@ static void free_proc(pcb_t *p)
     p->has_sigframe = 0;
     p->vfork_wait = 0;
     memset(p->sig_handlers, 0, sizeof(p->sig_handlers));
+    memset(p->sig_flags, 0, sizeof(p->sig_flags));
+    p->sig_blocked = 0;
+    p->rlimit_nofile = FS_MAX_FDS;
     p->brk_base = 0;
     p->brk_cur = 0;
     p->brk_limit = 0;
@@ -159,22 +167,74 @@ extern void sigreturn_trampoline(void);
  * 不能只改 ra=epc：ecall 所在的 C 函数依赖原本的 ra 返回，
  * 覆盖 ra 会让它 ret 到自己。
  */
+#define SA_SIGINFO 0x4
+/* RISC-V 上 siginfo_t 128 字节，ucontext_t 约 900 字节，留足 1KB */
+#define USER_SIGFRAME_SIZE 1024
+
+/*
+ * 在用户栈上构造 siginfo_t。SA_SIGINFO 的处理函数（musl 的
+ * pthread_cancel 就是）会读 si_signo/si_code/si_pid，缺了会踩空。
+ * asm-generic 布局：signo/errno/code 各 4 字节，si_pid/si_uid 在偏移 16/20。
+ */
+static void build_user_siginfo(uint64 addr, int sig, int code, int pid)
+{
+    volatile uint64 *q = (volatile uint64 *)addr;
+
+    for (int i = 0; i < 16; i++)   /* 128 字节清零 */
+        q[i] = 0;
+
+    ((volatile int *)addr)[0] = sig;
+    ((volatile int *)addr)[1] = 0;
+    ((volatile int *)addr)[2] = code;
+    ((volatile int *)addr)[4] = pid;   /* si_pid */
+    ((volatile int *)addr)[5] = 0;     /* si_uid */
+}
+
 void deliver_signal(pcb_t *p)
 {
+    int sig;
+    uint32 flags;
+
     if (!p || !p->trapframe || p->pending_signal == 0)
         return;
 
-    if (p->pending_signal <= 0 || p->pending_signal > 64 ||
-        p->sig_handlers[p->pending_signal] <= SIG_IGN) {
+    sig = p->pending_signal;
+    if (sig <= 0 || sig > 64 || p->sig_handlers[sig] <= SIG_IGN) {
         p->pending_signal = 0;
         return;
     }
 
+    /* 屏蔽中的信号保持 pending，等 sigprocmask 解除屏蔽后再投递 */
+    if (p->sig_blocked & (1ULL << (sig - 1)))
+        return;
+
+    flags = p->sig_flags[sig];
+
     p->saved_tf = *p->trapframe;
     p->has_sigframe = 1;
 
-    p->trapframe->gpr.a0 = (uint64)p->pending_signal;
-    p->trapframe->epc = p->sig_handlers[p->pending_signal];
+    if (flags & SA_SIGINFO) {
+        /*
+         * 标准三段式参数 (sig, siginfo*, ucontext*)：
+         * 在调用者栈顶下方留 1KB，前半放 siginfo，后半放（清零的）
+         * ucontext。rt_sigreturn 仍由内核 saved_tf 恢复现场，
+         * ucontext 只是给处理函数读的占位。
+         */
+        uint64 frame = (p->trapframe->gpr.sp - USER_SIGFRAME_SIZE) & ~15ULL;
+
+        for (int i = 0; i < USER_SIGFRAME_SIZE / 8; i++)
+            ((volatile uint64 *)frame)[i] = 0;
+        build_user_siginfo(frame, sig, -6 /* SI_TKILL */, p->pid);
+
+        p->trapframe->gpr.a0 = (uint64)sig;
+        p->trapframe->gpr.a1 = frame;
+        p->trapframe->gpr.a2 = frame + 128;
+        p->trapframe->gpr.sp = frame;
+    } else {
+        p->trapframe->gpr.a0 = (uint64)sig;
+    }
+
+    p->trapframe->epc = p->sig_handlers[sig];
     p->trapframe->gpr.ra = (uint64)sigreturn_trampoline;
     p->pending_signal = 0;
     p->interrupted = 0;
@@ -242,6 +302,39 @@ void exit_group_process(int status)
         }
     }
     exit_process(status);
+}
+
+/*
+ * 用户态异常终止：结整个线程组，再按信号语义退出当前线程。
+ * 由 trap.c 在 U-mode 缺页/非法指令等无法恢复的异常时调用。
+ */
+void exit_by_signal(int sig)
+{
+    pcb_t *p = current_process;
+    uint64 *root = p ? p->vm_root : NULL;
+
+    if (!p || p->pid == 0) {
+        while (1)
+            ;
+    }
+
+    if (root) {
+        for (int i = 1; i < MAX_PROCESSES; i++) {
+            pcb_t *q = &process_table[i];
+
+            if (q == p || q->state == PROC_FREE)
+                continue;
+            if (q->vm_root == root)
+                zombie_process(q, SIGKILL);
+        }
+    }
+
+    /* wait 状态低 7 位记录致命信号 */
+    zombie_process(p, sig & 0x7f);
+    context_switch_to_idle();
+
+    while (1)
+        ;
 }
 
 /*
@@ -374,6 +467,25 @@ int send_signal(int pid, int sig)
     if (sig != SIGKILL && h == SIG_IGN)
         return 0;
 
+    /*
+     * SIGKILL 按进程组语义：共享地址空间的其它线程一起标记。
+     * 否则测试超时被 kill 后，pthread 线程会继续运行并占满 PCB。
+     */
+    if (sig == SIGKILL && p->vm_root) {
+        for (int i = 1; i < MAX_PROCESSES; i++) {
+            pcb_t *q = &process_table[i];
+
+            if (q == p || q->state == PROC_FREE)
+                continue;
+            if (q->vm_root != p->vm_root)
+                continue;
+            q->killed = 1;
+            q->exit_signal = SIGKILL & 0x7f;
+            if (q->state == PROC_BLOCKED)
+                q->state = PROC_READY;
+        }
+    }
+
     if (p->pid == current_pid) {
         zombie_process(p, sig & 0x7f);
         context_switch_to_idle();
@@ -476,6 +588,7 @@ int create_process(proc_func_t entry, void *arg) {
     pcb->parent_pid = 0;
     pcb->stack_addr = stack_addr;
     pcb->stack_size = stack_size;
+    pcb->rlimit_nofile = FS_MAX_FDS;
     printf("Process %d created with state PROC_READY\n", pcb->pid);
     return pcb->pid;
 }
@@ -570,12 +683,17 @@ int fork_process_ex(struct trapframe *parent_tf, int share_vm, uint64 child_sp)
     int shared = 0;
 
     child = alloc_pcb();
-    if (!child)
+    if (!child) {
+        printf("fork: no free pcb slot (parent pid=%d)\n", current_pid);
         return -1;
+    }
 
     stack_addr = pm_alloc_pages(stack_size / PAGE_SIZE);
-    if (!stack_addr)
+    if (!stack_addr) {
+        printf("fork: kernel stack alloc failed (parent pid=%d)\n",
+               current_pid);
         return -1;
+    }
 
     parent = current_process;
 
@@ -587,10 +705,12 @@ int fork_process_ex(struct trapframe *parent_tf, int share_vm, uint64 child_sp)
         /* 进程：先复制用户地址空间，失败时回滚 */
         child_root = vm_new_root();
         if (!child_root) {
+            printf("fork: no vm root (parent pid=%d)\n", current_pid);
             pm_free_pages(stack_addr, (int)(stack_size / PAGE_SIZE));
             return -1;
         }
         if (vm_copy_user(child_root, parent->vm_root) != 0) {
+            printf("fork: vm copy failed (parent pid=%d)\n", current_pid);
             vm_destroy_root(child_root);
             pm_free_pages(stack_addr, (int)(stack_size / PAGE_SIZE));
             return -1;
@@ -633,6 +753,9 @@ int fork_process_ex(struct trapframe *parent_tf, int share_vm, uint64 child_sp)
     /* 信号处理函数按 POSIX 继承（每个信号各自独立） */
     memcpy(child->sig_handlers, parent->sig_handlers,
            sizeof(child->sig_handlers));
+    memcpy(child->sig_flags, parent->sig_flags, sizeof(child->sig_flags));
+    child->sig_blocked = parent->sig_blocked;
+    child->rlimit_nofile = parent->rlimit_nofile;
     child->stack_addr = stack_addr;
     child->stack_size = stack_size;
     child->vm_root = child_root;

@@ -319,10 +319,16 @@ static int64 syscall_sigaction(int sig, struct kernel_sigaction *act,
     if (sig <= 0 || sig > 64)
         return -EINVAL;
 
-    if (old)
+    if (old) {
         old->handler = current_process->sig_handlers[sig];
-    if (act)
+        old->flags = current_process->sig_flags[sig];
+        old->restorer = 0;
+        old->mask = 0;
+    }
+    if (act) {
         current_process->sig_handlers[sig] = act->handler;
+        current_process->sig_flags[sig] = (uint32)act->flags;
+    }
     return 0;
 }
 
@@ -605,10 +611,14 @@ static int64 syscall_execve(const char *upath, char **uargv,
          * argv 形如 ["ash", "./run-static.sh"]。重载 busybox 即可。
          */
         if (strcmp(path, "/proc/self/exe") == 0) {
+            char bbpath[EXEC_ARG_LEN];
+
             if (exec_setup_address_space() != 0)
                 return -ENOMEM;
             argv[argc] = 0;
-            if (elf_load_from_ext4("busybox", argv, argc,
+            /* 官方盘的 busybox 在测试根（glibc/ 或 musl/）下 */
+            fs_resolve_ext4_path("/busybox", bbpath, sizeof(bbpath));
+            if (elf_load_from_ext4(bbpath, argv, argc,
                                    &entry, &sp) == 0) {
                 vm_switch(current_process);
                 sfence_vma();
@@ -636,10 +646,13 @@ static int64 syscall_execve(const char *upath, char **uargv,
             if (exec_setup_address_space() != 0)
                 return -ENOMEM;
             /* 调用者没给 argv 时，至少让 argv[0] 成为 applet 名 */
+            char bbpath[EXEC_ARG_LEN];
+
             if (argc == 0)
                 argv[argc++] = path;
             argv[argc] = 0;
-            if (elf_load_from_ext4("busybox", argv, argc, &entry, &sp) == 0) {
+            fs_resolve_ext4_path("/busybox", bbpath, sizeof(bbpath));
+            if (elf_load_from_ext4(bbpath, argv, argc, &entry, &sp) == 0) {
                 vm_switch(current_process);
                 sfence_vma();
                 tf->epc = entry;
@@ -706,19 +719,8 @@ static int64 syscall_execve(const char *upath, char **uargv,
             j--;
         iopt[j] = 0;
 
-        /* 解释器路径转成 ext4 相对路径 */
-        {
-            const char *q = interp;
-
-            while (*q == '/')
-                q++;
-            j = 0;
-            while (q[j] && j < EXEC_ARG_LEN - 1) {
-                ipath[j] = q[j];
-                j++;
-            }
-            ipath[j] = 0;
-        }
+        /* 解释器路径转成 EXT4 路径（含 glibc/musl 测试根前缀） */
+        fs_resolve_ext4_path(interp, ipath, EXEC_ARG_LEN);
         if (ext4_lookup(ipath, &iino, &itype, &isize) != 0) {
             const char *base = ipath;
 
@@ -726,14 +728,8 @@ static int64 syscall_execve(const char *upath, char **uargv,
                 if (*q == '/')
                     base = q + 1;
             if (strcmp(base, "sh") == 0 || strcmp(base, "busybox") == 0) {
-                const char *bb = "busybox";
-
-                j = 0;
-                while (bb[j]) {
-                    ipath[j] = bb[j];
-                    j++;
-                }
-                ipath[j] = 0;
+                /* 测试根下的 /busybox */
+                fs_resolve_ext4_path("/busybox", ipath, EXEC_ARG_LEN);
             } else {
                 return -ENOENT;
             }
@@ -841,6 +837,121 @@ static int64 syscall_sigtimedwait(const uint64 *uset, struct timespec_k *ts)
     }
 }
 
+/* utimensat/futimens 的特殊 tv_nsec 值（asm-generic） */
+#define UTIME_NOW  0x3fffffff
+#define UTIME_OMIT 0x3ffffffe
+#define RLIMIT_NOFILE_ 7
+#define SIGSTOP_   19
+
+static int64 syscall_utimensat(int dirfd, const char *path,
+                               const struct timespec_k *times)
+{
+    int64 asec = 0, ansec = 0, msec = 0, mnsec = 0;
+    int set_a = 1, set_m = 1;
+    uint64 ticks;
+    int fd, r;
+
+    if (times == 0) {
+        ticks = r_time();
+        asec = msec = (int64)(ticks / TIMEBASE_HZ);
+        ansec = mnsec = (int64)((ticks % TIMEBASE_HZ) *
+                                (1000000000ULL / TIMEBASE_HZ));
+    } else {
+        if (times[0].tv_nsec == UTIME_OMIT) {
+            set_a = 0;
+        } else if (times[0].tv_nsec == UTIME_NOW) {
+            ticks = r_time();
+            asec = (int64)(ticks / TIMEBASE_HZ);
+            ansec = (int64)((ticks % TIMEBASE_HZ) *
+                            (1000000000ULL / TIMEBASE_HZ));
+        } else {
+            asec = times[0].tv_sec;
+            ansec = times[0].tv_nsec;
+        }
+
+        if (times[1].tv_nsec == UTIME_OMIT) {
+            set_m = 0;
+        } else if (times[1].tv_nsec == UTIME_NOW) {
+            ticks = r_time();
+            msec = (int64)(ticks / TIMEBASE_HZ);
+            mnsec = (int64)((ticks % TIMEBASE_HZ) *
+                            (1000000000ULL / TIMEBASE_HZ));
+        } else {
+            msec = times[1].tv_sec;
+            mnsec = times[1].tv_nsec;
+        }
+        /* atime 用 UTIME_NOW 但 mtime 仍应单独按 times[1] 处理 */
+        if (times[0].tv_nsec == UTIME_OMIT)
+            set_a = 0;
+    }
+
+    /* path == NULL：futimens(fd, times) */
+    if (path == 0)
+        return fs_utimens(dirfd, asec, ansec, msec, mnsec, set_a, set_m);
+
+    fd = fs_openat(dirfd, path, O_RDONLY, 0);
+    if (fd < 0) {
+        int e = fs_path_error(dirfd, path);
+
+        return e < 0 ? e : fd;
+    }
+    r = fs_utimens(fd, asec, ansec, msec, mnsec, set_a, set_m);
+    fs_close(fd);
+    return r;
+}
+
+static int64 syscall_sigprocmask(int how, const uint64 *set, uint64 *oldset)
+{
+    if (!current_process)
+        return 0;
+
+    if (oldset)
+        *oldset = current_process->sig_blocked;
+
+    if (set) {
+        /* SIGKILL/SIGSTOP 不可屏蔽 */
+        uint64 s = *set & ~((1ULL << (SIGKILL - 1)) |
+                            (1ULL << (SIGSTOP_ - 1)));
+
+        switch (how) {
+        case 0:  /* SIG_BLOCK */
+            current_process->sig_blocked |= s;
+            break;
+        case 1:  /* SIG_UNBLOCK */
+            current_process->sig_blocked &= ~s;
+            break;
+        case 2:  /* SIG_SETMASK */
+            current_process->sig_blocked = s;
+            break;
+        default:
+            return -EINVAL;
+        }
+    }
+    return 0;
+}
+
+static void fill_rlimit(int res, struct rlimit64_k *rl)
+{
+    uint64 v = ~0ULL;
+
+    if (res == RLIMIT_NOFILE_ && current_process)
+        v = current_process->rlimit_nofile;
+    rl->rlim_cur = v;
+    rl->rlim_max = v;
+}
+
+static int64 set_one_rlimit(int res, const struct rlimit64_k *rl)
+{
+    if (res == RLIMIT_NOFILE_ && current_process && rl) {
+        uint64 v = rl->rlim_cur;
+
+        if (rl->rlim_max < v)
+            v = rl->rlim_max;
+        current_process->rlimit_nofile = v;
+    }
+    return 0;
+}
+
 static int64 syscall_clone(struct trapframe *tf, uint64 flags,
                            uint64 child_stack, uint64 ptid,
                            uint64 tls, uint64 ctid)
@@ -923,7 +1034,11 @@ void syscall(void)
         ret = (int64)send_signal((int)a0, (int)a1);
         break;
 
-    /* 131：tgkill(pid, tid, sig) —— pthread_cancel 用它给线程发信号 */
+    /* 130：tkill(tid, sig)；131：tgkill(tgid, tid, sig) */
+    case SYSCALL_tkill:
+        ret = (int64)send_signal((int)a0, (int)a1);
+        break;
+
     case SYSCALL_tgkill:
         ret = (int64)send_signal((int)a1, (int)a2);
         break;
@@ -934,8 +1049,8 @@ void syscall(void)
         break;
 
     case SYSCALL_rt_sigprocmask:
-        /* 暂不维护信号屏蔽字 */
-        ret = 0;
+        ret = syscall_sigprocmask((int)a0, (const uint64 *)a1,
+                                  (uint64 *)a2);
         break;
 
     case SYSCALL_sched_yield:
@@ -1085,15 +1200,20 @@ void syscall(void)
         ret = syscall_statfs((struct statfs_k *)a1);
         break;
 
-    /* 权限/时间戳类：内核没有权限模型，统一成功 */
+    /* 权限类：内核没有权限模型，统一成功 */
     case SYSCALL_fchmod:
     case SYSCALL_fchmodat:
     case SYSCALL_fchown:
     case SYSCALL_fchownat:
-    case SYSCALL_utimensat:
     case SYSCALL_fallocate:
     case SYSCALL_chroot:
         ret = 0;
+        break;
+
+    /* 88：utimensat(dirfd, path, times, flags)；path==NULL 等价 futimens */
+    case SYSCALL_utimensat:
+        ret = syscall_utimensat((int)a0, (const char *)a1,
+                                (const struct timespec_k *)a2);
         break;
 
     /* 62：lseek(fd, offset, whence) */
@@ -1200,17 +1320,13 @@ void syscall(void)
 
     /* 资源限制：统一返回无限（getrlimit(resource, rlim)，缓冲区在 a1） */
     case SYSCALL_getrlimit:
-        if (a1) {
-            struct rlimit64_k *rl = (struct rlimit64_k *)a1;
-
-            rl->rlim_cur = ~0ULL;
-            rl->rlim_max = ~0ULL;
-        }
+        if (a1)
+            fill_rlimit((int)a0, (struct rlimit64_k *)a1);
         ret = 0;
         break;
 
     case SYSCALL_setrlimit:
-        ret = 0;
+        ret = set_one_rlimit((int)a0, (const struct rlimit64_k *)a1);
         break;
 
     /* 165：getrusage —— 清零 144 字节的 struct rusage */
@@ -1449,18 +1565,11 @@ void syscall(void)
         break;
 
     case SYSCALL_prlimit64:
-        if (a2) {
-            struct rlimit64_k *rl = (struct rlimit64_k *)a2;
-
-            rl->rlim_cur = ~0ULL;
-            rl->rlim_max = ~0ULL;
-        }
-        if (a3) {
-            struct rlimit64_k *rl = (struct rlimit64_k *)a3;
-
-            rl->rlim_cur = ~0ULL;
-            rl->rlim_max = ~0ULL;
-        }
+        /* prlimit64(pid, resource, new, old) */
+        if (a2)
+            set_one_rlimit((int)a1, (const struct rlimit64_k *)a2);
+        if (a3)
+            fill_rlimit((int)a1, (struct rlimit64_k *)a3);
         ret = 0;
         break;
 

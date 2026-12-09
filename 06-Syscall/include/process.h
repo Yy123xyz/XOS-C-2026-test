@@ -16,8 +16,11 @@ typedef enum {
 /* 信号与 wait 相关的最小常量（数值与 Linux 对齐） */
 #define SIG_DFL     0
 #define SIG_IGN     1
+#define SIGILL      4
+#define SIGBUS      7
 #define SIGKILL     9
 #define SIGUSR1     10
+#define SIGSEGV     11
 #define SIGTERM     15
 #define SIGCHLD     17
 
@@ -65,6 +68,9 @@ typedef struct pcb_s {
     struct trapframe saved_tf;   // 进入处理函数前的用户现场
     /* 每个信号独立的处理函数（0=默认，1=忽略）；下标就是信号号 */
     uint64 sig_handlers[65];
+    uint32 sig_flags[65];        /* rt_sigaction 的 sa_flags（SA_SIGINFO 等） */
+    uint64 sig_blocked;          /* rt_sigprocmask 的屏蔽字（64 个信号位） */
+    uint64 rlimit_nofile;        /* RLIMIT_NOFILE；默认 FS_MAX_FDS */
     uint64 stack_addr;           // 栈地址
     uint64 stack_size;           // 栈大小
 
@@ -111,6 +117,12 @@ void task_delay(volatile int count);
 void exit_process(int status) __attribute__((noreturn));
 /* exit_group：终止共享同一地址空间的所有线程后再退出 */
 void exit_group_process(int status) __attribute__((noreturn));
+/*
+ * 用户态异常（缺页、非法指令等）无法继续执行时，按信号终止整个
+ * 线程组。不能像以前那样 epc += 4：跳过故障指令只会在同一地址上
+ * 反复触发，最终把内核卡死。
+ */
+void exit_by_signal(int sig) __attribute__((noreturn));
 int wait_process(int pid, int *status, int options);
 int send_signal(int pid, int sig);
 int process_getppid(void);
@@ -125,7 +137,7 @@ int has_zombie_child(int parent_pid);
 
 void context_switch(struct context *, struct context *);
 
-#define MAX_PROCESSES 16
+#define MAX_PROCESSES 64
 extern pcb_t *curr_proc();
 extern pcb_t *current_process;
 extern int current_pid;

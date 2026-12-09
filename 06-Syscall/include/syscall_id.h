@@ -92,7 +92,7 @@
 #define SYSCALL_futex       98
 #define SYSCALL_set_robust_list 99
 #define SYSCALL_get_robust_list 100
-#define SYSCALL_membarrier  324
+#define SYSCALL_membarrier  283
 #define SYSCALL_nanosleep   101
 #define SYSCALL_clock_gettime 113
 #define SYSCALL_clock_nanosleep 115
@@ -111,6 +111,7 @@
 #define SYSCALL_exit        93
 #define SYSCALL_exit_group  94
 #define SYSCALL_kill        129
+#define SYSCALL_tkill       130
 #define SYSCALL_tgkill      131
 #define SYSCALL_rt_sigaction 134
 #define SYSCALL_rt_sigreturn 139

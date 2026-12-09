@@ -104,6 +104,36 @@ build_busybox() {
     cp "$SRC/busybox/busybox" "$out"
 }
 
+build_libctest() {
+    local v="$1" cc prefix ldf
+    if [ "$v" = glibc ]; then
+        cc="riscv64-linux-gnu-gcc"
+        prefix="riscv64-linux-gnu-"
+        ldf="-Os -s -lpthread -lm -lrt"
+    else
+        [ -x "$MUSL_CC" ] || { echo "缺少 musl 交叉编译器: $MUSL_CC" >&2; exit 1; }
+        cc="$MUSL_CC"
+        prefix="riscv64-linux-musl-"
+        # musl gcc 默认 PIE，静态链接会报 read-only segment reloc
+        ldf="-Os -s -lpthread -lm -lrt -no-pie"
+    fi
+    local ccdir stamp="$SRC/libc-test/.build-variant"
+    ccdir="$(dirname "$cc")"
+    [ "$ccdir" = "." ] && ccdir=""
+    # 同一 variant 已构建过就直接复用（两种 variant 的目标文件不兼容）
+    if [ -f "$SRC/libc-test/disk/entry-static.exe" ] &&
+       [ "$(cat "$stamp" 2>/dev/null)" = "$v" ]; then
+        return 0
+    fi
+    echo "==> build libc-test ($v)"
+    make -C "$SRC/libc-test" clean >/dev/null 2>&1
+    PATH="${ccdir:+$ccdir:}$PATH" make -C "$SRC/libc-test" \
+         PREFIX="$prefix" LDFLAGS="$ldf" -j"$(nproc)" disk >/dev/null 2>&1 || {
+        echo "libc-test 构建失败" >&2; return 1
+    }
+    echo "$v" > "$stamp"
+}
+
 build_lua() {
     local v="$1" out="$BUILD/bin/$1/lua"
     [ -x "$out" ] && return
@@ -145,6 +175,16 @@ assemble() {
                 cp "$BUILD/bin/$v/lua" "$ROOTDIR/"
                 cp "$SRC/scripts/lua/"* "$ROOTDIR/"
                 ;;
+            libctest)
+                build_libctest "$v" || exit 1
+                cp -r "$SRC/libc-test/disk/." "$ROOTDIR/"
+                mkdir -p "$ROOTDIR/lib"
+                # dlopen 测例按 argv[0] 的相对路径找 .so，根目录和 lib 都放一份
+                cp "$SRC/libc-test/src/functional/"*.so "$ROOTDIR/lib/" 2>/dev/null || true
+                cp "$SRC/libc-test/src/regression/"*.so "$ROOTDIR/lib/" 2>/dev/null || true
+                cp "$SRC/libc-test/src/functional/"*.so "$ROOTDIR/" 2>/dev/null || true
+                cp "$SRC/scripts/libctest/"* "$ROOTDIR/"
+                ;;
             *) echo "未知组: $g" >&2; exit 2 ;;
         esac
     done
@@ -154,9 +194,11 @@ assemble() {
     cp /usr/riscv64-linux-gnu/lib/ld-linux-riscv64-lp64d.so.1 \
        /usr/riscv64-linux-gnu/lib/libc.so.6 \
        /usr/riscv64-linux-gnu/lib/libm.so.6 "$ROOTDIR/lib/" 2>/dev/null || true
-    if [ "$v" = musl ] && [ -d "$MUSL_SYSROOT/lib" ]; then
-        cp "$MUSL_SYSROOT"/lib/ld-musl-riscv64.so.1 "$ROOTDIR/lib/" 2>/dev/null || true
-        cp "$MUSL_SYSROOT"/lib/libc.so "$ROOTDIR/lib/" 2>/dev/null || true
+    if [ "$v" = musl ] && [ -f "$MUSL_SYSROOT/lib/libc.so" ]; then
+        # musl.cc 包里的 ld-musl-riscv64.so.1 是指向宿主机 /lib/libc.so 的断链，
+        # 必须用同目录的 libc.so 复制成两个名字
+        cp "$MUSL_SYSROOT/lib/libc.so" "$ROOTDIR/lib/ld-musl-riscv64.so.1"
+        cp "$MUSL_SYSROOT/lib/libc.so" "$ROOTDIR/lib/libc.so"
     fi
 
     sed -E -i \

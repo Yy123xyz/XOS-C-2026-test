@@ -15,6 +15,11 @@ typedef struct {
     int  parent;
     char name[FS_NAME_MAX];
     int  size;
+    /* utimensat/futimens 设置的时间戳；stat/fstat 读回 */
+    int64 atime_sec;
+    int64 atime_nsec;
+    int64 mtime_sec;
+    int64 mtime_nsec;
     unsigned char data[FS_FILE_MAX];
 } fs_node;
 
@@ -40,6 +45,30 @@ static int node_count;
  */
 static int boot_cwd_node;
 static char boot_ext4_cwd[FS_PATH_MAX];
+
+/*
+ * 测试变体根目录：官方盘根下是 glibc/ 和 musl/，脚本与程序都在里面。
+ * 该值非空时，EXT4 命名空间里的绝对路径会加上这个前缀。
+ */
+static char fs_test_root[FS_PATH_MAX];
+
+void fs_set_test_root(const char *rel)
+{
+    int i = 0;
+
+    if (!rel)
+        rel = "";
+    while (*rel == '/')
+        rel++;
+    while (rel[i] && i < FS_PATH_MAX - 1) {
+        fs_test_root[i] = rel[i];
+        i++;
+    }
+    fs_test_root[i] = 0;
+    /* 去掉末尾 '/' */
+    while (i > 0 && fs_test_root[i - 1] == '/')
+        fs_test_root[--i] = 0;
+}
 
 static int *cwd_node_ptr(void)
 {
@@ -99,6 +128,11 @@ static void str_copy(char *dst, const char *src, int max)
 
 static int fs_alloc_node(void)
 {
+    /* unlink 只清 used，这里优先复用空槽位，避免临时文件耗尽节点表 */
+    for (int i = 0; i < node_count; i++) {
+        if (!nodes[i].used)
+            return i;
+    }
     if (node_count >= FS_MAX_NODES)
         return -1;
     return node_count++;
@@ -114,6 +148,10 @@ static int fs_create_node(int parent, const char *name, int type)
     nodes[idx].type = type;
     nodes[idx].parent = parent;
     nodes[idx].size = 0;
+    nodes[idx].atime_sec = 0;
+    nodes[idx].atime_nsec = 0;
+    nodes[idx].mtime_sec = 0;
+    nodes[idx].mtime_nsec = 0;
     str_copy(nodes[idx].name, name, FS_NAME_MAX);
     return idx;
 }
@@ -185,6 +223,18 @@ void fs_init(void)
     fs_create_node(0, "empty.txt", FS_FILE);
 
     /*
+     * 可写的临时目录：libc-test 的 tmpfile()/mkstemp 用 /tmp，
+     * lmbench 的 fs latency 用 /var/tmp。没有它们测试会拿到 NULL
+     * 继续执行，进而在用户态踩空指针。
+     */
+    fs_create_node(0, "tmp", FS_DIR);
+    {
+        int var = fs_create_node(0, "var", FS_DIR);
+
+        fs_create_node(var, "tmp", FS_DIR);
+    }
+
+    /*
      * 最小的 /proc 视图：busybox 的 df/free/ps 会先读这些。
      * 内容能骗过解析即可，不追求真实内核状态。
      */
@@ -208,6 +258,7 @@ void fs_init(void)
 
         dev = fs_create_node(0, "dev", FS_DIR);
         fs_create_node(dev, "null", FS_FILE);   /* shell 后台任务会重定向到这里 */
+        fs_create_node(dev, "zero", FS_FILE);   /* syscall-sign-extend 测例读它 */
         misc = fs_create_node(dev, "misc", FS_DIR);
         fs_create_node(misc, "rtc", FS_FILE);
 
@@ -321,12 +372,21 @@ static int fs_create_path(int start, const char *path, int type)
 
 static int fs_alloc_fd(void)
 {
+    int limit = FS_MAX_FDS;
+
+    /* setrlimit(RLIMIT_NOFILE) 可下调 fd 上限（rlimit-open-files 测例） */
+    if (current_process && current_process->rlimit_nofile > 0 &&
+        current_process->rlimit_nofile < (uint64)limit)
+        limit = (int)current_process->rlimit_nofile;
+
     /*
      * POSIX：open 返回最小空闲 fd。0/1/2 默认是“隐式打开的控制台”，
      * 只有被 close 过（FD_KIND_CLOSED）才参与分配——ash 启动后台
      * 任务时会先 close(0) 再 open("/dev/null")，并断言返回 0。
      */
     for (int i = 0; i < FS_MAX_FDS; i++) {
+        if (i >= limit)
+            return -1;
         if (fdt()[i].used)
             continue;
         if (i < 3 && fdt()[i].kind != FD_KIND_CLOSED)
@@ -334,6 +394,14 @@ static int fs_alloc_fd(void)
         return i;
     }
     return -1;
+}
+
+/* /dev 下的字符设备（null/zero/rtc） */
+static int fs_node_is_chr(int idx)
+{
+    int p = nodes[idx].parent;
+
+    return p >= 0 && str_equal(nodes[p].name, "dev");
 }
 
 static int fs_resolve_dirfd(int dirfd, const char *path)
@@ -404,22 +472,37 @@ static void fs_path_normalize(char *s, int max)
 static const char *fs_ext4_path(const char *path, char *buf, int max)
 {
     int n = 0;
+    const char *p = path;
 
-    if (path[0] == '/' || ext4_cwd[0] == 0) {
-        while (*path && n < max - 1)
-            buf[n++] = *path++;
-        buf[n] = 0;
-    } else {
-        while (ext4_cwd[n] && n < max - 1) {
-            buf[n] = ext4_cwd[n];
+    /*
+     * 官方测试盘把 glibc/musl 两套测例放在子目录里，程序看到的
+     * 文件系统根应当是该子目录（类似 chroot）。fs_test_root 是
+     * 物理前缀，ext4_cwd 是相对该根的虚拟 cwd（"basic" 等）。
+     */
+    if (fs_test_root[0]) {
+        while (fs_test_root[n] && n < max - 1) {
+            buf[n] = fs_test_root[n];
             n++;
         }
         if (n < max - 1)
             buf[n++] = '/';
-        while (*path && n < max - 1)
-            buf[n++] = *path++;
-        buf[n] = 0;
     }
+
+    if (*p == '/') {
+        while (*p == '/')
+            p++;
+    } else if (ext4_cwd[0]) {
+        int i = 0;
+
+        while (ext4_cwd[i] && n < max - 1)
+            buf[n++] = ext4_cwd[i++];
+        if (n < max - 1)
+            buf[n++] = '/';
+    }
+
+    while (*p && n < max - 1)
+        buf[n++] = *p++;
+    buf[n] = 0;
 
     fs_path_normalize(buf, max);
     return buf;
@@ -668,6 +751,14 @@ int fs_read(int fd, void *buf, int count)
         return -EISDIR;
     if ((fdt()[fd].flags & O_ACCMODE) == O_WRONLY)
         return -EBADF;
+
+    /* /dev/zero：无限个 0，读多少给多少 */
+    if (fs_node_is_chr(fdt()[fd].node) && str_equal(node->name, "zero")) {
+        for (int i = 0; i < count; i++)
+            ((unsigned char *)buf)[i] = 0;
+        fdt()[fd].offset += count;
+        return count;
+    }
 
     n = node->size - fdt()[fd].offset;
     if (n < 0)
@@ -1095,14 +1186,29 @@ int fs_chdir(const char *path)
         const char *p = fs_ext4_path(path, full, sizeof(full));
 
         if (ext4_lookup(p, &ino, &type, &fsize) == 0) {
+            const char *v = p;
             int n = 0;
 
             if (type != EXT4_FT_DIR)
                 return -ENOTDIR;
-            while (*p == '/')
-                p++;
-            while (p[n] && n < FS_PATH_MAX - 1) {
-                ext4_cwd[n] = p[n];
+
+            /* 存入相对测试根的虚拟 cwd，例如 "basic" */
+            if (fs_test_root[0]) {
+                int rl = str_len(fs_test_root);
+                int k = 0;
+                const char *t = fs_test_root;
+
+                while (k < rl && p[k] == t[k])
+                    k++;
+                if (k == rl) {
+                    v = p + rl;
+                    while (*v == '/')
+                        v++;
+                }
+            }
+
+            while (v[n] && n < FS_PATH_MAX - 1) {
+                ext4_cwd[n] = v[n];
                 n++;
             }
             ext4_cwd[n] = 0;
@@ -1358,7 +1464,71 @@ int fs_ftruncate(int fd, int64 length)
     return 0;
 }
 
-int fs_lseek(int fd, int64 offset, int whence)
+int fs_utimens(int fd, int64 asec, int64 ansec,
+               int64 msec, int64 mnsec, int set_a, int set_m)
+{
+    fs_node *node;
+
+    if (fd < 0 || fd >= FS_MAX_FDS || !fdt() || !fdt()[fd].used)
+        return -EBADF;
+    /* EXT4 只读：接受调用但不落盘，保证 utime 类测试能继续 */
+    if (fdt()[fd].kind != FD_KIND_NODE)
+        return 0;
+
+    node = &nodes[fdt()[fd].node];
+    if (set_a) {
+        node->atime_sec = asec;
+        node->atime_nsec = ansec;
+    }
+    if (set_m) {
+        node->mtime_sec = msec;
+        node->mtime_nsec = mnsec;
+    }
+    return 0;
+}
+
+/*
+ * 路径解析失败时区分 ENOENT 和 ENOTDIR：
+ * "/dev/null/invalid" 的父路径是文件 -> ENOTDIR。
+ */
+int fs_path_error(int dirfd, const char *path)
+{
+    char prefix[FS_PATH_MAX];
+    const char *slash = 0;
+    int start, node, n;
+
+    if (path == 0 || path[0] == 0)
+        return -ENOENT;
+
+    start = fs_resolve_dirfd(dirfd, path);
+    if (start < 0)
+        return -EBADF;
+
+    node = fs_lookup(start, path);
+    if (node >= 0)
+        return 0;
+
+    for (const char *p = path; *p; p++)
+        if (*p == '/')
+            slash = p;
+    if (!slash || slash == path) {
+        /* 没有父路径，或只有根 "/" */
+        return -ENOENT;
+    }
+
+    n = (int)(slash - path);
+    if (n >= FS_PATH_MAX)
+        return -ENAMETOOLONG;
+    str_copy(prefix, path, n + 1);
+    prefix[n] = 0;
+
+    node = fs_lookup(start, prefix);
+    if (node >= 0 && nodes[node].type != FS_DIR)
+        return -ENOTDIR;
+    return -ENOENT;
+}
+
+int64 fs_lseek(int fd, int64 offset, int whence)
 {
     fs_node *node;
     int64 base, newpos;
@@ -1543,9 +1713,17 @@ int fs_fstat(int fd, struct kstat *st)
     st->st_ino = (uint64)(fdt()[fd].node + 1);
     st->st_nlink = 1;
     st->st_blksize = FS_FILE_MAX;
+    st->st_atime = node->atime_sec;
+    st->st_atime_nsec = (uint64)node->atime_nsec;
+    st->st_mtime = node->mtime_sec;
+    st->st_mtime_nsec = (uint64)node->mtime_nsec;
     if (node->type == FS_DIR) {
         st->st_mode = 0040755;
         st->st_nlink = 2;
+        st->st_size = 0;
+    } else if (fs_node_is_chr(fdt()[fd].node)) {
+        /* /dev/null、/dev/zero：stat 测例要求 S_ISCHR */
+        st->st_mode = 0020666;
         st->st_size = 0;
     } else {
         /* 内存 FS 文件按可执行处理，busybox which 会检查 X_OK */

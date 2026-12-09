@@ -9,10 +9,10 @@
  * 不涉及磁盘，也不涉及 VFS 层，所有文件都放在内核的静态数组里。
  */
 
-#define FS_MAX_NODES   48          /* 最多多少个文件/目录 */
+#define FS_MAX_NODES   256         /* 最多多少个文件/目录（槽位可复用） */
 #define FS_NAME_MAX    32          /* 文件名最大长度 */
-#define FS_FILE_MAX    4096        /* 单个文件最大字节数 */
-#define FS_MAX_FDS     16          /* 每个进程最多打开多少个文件 */
+#define FS_FILE_MAX    16384       /* 单个文件最大字节数（lmbench 会写 10KB） */
+#define FS_MAX_FDS     64          /* 每个进程最多打开多少个文件（rlimit 可下调） */
 #define FS_PATH_MAX    128
 
 #define FS_DIR  1
@@ -152,6 +152,12 @@ int fs_chdir(const char *path);
 int fs_getcwd(char *buf, int size);
 /* runner 同步脚本 cd：把 EXT4 逻辑 cwd 设为 rel（相对磁盘根） */
 void fs_set_ext4_cwd(const char *rel);
+/*
+ * 测试变体根目录（"" 表示磁盘根，"glibc"/"musl" 表示官方盘里的子目录）。
+ * 设了之后，EXT4 命名空间中的绝对路径 /lib/... 会映射到 <root>/lib/...，
+ * 官方镜像的 PT_INTERP=/lib/ld-linux... 才能找到。
+ */
+void fs_set_test_root(const char *rel);
 /* 把 path 解析成 EXT4 根下的路径（考虑 ext4_cwd），结果写入 out */
 void fs_resolve_ext4_path(const char *path, char *out, int max);
 int fs_mkdirat(int dirfd, const char *path, int mode);
@@ -160,7 +166,16 @@ int fs_renameat(int olddirfd, const char *oldpath, int newdirfd,
                 const char *newpath);
 int fs_fchdir(int fd);
 int fs_ftruncate(int fd, int64 length);
-int fs_lseek(int fd, int64 offset, int whence);
+/* 返回值必须是 int64：lseek_large 会 seek 到 >2G */
+int64 fs_lseek(int fd, int64 offset, int whence);
+/*
+ * 设置时间戳。set_a/set_m 为 0 表示不变（UTIME_OMIT 由调用者处理）。
+ * 返回 0 或负 errno。
+ */
+int fs_utimens(int fd, int64 asec, int64 ansec,
+               int64 msec, int64 mnsec, int set_a, int set_m);
+/* 路径不存在时区分 ENOENT / ENOTDIR（utimensat 测例要求） */
+int fs_path_error(int dirfd, const char *path);
 int fs_dup(int fd);
 int fs_dup3(int oldfd, int newfd, int flags);
 int fs_fstat(int fd, struct kstat *st);

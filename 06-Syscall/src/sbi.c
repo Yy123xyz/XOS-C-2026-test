@@ -42,6 +42,12 @@ void console_putchar(int c)
 	/*
 	 * 新固件（OpenSBI 1.x / RustSBI 0.4）优先走 DBCN；
 	 * 老固件不支持时回退到 legacy EID 1。
+	 *
+	 * DBCN 的 FID 编号（SBI v1.0/v2.0）：
+	 *   0 = write（a0=长度, a1=缓冲区低地址, a2=高地址）
+	 *   1 = read
+	 *   2 = write_byte（a0=字节）
+	 * 这里用 2，a0 传字符；用 0 会把字符值当成长度去读缓冲区。
 	 */
 	if (sbi_call_ext(SBI_EXT_DBCN, 2, (uint64)(unsigned char)c, 0) != 0)
 		sbi_call(SBI_CONSOLE_PUTCHAR, c, 0, 0);

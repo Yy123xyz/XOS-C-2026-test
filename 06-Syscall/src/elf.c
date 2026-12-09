@@ -1,5 +1,6 @@
 #include "elf.h"
 #include "ext4.h"
+#include "fs.h"
 #include "vm.h"
 #include "riscv.h"
 #include "print.h"
@@ -10,6 +11,15 @@
 #define ELFDATA2LSB 1
 #define ET_EXEC 2
 #define ET_DYN 3
+
+static int has_prefix(const char *s, const char *p)
+{
+    while (*p) {
+        if (*s++ != *p++)
+            return 0;
+    }
+    return 1;
+}
 #define EM_RISCV 243
 #define PT_LOAD 1
 #define PT_INTERP 3
@@ -402,9 +412,54 @@ int elf_load_from_ext4(const char *path, char **argv, int argc,
             return -2;
         ipath[interp_size] = 0;
 
-        if (ext4_lookup(ipath, &iino, &itype, &isize) != 0) {
-            printf("elf: interpreter not found: %s\n", ipath);
-            return -2;
+        /*
+         * PT_INTERP 是绝对路径 /lib/ld-linux-...；在官方测试盘上
+         * 实际位于 /glibc/lib 或 /musl/lib，先按测试变体根目录映射。
+         */
+        {
+            char mapped[160];
+
+            fs_resolve_ext4_path(ipath, mapped, sizeof(mapped));
+            if (ext4_lookup(mapped, &iino, &itype, &isize) != 0) {
+                /*
+                 * musl 的 libc.so 本身就是动态链接器，官方测试盘
+                 * 只提供 libc.so，没有 ld-musl-*.so.1 这个文件名。
+                 * PT_INTERP 找不到时回退到同目录的 libc.so。
+                 */
+                int slash = -1, ok = 0;
+                const char *bname;
+
+                for (int q = 0; mapped[q]; q++)
+                    if (mapped[q] == '/')
+                        slash = q;
+                bname = (slash >= 0) ? mapped + slash + 1 : mapped;
+
+                if (has_prefix(bname, "ld-musl")) {
+                    char alt[160];
+                    const char *libc = "libc.so";
+                    int n = 0;
+
+                    while (slash >= 0 && n <= slash) {
+                        alt[n] = mapped[n];
+                        n++;
+                    }
+                    while (*libc && n < (int)sizeof(alt) - 1) {
+                        alt[n] = *libc;
+                        n++;
+                        libc++;
+                    }
+                    alt[n] = 0;
+                    if (ext4_lookup(alt, &iino, &itype, &isize) == 0) {
+                        for (int k = 0; k <= n; k++)
+                            mapped[k] = alt[k];
+                        ok = 1;
+                    }
+                }
+                if (!ok) {
+                    printf("elf: interpreter not found: %s\n", mapped);
+                    return -2;
+                }
+            }
         }
         if (read_elf_header(iino, &ih) != 0)
             return -2;

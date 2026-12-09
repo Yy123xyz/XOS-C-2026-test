@@ -31,9 +31,17 @@ static uint64 script_limit_sec(const char *name)
 #define MAX_ARGS 24
 #define ARG_MAX 192
 
-static char scripts[MAX_SCRIPTS][SCRIPT_NAME_MAX];
+static char scripts[MAX_SCRIPTS][SCRIPT_NAME_MAX];      /* 相对磁盘根的完整路径 */
+static char script_names[MAX_SCRIPTS][SCRIPT_NAME_MAX]; /* 脚本 basename */
+static char script_dirs[MAX_SCRIPTS][SCRIPT_NAME_MAX];  /* "" 或 glibc/musl */
 static int nscripts;
 static uint8 script_buf[SCRIPT_BUF_SIZE];
+
+/* 扫描子目录时当前的目录名（官方盘：glibc、musl） */
+static char collect_dir[SCRIPT_NAME_MAX];
+#define MAX_DIRS 8
+static char dir_names[MAX_DIRS][SCRIPT_NAME_MAX];
+static int ndirs;
 
 /* 脚本里的虚拟 cwd："" 表示根目录，否则是相对根目录的前缀 */
 static char script_cwd[SCRIPT_NAME_MAX];
@@ -48,9 +56,25 @@ static void copy_bounded(char *dst, const char *src, int max)
     dst[i] = 0;
 }
 
+static int collect_dir_cb(const char *name, uint32 ino, uint8 type, void *arg)
+{
+    (void)ino;
+    (void)arg;
+
+    if (type != EXT4_FT_DIR)
+        return 0;
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+        return 0;
+    if (ndirs < MAX_DIRS)
+        copy_bounded(dir_names[ndirs++], name, SCRIPT_NAME_MAX);
+    return 0;
+}
+
 static int collect_script(const char *name, uint32 ino, uint8 type, void *arg)
 {
     int len = (int)strlen(name);
+    char *dst;
+    int n = 0;
 
     (void)ino;
     (void)arg;
@@ -60,10 +84,53 @@ static int collect_script(const char *name, uint32 ino, uint8 type, void *arg)
         return 0;
     if (strcmp(name + len - 12, "_testcode.sh") != 0)
         return 0;
+    if (nscripts >= MAX_SCRIPTS)
+        return 0;
 
-    if (nscripts < MAX_SCRIPTS)
-        copy_bounded(scripts[nscripts++], name, SCRIPT_NAME_MAX);
+    dst = scripts[nscripts];
+    /* 子目录里的脚本记录成 "glibc/xxx_testcode.sh" */
+    if (collect_dir[0]) {
+        while (collect_dir[n] && n < SCRIPT_NAME_MAX - 1) {
+            dst[n] = collect_dir[n];
+            n++;
+        }
+        if (n < SCRIPT_NAME_MAX - 1)
+            dst[n++] = '/';
+    }
+    copy_bounded(dst + n, name, SCRIPT_NAME_MAX - n);
+    copy_bounded(script_names[nscripts], name, SCRIPT_NAME_MAX);
+    copy_bounded(script_dirs[nscripts], collect_dir, SCRIPT_NAME_MAX);
+    nscripts++;
     return 0;
+}
+
+/*
+ * 官方测试盘根目录只有 glibc/ 和 musl/ 两个子目录，
+ * 测试脚本、busybox、lib 都在里面。先扫根目录（兼容扁平镜像），
+ * 再扫每个一级子目录。
+ */
+static void scan_scripts(void)
+{
+    nscripts = 0;
+    ndirs = 0;
+    collect_dir[0] = 0;
+
+    ext4_iterate_dir(EXT4_ROOT_INO, collect_dir_cb, 0);
+    ext4_iterate_dir(EXT4_ROOT_INO, collect_script, 0);
+
+    for (int d = 0; d < ndirs; d++) {
+        uint32 ino;
+        uint8 type;
+        uint64 size;
+
+        if (ext4_lookup(dir_names[d], &ino, &type, &size) != 0)
+            continue;
+        if (type != EXT4_FT_DIR)
+            continue;
+        copy_bounded(collect_dir, dir_names[d], SCRIPT_NAME_MAX);
+        ext4_iterate_dir(ino, collect_script, 0);
+    }
+    collect_dir[0] = 0;
 }
 
 int runner_has_tests(void)
@@ -78,8 +145,7 @@ int runner_has_tests(void)
     if (ext4_lookup("test.elf", &ino, &type, &size) == 0)
         return 1;
 
-    nscripts = 0;
-    ext4_iterate_dir(EXT4_ROOT_INO, collect_script, 0);
+    scan_scripts();
     return nscripts > 0;
 }
 
@@ -518,7 +584,7 @@ static void run_line(char *line)
     }
 }
 
-static void run_script(const char *script)
+static void run_script(const char *script, const char *dir)
 {
     uint32 len = 0;
     char *p;
@@ -528,7 +594,7 @@ static void run_script(const char *script)
         return;
     }
     script_buf[len] = 0;
-    script_cwd[0] = 0;
+    copy_bounded(script_cwd, dir, SCRIPT_NAME_MAX);
     p = (char *)script_buf;
 
     while (*p) {
@@ -543,28 +609,67 @@ static void run_script(const char *script)
     }
 }
 
-static void run_script_item(int i, int use_shell)
+static void run_script_item(int i)
 {
-    if (use_shell) {
+    char bb[SCRIPT_NAME_MAX * 2];
+    const char *name = script_names[i];
+    const char *dir = script_dirs[i];
+
+    /*
+     * 评分表里 libctest 只有 musl 列（glibc 两列是 "-"），
+     * 跑 glibc 版纯属浪费 150s，跳过给其它组留时间。
+     */
+    if (strcmp(name, "libctest_testcode.sh") == 0 &&
+        strcmp(dir, "glibc") == 0) {
+        printf("runner: skip libctest-glibc (not scored)\n");
+        return;
+    }
+
+    /* 每个变体目录（glibc/、musl/）都有自己的 busybox */
+    if (dir[0]) {
+        int n = 0;
+
+        while (dir[n] && n < (int)sizeof(bb) - 1) {
+            bb[n] = dir[n];
+            n++;
+        }
+        bb[n++] = '/';
+        copy_bounded(bb + n, "busybox", (int)sizeof(bb) - n);
+    } else {
+        copy_bounded(bb, "busybox", (int)sizeof(bb));
+    }
+
+    if (file_is_elf(bb)) {
         char *argv[3];
 
+        /*
+         * chroot 语义：测试根为 glibc/ 或 musl/，程序看到的 "/"
+         * 就是该目录，cwd 是相对测试根的虚拟路径（从 "" 开始）。
+         */
+        fs_set_test_root(dir);
         script_cwd[0] = 0;
+        fs_set_ext4_cwd(script_cwd);
+
         argv[0] = (char *)"busybox";
         argv[1] = (char *)"sh";
-        argv[2] = scripts[i];
-        run_one("busybox", argv, 3, 0, 0, 0,
-                script_limit_sec(scripts[i]));
+        argv[2] = (char *)name;
+        run_one(bb, argv, 3, 0, 0, 0, script_limit_sec(name));
     } else {
         char group[SCRIPT_NAME_MAX];
-        int len = (int)strlen(scripts[i]) - 12;
+        int len = (int)strlen(name) - 12;
         int j;
 
+        /* 内核内置小 shell：没有 busybox，按物理路径运行 */
+        fs_set_test_root("");
+        copy_bounded(script_cwd, dir, SCRIPT_NAME_MAX);
+        fs_set_ext4_cwd(script_cwd);
+
         for (j = 0; j < len && j < SCRIPT_NAME_MAX - 1; j++)
-            group[j] = scripts[i][j];
+            group[j] = name[j];
         group[j] = 0;
 
         printf("#### OS COMP TEST GROUP START %s ####\n", group);
-        run_script(scripts[i]);
+        run_script(scripts[i], dir);
         printf("#### OS COMP TEST GROUP END %s ####\n", group);
     }
 }
@@ -577,8 +682,10 @@ void run_tests_from_disk(void)
      * 实现一个不完整的 shell：磁盘上的 busybox 自带 ash，
      * 直接 `busybox sh <脚本>` 执行最稳，脚本自己输出
      * "#### OS COMP TEST GROUP ... ####" 标记。
+     * busybox 是否存在按每个脚本所在目录判断（glibc/ 或 musl/）。
      */
-    int use_shell = file_is_elf("busybox");
+    if (nscripts == 0)
+        scan_scripts();
 
     if (nscripts == 0) {
         if (runner_has_tests() == 0) {
@@ -622,11 +729,11 @@ void run_tests_from_disk(void)
 
         for (int p = 0; p < norder; p++) {
             for (int i = 0; i < nscripts; i++) {
-                if (done[i] || strcmp(scripts[i], order[p]) != 0)
+                if (done[i] || strcmp(script_names[i], order[p]) != 0)
                     continue;
                 done[i] = 1;
 
-                /* 前三组不计预算，保证高价值输出一定落盘 */
+                /* 前三组（basic/lua/busybox，含两个变体）不计预算 */
                 if (p >= 3) {
                     if (!budget_started) {
                         budget_start = r_time();
@@ -639,7 +746,7 @@ void run_tests_from_disk(void)
                         continue;
                     }
                 }
-                run_script_item(i, use_shell);
+                run_script_item(i);
             }
         }
 
@@ -654,7 +761,7 @@ void run_tests_from_disk(void)
                        scripts[i]);
                 continue;
             }
-            run_script_item(i, use_shell);
+            run_script_item(i);
         }
     }
 
