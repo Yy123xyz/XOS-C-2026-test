@@ -69,8 +69,12 @@ typedef struct pcb_s {
     /* 每个信号独立的处理函数（0=默认，1=忽略）；下标就是信号号 */
     uint64 sig_handlers[65];
     uint32 sig_flags[65];        /* rt_sigaction 的 sa_flags（SA_SIGINFO 等） */
+    uint64 sig_restorer[65];     /* sa_restorer；为空用内核提供的用户态 trampoline */
     uint64 sig_blocked;          /* rt_sigprocmask 的屏蔽字（64 个信号位） */
     uint64 rlimit_nofile;        /* RLIMIT_NOFILE；默认 FS_MAX_FDS */
+    int in_syscall;              /* 当前是否在系统调用里（信号帧 PC 用） */
+    uint64 sig_uc;               /* SA_SIGINFO：用户栈上的 ucontext 地址 */
+    uint64 sig_mc_pc;            /* 构造信号帧时写入的 MC_PC */
     uint64 stack_addr;           // 栈地址
     uint64 stack_size;           // 栈大小
 
@@ -125,6 +129,15 @@ void exit_group_process(int status) __attribute__((noreturn));
 void exit_by_signal(int sig) __attribute__((noreturn));
 int wait_process(int pid, int *status, int options);
 int send_signal(int pid, int sig);
+/* 当前进程是否有可投递（未被屏蔽）的信号 */
+int signal_pending(void);
+/*
+ * 设置信号处理函数。POSIX 里 handler 是进程级的：共享地址空间的
+ * 所有线程都要同步（CLONE_SIGHAND），否则 pthread_cancel 的
+ * SIGCANCEL 只装在调用者线程上，目标线程看不到。
+ */
+void process_set_sigaction(int sig, uint64 handler, uint32 flags,
+                           uint64 restorer);
 int process_getppid(void);
 void deliver_signal(pcb_t *p);
 void restore_signal_frame(pcb_t *p);

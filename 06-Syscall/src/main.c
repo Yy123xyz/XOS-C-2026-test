@@ -291,7 +291,22 @@ void init_and_create_test_processes(void)
         printf("boot: found test scripts/ELF on disk\n");
         create_process(disk_test_task, 0);
     } else {
-        create_process(test_syscall_task, 0);
+        /*
+         * 找不到测例时不再静默跑内置自测：那会让“磁盘布局不对”
+         * 看起来像“评测跑了但 0 分”，误导过两次。这里打印
+         * 醒目标记后直接关机，日志里一眼能定位问题。
+         */
+        printf("\n");
+        printf("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n");
+        printf("!!! ERROR: NO TEST SCRIPTS FOUND ON DISK\n");
+        printf("!!! expected /<variant>/*_testcode.sh (e.g. glibc/, musl/)\n");
+        printf("!!! check the virtio-blk / ext4 lines above\n");
+        printf("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n");
+        printf("\n");
+        printf("[shutdown] powering off QEMU (no tests)\n");
+        shutdown();
+        while (1)
+            task_delay(100000);
     }
     printf("Ready to schedule!\n");
 

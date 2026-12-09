@@ -109,8 +109,12 @@ static void free_proc(pcb_t *p)
     p->vfork_wait = 0;
     memset(p->sig_handlers, 0, sizeof(p->sig_handlers));
     memset(p->sig_flags, 0, sizeof(p->sig_flags));
+    memset(p->sig_restorer, 0, sizeof(p->sig_restorer));
     p->sig_blocked = 0;
     p->rlimit_nofile = FS_MAX_FDS;
+    p->in_syscall = 0;
+    p->sig_uc = 0;
+    p->sig_mc_pc = 0;
     p->brk_base = 0;
     p->brk_cur = 0;
     p->brk_limit = 0;
@@ -168,8 +172,18 @@ extern void sigreturn_trampoline(void);
  * 覆盖 ra 会让它 ret 到自己。
  */
 #define SA_SIGINFO 0x4
-/* RISC-V 上 siginfo_t 128 字节，ucontext_t 约 900 字节，留足 1KB */
-#define USER_SIGFRAME_SIZE 1024
+/*
+ * RISC-V 上 siginfo_t 128 字节，ucontext_t 约 950 字节，
+ * 信号帧留 2KB（ucontext 从 frame+128 开始）。
+ */
+#define USER_SIGFRAME_SIZE 2048
+/* ucontext_t 内部偏移（musl riscv64 实测，见 qemu-riscv64 打印）：
+ * uc_sigmask @40，uc_mcontext @176（有 8 字节对齐填充），
+ * mcontext.__gregs[0] 就是 MC_PC。 */
+#define UC_OFF          128
+#define UC_SIGMASK_OFF  40
+#define UC_MCONTEXT_OFF 176
+#define UC_MC_PC_OFF    (UC_MCONTEXT_OFF + 0)
 
 /*
  * 在用户栈上构造 siginfo_t。SA_SIGINFO 的处理函数（musl 的
@@ -208,6 +222,14 @@ void deliver_signal(pcb_t *p)
     if (p->sig_blocked & (1ULL << (sig - 1)))
         return;
 
+    /*
+     * 信号处理函数还在执行时不要再嵌套投递（musl 的 handler
+     * 用 tkill 重发 SIGCANCEL，sa_mask 里屏蔽了自己）。保持
+     * pending，等 rt_sigreturn 恢复现场后再投递。
+     */
+    if (p->has_sigframe)
+        return;
+
     flags = p->sig_flags[sig];
 
     p->saved_tf = *p->trapframe;
@@ -215,39 +237,121 @@ void deliver_signal(pcb_t *p)
 
     if (flags & SA_SIGINFO) {
         /*
-         * 标准三段式参数 (sig, siginfo*, ucontext*)：
-         * 在调用者栈顶下方留 1KB，前半放 siginfo，后半放（清零的）
-         * ucontext。rt_sigreturn 仍由内核 saved_tf 恢复现场，
-         * ucontext 只是给处理函数读的占位。
+         * 标准三段式参数 (sig, siginfo*, ucontext*)：在调用者栈顶
+         * 下方留 2KB，放 siginfo + ucontext。
+         *
+         * musl 的 pthread_cancel handler 会读/改 ucontext 里的
+         * MC_PC：如果 PC 落在 __syscall_cp_asm 的
+         * [__cp_begin, __cp_end) 内，它会改成 __cp_cancel，
+         * rt_sigreturn 后再执行取消清理。所以这里必须写入真实的
+         * 用户 PC；处于系统调用中时，真实 PC 是 ecall 本身
+         * （trapframe 里存的是 ecall+4）。
          */
         uint64 frame = (p->trapframe->gpr.sp - USER_SIGFRAME_SIZE) & ~15ULL;
+        uint64 uc = frame + UC_OFF;
+        uint64 pc = p->trapframe->epc;
 
         for (int i = 0; i < USER_SIGFRAME_SIZE / 8; i++)
             ((volatile uint64 *)frame)[i] = 0;
         build_user_siginfo(frame, sig, -6 /* SI_TKILL */, p->pid);
 
+        if (p->in_syscall && pc >= 4)
+            pc -= 4;
+
+        *(volatile uint64 *)(uintptr)(uc + UC_SIGMASK_OFF) = p->sig_blocked;
+        *(volatile uint64 *)(uintptr)(uc + UC_MC_PC_OFF) = pc;
+        p->sig_uc = uc;
+        p->sig_mc_pc = pc;
+
         p->trapframe->gpr.a0 = (uint64)sig;
         p->trapframe->gpr.a1 = frame;
-        p->trapframe->gpr.a2 = frame + 128;
+        p->trapframe->gpr.a2 = uc;
         p->trapframe->gpr.sp = frame;
     } else {
         p->trapframe->gpr.a0 = (uint64)sig;
     }
 
     p->trapframe->epc = p->sig_handlers[sig];
-    p->trapframe->gpr.ra = (uint64)sigreturn_trampoline;
+    /*
+     * Linux/RISC-V 靠 sa_restorer（或 VDSO 里的 __restore_rt）让
+     * handler return 后执行 rt_sigreturn。musl 在 riscv64 上不填
+     * restorer，所以内核必须提供一段“用户可执行”的 trampoline；
+     * 之前指向内核符号，handler 一 return 就在 U-mode 取指失败。
+     */
+    p->trapframe->gpr.ra = p->sig_restorer[sig] ?
+                           p->sig_restorer[sig] :
+                           vm_sigreturn_trampoline();
     p->pending_signal = 0;
     p->interrupted = 0;
+}
+
+void process_set_sigaction(int sig, uint64 handler, uint32 flags,
+                           uint64 restorer)
+{
+    pcb_t *p = current_process;
+
+    if (!p || sig <= 0 || sig > 64)
+        return;
+
+    for (int i = 0; i < MAX_PROCESSES; i++) {
+        pcb_t *q = &process_table[i];
+
+        if (q->state == PROC_FREE)
+            continue;
+        /* 同一线程组（共享页表）的 handler 保持一致 */
+        if (q != p && (!p->vm_root || q->vm_root != p->vm_root))
+            continue;
+        q->sig_handlers[sig] = handler;
+        q->sig_flags[sig] = flags;
+        q->sig_restorer[sig] = restorer;
+    }
 }
 
 /* rt_sigreturn：把进入 handler 前的现场整块恢复 */
 void restore_signal_frame(pcb_t *p)
 {
+    uint64 pc = 0;
+
     if (!p || !p->trapframe || !p->has_sigframe)
         return;
 
+    /*
+     * musl 的取消 handler 会修改 uc_mcontext.MC_PC 来重定向到
+     * __cp_cancel；用户态改过的 PC 要以 ucontext 为准。
+     */
+    if (p->sig_uc)
+        pc = *(volatile uint64 *)(uintptr)(p->sig_uc + UC_MC_PC_OFF);
+
     *p->trapframe = p->saved_tf;
+    if (p->sig_uc && pc && pc != p->sig_mc_pc)
+        p->trapframe->epc = pc;
+
     p->has_sigframe = 0;
+    p->sig_uc = 0;
+    p->sig_mc_pc = 0;
+}
+
+/*
+ * 当前进程是否有未被屏蔽的待投递信号。
+ * 阻塞中的系统调用（nanosleep/futex/pipe）用它及时返回 -EINTR，
+ * 否则 pthread_cancel 要等到 sleep 自然结束才生效。
+ */
+int signal_pending(void)
+{
+    pcb_t *p = current_process;
+    int sig;
+
+    if (!p)
+        return 0;
+    /* 调度器可能已经把信号装进 trapframe（pending 已清零） */
+    if (p->has_sigframe)
+        return 1;
+    if (!(sig = p->pending_signal))
+        return 0;
+    if (sig > 0 && sig <= 64 &&
+        (p->sig_blocked & (1ULL << (sig - 1))))
+        return 0;
+    return 1;
 }
 
 /*
@@ -754,6 +858,8 @@ int fork_process_ex(struct trapframe *parent_tf, int share_vm, uint64 child_sp)
     memcpy(child->sig_handlers, parent->sig_handlers,
            sizeof(child->sig_handlers));
     memcpy(child->sig_flags, parent->sig_flags, sizeof(child->sig_flags));
+    memcpy(child->sig_restorer, parent->sig_restorer,
+           sizeof(child->sig_restorer));
     child->sig_blocked = parent->sig_blocked;
     child->rlimit_nofile = parent->rlimit_nofile;
     child->stack_addr = stack_addr;
@@ -864,6 +970,13 @@ void scheduler(void) {
         }
 
         /*
+         * 先切到目标地址空间再投递信号：deliver_signal 要往用户栈
+         * 写 siginfo/ucontext。之前先写后切 satp，从 idle 的 boot
+         * 页表写别的进程的用户栈会触发 S-mode store page fault。
+         */
+        vm_switch(next_pcb);
+
+        /*
          * 普通 READY 进程的信号在这里投递；
          * blocked 中被唤醒的进程交给 syscall 出口处理（-EINTR 路径）。
          */
@@ -883,8 +996,7 @@ void scheduler(void) {
                old_pcb ? old_pcb->pid : -1, current_pid);
 #endif
 
-        /* 切到目标进程的地址空间，再恢复它的内核上下文 */
-        vm_switch(next_pcb);
+        /* 地址空间已切好，恢复目标进程的内核上下文 */
         context_switch(&old_pcb->context, &next_pcb->context);
     }
 }

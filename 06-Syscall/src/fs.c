@@ -733,6 +733,8 @@ int fs_read(int fd, void *buf, int count)
         while (pp->count == 0) {
             if (pp->writers == 0)
                 return 0;
+            if (signal_pending())
+                return -EINTR;
             yield();
             if (++spins > 100000)
                 return -EAGAIN;
@@ -959,6 +961,8 @@ int fs_write(int fd, const void *buf, int count)
         while (pp->count + count > FS_PIPE_SIZE) {
             if (pp->readers == 0)
                 return -EPIPE;
+            if (signal_pending())
+                return -EINTR;
             yield();
             if (++spins > 100000)
                 return -EAGAIN;

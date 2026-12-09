@@ -166,6 +166,8 @@ static int64 syscall_ppoll(struct pollfd_k *fds, uint64 nfds,
          */
         if (ready > 0 || tmo)
             return ready;
+        if (signal_pending())
+            return -EINTR;
         if (++spins > 1000000)
             return 0;
         yield();
@@ -257,12 +259,34 @@ static int64 syscall_readv(int fd, struct iovec_k *iov, int cnt)
  * 足够让 pthread_join / pthread_cond 往前推进；没有优先级继承、
  * 超时和 requeue 的完整语义。
  */
-static int64 syscall_futex(int *uaddr, int op, int val)
+#define ETIMEDOUT_ 110
+
+static int64 syscall_futex(int *uaddr, int op, int val,
+                           const struct timespec_k *ts)
 {
     int cmd = op & 0x7f;
+    uint64 deadline = 0;
+    int has_timeout = 0;
 
     if (!uaddr)
         return -EINVAL;
+
+    /*
+     * FUTEX_WAIT(0) 的超时是相对时间；
+     * FUTEX_WAIT_BITSET(9) 是绝对时间。我们的所有 clock
+     * 都用同一个 r_time，因此不需要区分 CLOCK_REALTIME。
+     */
+    if (ts && (cmd == 0 || cmd == 9)) {
+        uint64 t;
+
+        if (ts->tv_sec < 0 || ts->tv_nsec < 0 ||
+            ts->tv_nsec >= 1000000000)
+            return -EINVAL;
+        t = (uint64)ts->tv_sec * TIMEBASE_HZ +
+            (uint64)ts->tv_nsec / (1000000000ULL / TIMEBASE_HZ);
+        deadline = (cmd == 0) ? r_time() + t : t;
+        has_timeout = 1;
+    }
 
     switch (cmd) {
     case 0:   /* FUTEX_WAIT */
@@ -273,6 +297,10 @@ static int64 syscall_futex(int *uaddr, int op, int val)
         if (*(volatile int *)uaddr != val)
             return -EAGAIN;
         while (*(volatile int *)uaddr == val) {
+            if (signal_pending())
+                return -EINTR;
+            if (has_timeout && r_time() >= deadline)
+                return -ETIMEDOUT_;
             yield();
             if (++spins > 200000)
                 return -EAGAIN;
@@ -322,12 +350,21 @@ static int64 syscall_sigaction(int sig, struct kernel_sigaction *act,
     if (old) {
         old->handler = current_process->sig_handlers[sig];
         old->flags = current_process->sig_flags[sig];
-        old->restorer = 0;
+        old->restorer = current_process->sig_restorer[sig];
         old->mask = 0;
     }
     if (act) {
-        current_process->sig_handlers[sig] = act->handler;
-        current_process->sig_flags[sig] = (uint32)act->flags;
+        /*
+         * 只有带 SA_RESTORER 时 act->restorer 才有效。musl 在
+         * riscv64 上不给 restorer 赋值（结构里那一格是未初始化
+         * 的栈数据，官方镜像里恰好是 -1），直接拿来当 handler
+         * 的返回地址会把线程跳到 -1。没有 restorer 就用内核
+         * 映射的用户态 trampoline。
+         */
+        uint64 rest = (act->flags & 0x04000000) ? act->restorer : 0;
+
+        /* handler 是线程组共享的（CLONE_SIGHAND） */
+        process_set_sigaction(sig, act->handler, (uint32)act->flags, rest);
     }
     return 0;
 }
@@ -370,8 +407,12 @@ static int64 syscall_nanosleep(int64 sec, int64 nsec, int absolute)
                             (uint64)nsec / (1000000000ULL / TIMEBASE_HZ)
                       : now + delta;
 
-    while (r_time() < target)
+    while (r_time() < target) {
+        /* 被信号打断（pthread_cancel 的 sleep 取消点） */
+        if (signal_pending())
+            return -EINTR;
         yield();
+    }
     return 0;
 }
 
@@ -533,6 +574,7 @@ static int exec_setup_address_space(void)
         p->vm_root_shared = 0;
     } else if (p->vm_root) {
         vm_free_user(p->vm_root);
+        vm_remap_sigreturn_trampoline(p->vm_root);
     } else {
         vm_reset_user();
     }
@@ -1019,6 +1061,10 @@ void syscall(void)
         return;
     }
 
+    /* 信号帧里要区分“系统调用中的 ecall”与用户态被打断的 PC */
+    if (current_process)
+        current_process->in_syscall = 1;
+
     switch (id) {
     case SYSCALL_exit:
         exit_process((int)a0);
@@ -1059,7 +1105,8 @@ void syscall(void)
 
     /* 98：futex —— 单核最小实现 */
     case SYSCALL_futex:
-        ret = syscall_futex((int *)a0, (int)a1, (int)a2);
+        ret = syscall_futex((int *)a0, (int)a1, (int)a2,
+                            (const struct timespec_k *)a3);
         break;
 
     /* 137：rt_sigtimedwait(set, info, timeout, sigsetsize) */
@@ -1615,4 +1662,7 @@ void syscall(void)
      */
     if (current_process && current_process->pending_signal)
         deliver_signal(current_process);
+
+    if (current_process)
+        current_process->in_syscall = 0;
 }

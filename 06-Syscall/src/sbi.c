@@ -1,5 +1,6 @@
 #include "sbi.h"
 #include "types.h"
+#include "print.h"
 enum sbi_call_type {
     SBI_SET_TIMER = 0,
     SBI_CONSOLE_PUTCHAR = 1,
@@ -18,16 +19,17 @@ int inline sbi_call(enum sbi_call_type which, uint64 arg0, uint64 arg1, uint64 a
 	register uint64 a1 asm("a1") = arg1;
 	register uint64 a2 asm("a2") = arg2;
 	register uint64 a7 asm("a7") = which;
-	int ret;
+
+	/*
+	 * legacy SBI 的返回值在 a0。之前用 "=r"(ret) 让编译器随便挑
+	 * 一个寄存器，读到的不是 a0，关机/控制台路径的返回判断会失真。
+	 * 这里把 a0 做成读写操作数，直接从 a0 取返回值。
+	 */
 	asm volatile("ecall"
-		     : "=r"(ret)
-		     : "r"(a0), "r"(a1), "r"(a2), "r"(a7)
+		     : "+r"(a0)
+		     : "r"(a1), "r"(a2), "r"(a7)
 		     : "memory");
-	if (ret < 0) {
-        // 处理错误情况
-        return -1; // 或者其他适当的错误处理方式
-    }
-    return ret;
+	return (int)a0;
 }
 
 /* SBI v0.2+ 扩展编号 */
@@ -66,6 +68,14 @@ void shutdown()
 	/* 老固件回退 */
 	sbi_call(SBI_SHUTDOWN, 0, 0, 0);
 
+	/*
+	 * 最后手段：请求冷/热重启。评测机用 -no-reboot，
+	 * QEMU 收到复位请求会直接退出，至少不会挂到超时。
+	 */
+	sbi_call_ext(SBI_EXT_SRST, 1, 0, 0);   /* cold reboot */
+	sbi_call_ext(SBI_EXT_SRST, 2, 0, 0);   /* warm reboot */
+
+	printf("[shutdown] SRST/legacy/reset all failed, halting\n");
 	while (1)
 		;
 }

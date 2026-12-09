@@ -314,6 +314,50 @@ void vm_init(void)
     printf("vm: Sv39 enabled (per-process roots)\n");
 }
 
+/*
+ * 用户态信号返回 trampoline：libc 的 handler return 后要执行
+ * rt_sigreturn(139)。RISC-V Linux 通常用 VDSO/restorer 提供，
+ * 我们的内核把它映射到每个用户页表的固定地址。
+ *
+ *   addi a7, zero, 139   ; SYS_rt_sigreturn
+ *   ecall
+ *   j .                  ; 正常不会回来
+ */
+#define SIGTRAMP_VA 0x07000000UL
+static uint32 sigtramp_page[1024] __attribute__((aligned(4096)));
+
+static void map_sigtramp(uint64 *root);
+
+uint64 vm_sigreturn_trampoline(void)
+{
+    return SIGTRAMP_VA;
+}
+
+/*
+ * exec 会 vm_free_user() 清掉用户页（包括 trampoline 所在的
+ * 页表项），装完新程序后必须补回来，否则信号 handler 一
+ * return 就在 U-mode 取指 fault。
+ */
+void vm_remap_sigreturn_trampoline(uint64 *root)
+{
+    map_sigtramp(root);
+}
+
+static void map_sigtramp(uint64 *root)
+{
+    uint64 *save = load_root;
+
+    if (sigtramp_page[0] == 0) {
+        sigtramp_page[0] = 0x08b00893;   /* addi a7, zero, 139 */
+        sigtramp_page[1] = 0x00000073;   /* ecall */
+        sigtramp_page[2] = 0x0000006f;   /* j . */
+    }
+    load_root = root;
+    vm_map_page(SIGTRAMP_VA, (uint64)(uintptr)sigtramp_page,
+                PTE_R | PTE_X | PTE_U);
+    load_root = save;
+}
+
 uint64 *vm_new_root(void)
 {
     uint64 *root = pt_alloc();
@@ -326,6 +370,7 @@ uint64 *vm_new_root(void)
     root[1] = boot_root[1];
     root[2] = boot_root[2];
     l1[MMIO_IDX] = MMIO_PTE;
+    map_sigtramp(root);
     return root;
 }
 

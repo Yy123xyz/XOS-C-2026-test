@@ -39,6 +39,11 @@ uint64 vm_alloc_user_page(void);
 /* 新建一个页表根：复制内核/MMIO 映射，用户区为空。失败返回 0 */
 uint64 *vm_new_root(void);
 
+/* 用户态 rt_sigreturn trampoline 的固定用户 VA */
+uint64 vm_sigreturn_trampoline(void);
+/* exec 清空用户页后重新映射 trampoline */
+void vm_remap_sigreturn_trampoline(uint64 *root);
+
 /* 临时把 vm_map_page 的目标页表切到 root（装载新进程时用）；传 0 恢复 */
 void vm_set_load_root(uint64 *root);
 
