@@ -60,7 +60,7 @@
 typedef struct {
     int used;
     int node;
-    int offset;
+    int64 offset;          /* 文件偏移；lseek_large 需要 64 位 */
     int flags;
     int kind;
     int pipe;

@@ -12,11 +12,21 @@
 #define SCRIPT_NAME_MAX 64
 #define SCRIPT_BUF_SIZE (64 * 1024)
 
-/* 单个测试脚本最长运行时间：超时就放弃该组，继续下一组 */
+/* 单个测试脚本默认最长运行时间：超时就放弃该组，继续下一组 */
 #define SCRIPT_LIMIT_SEC 30ULL
 /* 非优先组的总时间预算：防止多个挂死组把评测拖过超时 */
-#define TOTAL_BUDGET_SEC 120ULL
+#define TOTAL_BUDGET_SEC 200ULL
 #define TIMEBASE_HZ 10000000ULL
+
+/* 不同组给不同的时间片：libc-test 测点最多、最值得多跑一会 */
+static uint64 script_limit_sec(const char *name)
+{
+    if (strcmp(name, "libctest_testcode.sh") == 0)
+        return 150;
+    if (strcmp(name, "lmbench_testcode.sh") == 0)
+        return 60;
+    return SCRIPT_LIMIT_SEC;
+}
 
 #define MAX_ARGS 24
 #define ARG_MAX 192
@@ -231,7 +241,7 @@ static int wait_bounded(int pid, int *status, uint64 limit_sec)
 
 static int run_one(const char *path, char **argv, int argc,
                    const char *out_path, int out_append,
-                   const char *in_path)
+                   const char *in_path, uint64 limit_sec)
 {
     uint64 entry = 0, sp = 0;
     int pid, status = 0, w;
@@ -269,7 +279,7 @@ static int run_one(const char *path, char **argv, int argc,
     /* 重定向必须在子进程首次被调度前装好 */
     child_redirect(find_proc_by_pid(pid), out_path, out_append, in_path);
 
-    w = wait_bounded(pid, &status, SCRIPT_LIMIT_SEC);
+    w = wait_bounded(pid, &status, limit_sec);
     printf("--- END %s: waitpid=%d status=0x%x ---\n",
            path, w, status);
 
@@ -500,7 +510,8 @@ static void run_line(char *line)
 
             for (int i = cmd_index; i < ntok; i++)
                 argv[argc++] = tokens[i];
-            run_one(path, argv, argc, out_path, out_append, in_path);
+            run_one(path, argv, argc, out_path, out_append, in_path,
+                    SCRIPT_LIMIT_SEC);
         }
 
         seg = seg_end;
@@ -541,7 +552,8 @@ static void run_script_item(int i, int use_shell)
         argv[0] = (char *)"busybox";
         argv[1] = (char *)"sh";
         argv[2] = scripts[i];
-        run_one("busybox", argv, 3, 0, 0, 0);
+        run_one("busybox", argv, 3, 0, 0, 0,
+                script_limit_sec(scripts[i]));
     } else {
         char group[SCRIPT_NAME_MAX];
         int len = (int)strlen(scripts[i]) - 12;
@@ -578,7 +590,7 @@ void run_tests_from_disk(void)
             char *argv[1];
 
             argv[0] = (char *)"test.elf";
-            run_one("test.elf", argv, 1, 0, 0, 0);
+            run_one("test.elf", argv, 1, 0, 0, 0, 60);
             return;
         }
     }
@@ -588,35 +600,61 @@ void run_tests_from_disk(void)
      * 某个重负载组即使超时，前面三组的输出也已经落盘。
      */
     {
-        static const char *prio[] = {
+        /*
+         * 执行顺序按“分值/成功率”排：
+         *   前三组是确定能拿分的，先跑；
+         *   之后 libctest（测点最多）优先，性能组次之，
+         *   netperf/iperf 需要网络栈，放最后。
+         */
+        static const char *order[] = {
             "basic_testcode.sh", "lua_testcode.sh", "busybox_testcode.sh",
+            "libctest_testcode.sh", "iozone_testcode.sh",
+            "lmbench_testcode.sh", "cyclictest_testcode.sh",
+            "libcbench_testcode.sh", "ltp_testcode.sh",
+            "netperf_testcode.sh", "iperf_testcode.sh",
         };
+        const int norder = (int)(sizeof(order) / sizeof(order[0]));
         int done[MAX_SCRIPTS];
+        uint64 budget_start = 0;
+        int budget_started = 0;
 
         memset(done, 0, sizeof(done));
 
-        for (int p = 0; p < 3; p++) {
+        for (int p = 0; p < norder; p++) {
             for (int i = 0; i < nscripts; i++) {
-                if (done[i] || strcmp(scripts[i], prio[p]) != 0)
+                if (done[i] || strcmp(scripts[i], order[p]) != 0)
                     continue;
                 done[i] = 1;
-                run_script_item(i, use_shell);
-            }
-        }
-        {
-            uint64 budget_start = r_time();
 
-            for (int i = 0; i < nscripts; i++) {
-                if (done[i])
-                    continue;
-                if (r_time() - budget_start >
-                    TOTAL_BUDGET_SEC * TIMEBASE_HZ) {
-                    printf("runner: time budget exhausted, skip %s\n",
-                           scripts[i]);
-                    continue;
+                /* 前三组不计预算，保证高价值输出一定落盘 */
+                if (p >= 3) {
+                    if (!budget_started) {
+                        budget_start = r_time();
+                        budget_started = 1;
+                    }
+                    if (r_time() - budget_start >
+                        TOTAL_BUDGET_SEC * TIMEBASE_HZ) {
+                        printf("runner: time budget exhausted, skip %s\n",
+                               scripts[i]);
+                        continue;
+                    }
                 }
                 run_script_item(i, use_shell);
             }
+        }
+
+        /* 磁盘上若有未知脚本，也按预算跑 */
+        if (!budget_started)
+            budget_start = r_time();
+        for (int i = 0; i < nscripts; i++) {
+            if (done[i])
+                continue;
+            if (r_time() - budget_start > TOTAL_BUDGET_SEC * TIMEBASE_HZ) {
+                printf("runner: time budget exhausted, skip %s\n",
+                       scripts[i]);
+                continue;
+            }
+            run_script_item(i, use_shell);
         }
     }
 

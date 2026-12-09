@@ -980,7 +980,7 @@ static int ext4_dents_cb(const char *name, uint32 ino, uint8 type, void *arg)
 int fs_getdents64(int fd, void *buf, int count)
 {
     int dir, pos = 0, idx;
-    int start_offset;
+    int64 start_offset;
 
     if (fd < 0 || fd >= FS_MAX_FDS || !fdt()[fd].used || buf == 0 || count <= 0)
         return -EINVAL;
@@ -992,7 +992,7 @@ int fs_getdents64(int fd, void *buf, int count)
             return -ENOTDIR;
 
         start_offset = fdt()[fd].offset;
-        idx = start_offset;
+        idx = (int)start_offset;
 
         while (idx < 2) {
             const char *name = (idx == 0) ? "." : "..";
@@ -1027,7 +1027,7 @@ int fs_getdents64(int fd, void *buf, int count)
         return -ENOTDIR;
 
     start_offset = fdt()[fd].offset;
-    idx = start_offset;
+    idx = (int)start_offset;
 
     while (1) {
         int child, n;
@@ -1382,8 +1382,8 @@ int fs_lseek(int fd, int64 offset, int whence)
         newpos = base + offset;
         if (newpos < 0)
             return -EINVAL;
-        fdt()[fd].offset = (int)newpos;
-        return (int)newpos;
+        fdt()[fd].offset = newpos;
+        return newpos;
     }
 
     if (fdt()[fd].kind != FD_KIND_NODE)
@@ -1406,8 +1406,8 @@ int fs_lseek(int fd, int64 offset, int whence)
     if (newpos < 0)
         return -EINVAL;
 
-    fdt()[fd].offset = (int)newpos;
-    return (int)newpos;
+    fdt()[fd].offset = newpos;
+    return newpos;
 }
 
 static int fs_fd_copy(int dst, int src)

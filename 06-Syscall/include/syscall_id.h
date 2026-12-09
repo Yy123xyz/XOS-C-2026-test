@@ -111,6 +111,7 @@
 #define SYSCALL_exit        93
 #define SYSCALL_exit_group  94
 #define SYSCALL_kill        129
+#define SYSCALL_tgkill      131
 #define SYSCALL_rt_sigaction 134
 #define SYSCALL_rt_sigreturn 139
 #define SYSCALL_getpid      172

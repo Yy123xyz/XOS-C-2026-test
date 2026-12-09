@@ -109,6 +109,8 @@ void task_delay(volatile int count);
 
 /* 进程生命周期 / 信号的最小实现 */
 void exit_process(int status) __attribute__((noreturn));
+/* exit_group：终止共享同一地址空间的所有线程后再退出 */
+void exit_group_process(int status) __attribute__((noreturn));
 int wait_process(int pid, int *status, int options);
 int send_signal(int pid, int sig);
 int process_getppid(void);

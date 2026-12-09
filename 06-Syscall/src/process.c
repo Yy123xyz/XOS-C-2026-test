@@ -60,16 +60,32 @@ pcb_t *find_proc_by_pid(int pid)
     return NULL;
 }
 
+/* 还有别的 pcb（线程/僵尸进程）引用同一张页表时不能销毁 */
+static int vm_root_used_by_others(pcb_t *self, uint64 *root)
+{
+    for (int i = 1; i < MAX_PROCESSES; i++) {
+        pcb_t *q = &process_table[i];
+
+        if (q == self || q->state == PROC_FREE)
+            continue;
+        if (q->vm_root && q->vm_root == root)
+            return 1;
+    }
+    return 0;
+}
+
 /* 回收槽位：僵尸进程被父进程 reap 后调用 */
 static void free_proc(pcb_t *p)
 {
     if (p->stack_addr != 0 && p->stack_size != 0)
         pm_free_pages(p->stack_addr, (int)(p->stack_size / PAGE_SIZE));
 
-    /* 回收本进程的用户页和页表；共享页表的线程不销毁地址空间 */
-    if (p->vm_root && !p->vm_root_shared) {
+    /*
+     * 回收本进程的用户页和页表；还有线程共享同一张页表时，
+     * 由最后一个退出的线程负责销毁（否则 pthread 测试会踩空页表）。
+     */
+    if (p->vm_root && !vm_root_used_by_others(p, p->vm_root))
         vm_destroy_root(p->vm_root);
-    }
     p->vm_root = NULL;
     p->vm_root_shared = 0;
 
@@ -206,6 +222,29 @@ void exit_process(int status)
 }
 
 /*
+ * exit_group：一个线程组整体退出。
+ * 共享同一 vm_root 的其它线程必须先变僵尸，否则它们会继续在
+ * 即将被回收的地址空间里运行（pthread 测试的典型崩溃点）。
+ */
+void exit_group_process(int status)
+{
+    pcb_t *p = current_process;
+    uint64 *root = p ? p->vm_root : NULL;
+
+    if (root) {
+        for (int i = 1; i < MAX_PROCESSES; i++) {
+            pcb_t *q = &process_table[i];
+
+            if (q == p || q->state == PROC_FREE)
+                continue;
+            if (q->vm_root == root)
+                zombie_process(q, SIGKILL);
+        }
+    }
+    exit_process(status);
+}
+
+/*
  * wait4(pid, status, options) 的最小实现：
  *   pid <= 0 表示回收任意子进程；WNOHANG 时没有僵尸立即返回 0。
  *   没有可回收子进程时父进程进入 BLOCKED，子进程退出时再唤醒。
@@ -285,7 +324,7 @@ void process_cleanup_except(int keep_pid)
             p->pid == current_pid)
             continue;
 
-        if (p->vm_root && !p->vm_root_shared)
+        if (p->vm_root && !vm_root_used_by_others(p, p->vm_root))
             vm_destroy_root(p->vm_root);
         p->vm_root = NULL;
         p->vm_root_shared = 0;

@@ -842,11 +842,13 @@ static int64 syscall_sigtimedwait(const uint64 *uset, struct timespec_k *ts)
 }
 
 static int64 syscall_clone(struct trapframe *tf, uint64 flags,
-                           uint64 child_stack, uint64 ptid)
+                           uint64 child_stack, uint64 ptid,
+                           uint64 tls, uint64 ctid)
 {
     int pid;
     int share_vm = (flags & 0x100) != 0;   /* CLONE_VM */
     pcb_t *parent = current_process;
+    pcb_t *child;
 
     /*
      * 线程（CLONE_VM）共享页表，只换线程栈；
@@ -859,6 +861,16 @@ static int64 syscall_clone(struct trapframe *tf, uint64 flags,
     /* CLONE_PARENT_SETTID：把 tid 写到父进程给的地址 */
     if ((flags & 0x100000) && ptid) {
         *(volatile int *)(uintptr)ptid = pid;
+    }
+
+    child = find_proc_by_pid(pid);
+    if (child) {
+        /* CLONE_SETTLS：线程的 tp 指向新的 TLS 块 */
+        if (flags & 0x00080000)
+            child->trapframe->gpr.tp = tls;
+        /* CLONE_CHILD_CLEARTID：线程退出时清零并唤醒 pthread_join */
+        if (flags & 0x00200000)
+            child->clear_child_tid = ctid;
     }
 
     /*
@@ -898,13 +910,22 @@ void syscall(void)
 
     switch (id) {
     case SYSCALL_exit:
-    case SYSCALL_exit_group:
         exit_process((int)a0);
+        ret = 0;   /* 不会到达 */
+        break;
+
+    case SYSCALL_exit_group:
+        exit_group_process((int)a0);
         ret = 0;   /* 不会到达 */
         break;
 
     case SYSCALL_kill:
         ret = (int64)send_signal((int)a0, (int)a1);
+        break;
+
+    /* 131：tgkill(pid, tid, sig) —— pthread_cancel 用它给线程发信号 */
+    case SYSCALL_tgkill:
+        ret = (int64)send_signal((int)a1, (int)a2);
         break;
 
     case SYSCALL_rt_sigaction:
@@ -1298,7 +1319,8 @@ void syscall(void)
          * 也必须换栈，否则子进程会在父栈上取 fn/arg。
          */
         if (a1 || (a0 & (0x100 | 0x10000 | 0x200000)))
-            ret = syscall_clone(trapframe, (uint64)a0, (uint64)a1, (uint64)a2);
+            ret = syscall_clone(trapframe, (uint64)a0, (uint64)a1,
+                                (uint64)a2, (uint64)a3, (uint64)a4);
         else
             ret = (int64)fork_process(trapframe);
         break;
@@ -1409,6 +1431,8 @@ void syscall(void)
 
     /* libc 启动辅助调用：按“成功但无实际效果”处理 */
     case SYSCALL_set_tid_address:
+        if (current_process)
+            current_process->clear_child_tid = (uint64)a0;
         ret = (int64)current_pid;
         break;
 
