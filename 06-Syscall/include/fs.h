@@ -160,6 +160,13 @@ void fs_set_ext4_cwd(const char *rel);
 void fs_set_test_root(const char *rel);
 /* 把 path 解析成 EXT4 根下的路径（考虑 ext4_cwd），结果写入 out */
 void fs_resolve_ext4_path(const char *path, char *out, int max);
+/*
+ * 按用户可见路径查找 EXT4 文件；测试根下找不到时回退到另一个
+ * 变体根（glibc/ 与 musl/）和磁盘根。成功返回 0，命中的磁盘路径
+ * 写入 out。
+ */
+int fs_ext4_lookup_variant(const char *path, char *out, int max,
+                           uint32 *ino, uint8 *type, uint64 *size);
 int fs_mkdirat(int dirfd, const char *path, int mode);
 int fs_unlinkat(int dirfd, const char *path, int flags);
 int fs_renameat(int olddirfd, const char *oldpath, int newdirfd,

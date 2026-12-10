@@ -553,34 +553,60 @@ static int copy_user_str(char *dst, int max, const char *src)
 #define EXEC_ARG_LEN  128
 
 /*
- * exec 前的地址空间处理：
- *   - CLONE_VM 的 vfork 子进程与父进程共享页表，父进程还在等；
- *     不能释放共享页，给子进程换一张新的空页表再加载。
- *   - 普通进程：释放旧用户页，保留页表根给 loader 重新映射。
+ * 为 exec 加载新镜像。
+ *
+ * 关键点：先在全新的页表根里映射，只有加载成功后才替换当前地址
+ * 空间。旧实现先销毁旧镜像再加载，遇到“解释器缺失 / 坏 ELF”时
+ * execve 无法干净地返回 ENOENT，进程带着空地址空间继续跑，
+ * 信号投递写用户栈时直接触发内核 store page fault。
+ *
+ * vfork 子进程与父进程共享旧页表，成功后只把自己切走，
+ * 不释放父进程的页表。
  */
-static int exec_setup_address_space(void)
+static int exec_load_image(const char *path, char **argv, int argc,
+                           uint64 *entry, uint64 *sp)
 {
     pcb_t *p = current_process;
+    uint64 *old_root;
+    uint64 *nr;
+    int old_shared;
+    int r;
 
     if (!p)
         return -1;
 
-    if (p->vm_root_shared) {
-        uint64 *nr = vm_new_root();
+    old_root = p->vm_root;
+    old_shared = p->vm_root_shared;
 
-        if (!nr)
-            return -1;
-        p->vm_root = nr;
-        p->vm_root_shared = 0;
-    } else if (p->vm_root) {
-        vm_free_user(p->vm_root);
-        vm_remap_sigreturn_trampoline(p->vm_root);
-    } else {
-        vm_reset_user();
+    nr = vm_new_root();
+    if (!nr)
+        return -1;
+
+    vm_set_load_root(nr);
+    r = elf_load_from_ext4(path, argv, argc, entry, sp);
+    vm_set_load_root(0);
+    if (r != 0) {
+        /* 失败：丢掉新页表，旧地址空间原封不动 */
+        vm_destroy_root(nr);
+        return -1;
     }
 
+    p->vm_root = nr;
+    p->vm_root_shared = 0;
+
     /*
-     * exec 后是新程序：brk/mmap 布局按当前 pid 的槽重新初始化，
+     * 必须先切换 satp 再回收旧根。旧根是当前正在使用的页表，
+     * 先 destroy 会让内核在已释放的页表上继续取指。
+     */
+    vm_switch(p);
+    sfence_vma();
+
+    /* 旧地址空间只有本进程独占时才回收（vfork 时属于父进程） */
+    if (old_root && !old_shared)
+        vm_destroy_root(old_root);
+
+    /*
+     * exec 后是新程序：brk/mmap 布局重新初始化，
      * 否则会沿用父进程的 mmap_top（槽号变了，直接越界失败）。
      */
     {
@@ -592,12 +618,6 @@ static int exec_setup_address_space(void)
         m->brk_mapped = 0;
         m->mmap_top = 0;
         memset(m->mmap_bits, 0, sizeof(m->mmap_bits));
-        p->brk_base = 0;
-        p->brk_cur = 0;
-        p->brk_limit = 0;
-        p->brk_mapped = 0;
-        p->mmap_top = 0;
-        memset(p->mmap_bits, 0, sizeof(p->mmap_bits));
     }
     return 0;
 }
@@ -666,13 +686,10 @@ static int64 syscall_execve(const char *upath, char **uargv,
         if (strcmp(path, "/proc/self/exe") == 0) {
             char bbpath[EXEC_ARG_LEN];
 
-            if (exec_setup_address_space() != 0)
-                return -ENOMEM;
             argv[argc] = 0;
             /* 官方盘的 busybox 在测试根（glibc/ 或 musl/）下 */
             fs_resolve_ext4_path("/busybox", bbpath, sizeof(bbpath));
-            if (elf_load_from_ext4(bbpath, argv, argc,
-                                   &entry, &sp) == 0) {
+            if (exec_load_image(bbpath, argv, argc, &entry, &sp) == 0) {
                 vm_switch(current_process);
                 sfence_vma();
                 tf->epc = entry;
@@ -696,8 +713,6 @@ static int64 syscall_execve(const char *upath, char **uargv,
                 base = q + 1;
 
         if (base[0] && fs_mem_exists(path)) {
-            if (exec_setup_address_space() != 0)
-                return -ENOMEM;
             /* 调用者没给 argv 时，至少让 argv[0] 成为 applet 名 */
             char bbpath[EXEC_ARG_LEN];
 
@@ -705,7 +720,7 @@ static int64 syscall_execve(const char *upath, char **uargv,
                 argv[argc++] = path;
             argv[argc] = 0;
             fs_resolve_ext4_path("/busybox", bbpath, sizeof(bbpath));
-            if (elf_load_from_ext4(bbpath, argv, argc, &entry, &sp) == 0) {
+            if (exec_load_image(bbpath, argv, argc, &entry, &sp) == 0) {
                 vm_switch(current_process);
                 sfence_vma();
                 tf->epc = entry;
@@ -807,9 +822,7 @@ static int64 syscall_execve(const char *upath, char **uargv,
         }
         sargv[sac] = 0;
 
-        if (exec_setup_address_space() != 0)
-            return -ENOMEM;
-        if (elf_load_from_ext4(ipath, sargv, sac, &entry, &sp) != 0)
+        if (exec_load_image(ipath, sargv, sac, &entry, &sp) != 0)
             return -ENOEXEC;
 
         /* 用户页已换物理页：必须刷新 TLB，否则会继续执行旧代码 */
@@ -833,9 +846,7 @@ static int64 syscall_execve(const char *upath, char **uargv,
      * 旧用户地址空间（包括 argv 所在的栈）到这里已经不再使用。
      * 只释放本进程的映射，不能动其他进程的用户页。
      */
-    if (exec_setup_address_space() != 0)
-        return -ENOMEM;
-    if (elf_load_from_ext4(p, argv, argc, &entry, &sp) != 0)
+    if (exec_load_image(p, argv, argc, &entry, &sp) != 0)
         return -ENOEXEC;
 
     /* 用户页已换物理页：必须刷新 TLB，否则会继续执行旧代码 */

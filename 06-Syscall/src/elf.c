@@ -420,7 +420,13 @@ int elf_load_from_ext4(const char *path, char **argv, int argc,
             char mapped[160];
 
             fs_resolve_ext4_path(ipath, mapped, sizeof(mapped));
-            if (ext4_lookup(mapped, &iino, &itype, &isize) != 0) {
+            /*
+             * 先按测试根找；平台官方盘的 /musl/basic 里放的是
+             * glibc 编的二进制，ld-linux 实际在 glibc/lib，
+             * 因此允许跨变体根回退。
+             */
+            if (fs_ext4_lookup_variant(ipath, mapped, sizeof(mapped),
+                                       &iino, &itype, &isize) != 0) {
                 /*
                  * musl 的 libc.so 本身就是动态链接器，官方测试盘
                  * 只提供 libc.so，没有 ld-musl-*.so.1 这个文件名。

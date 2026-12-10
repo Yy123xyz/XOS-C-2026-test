@@ -3,6 +3,7 @@
 #include "sbi.h"
 #include "print.h"
 #include "process.h"
+#include "string.h"
 
 /*
  * 节点：目录或文件。
@@ -550,9 +551,19 @@ static int fs_open_ext4_full(const char *full, int flags)
 static int fs_open_ext4(const char *path, int flags)
 {
     char full[FS_PATH_MAX];
+    uint32 ino;
+    uint8 type;
+    uint64 size;
 
-    path = fs_ext4_path(path, full, sizeof(full));
-    return fs_open_ext4_full(path, flags);
+    /*
+     * 先按测试根解析；找不到再跨 glibc/musl 变体回退。
+     * glibc ld.so 运行时会 open("/lib/libc.so.6")，而平台盘的
+     * musl/basic 二进制实际是 glibc 编的，库只在 glibc/lib 下。
+     */
+    if (fs_ext4_lookup_variant(path, full, sizeof(full),
+                               &ino, &type, &size) != 0)
+        return -1;
+    return fs_open_ext4_full(full, flags);
 }
 
 int fs_openat(int dirfd, const char *path, int flags, int mode)
@@ -913,9 +924,8 @@ int fs_faccessat(int dirfd, const char *path, int mode)
             return 0;
     }
     if (ext4_present()) {
-        const char *p = fs_ext4_path(path, full, sizeof(full));
-
-        if (ext4_lookup(p, &ino, &type, &size) == 0)
+        if (fs_ext4_lookup_variant(path, full, sizeof(full),
+                                   &ino, &type, &size) == 0)
             return 0;
     }
     return -ENOENT;
@@ -1227,6 +1237,69 @@ int fs_chdir(const char *path)
         }
     }
     return -ENOENT;
+}
+
+/*
+ * 按“用户可见路径”在 EXT4 上查找，测试根下找不到时回退到另一个
+ * 变体根（glibc/ 与 musl/）再回退到磁盘根。
+ *
+ * 平台官方盘里 /musl/basic 的二进制是用 glibc 编的（PT_INTERP =
+ * /lib/ld-linux-riscv64-lp64d.so.1），但 musl/lib 下没有这个 loader；
+ * 运行期 ld.so 打开 /lib/libc.so.6 也有同样问题。回退让这套布局
+ * 仍然可用。成功返回 0，命中的磁盘路径写入 out。
+ */
+int fs_ext4_lookup_variant(const char *path, char *out, int max,
+                           uint32 *ino, uint8 *type, uint64 *size)
+{
+    char full[FS_PATH_MAX];
+    const char *p = fs_ext4_path(path, full, sizeof(full));
+    const char *alt_root;
+    const char *v;
+    int n;
+
+    if (ext4_lookup(p, ino, type, size) == 0) {
+        str_copy(out, p, max);
+        return 0;
+    }
+
+    /* 只对绝对路径做跨变体回退；相对路径必须留在自己的根里 */
+    if (!fs_test_root[0] || path[0] != '/')
+        return -1;
+
+    alt_root = (strcmp(fs_test_root, "musl") == 0) ? "glibc" : "musl";
+    v = path;
+    while (*v == '/')
+        v++;
+
+    /* 1) 另一个变体根：musl -> glibc/lib/...，或反过来 */
+    n = 0;
+    while (alt_root[n] && n < max - 1) {
+        full[n] = alt_root[n];
+        n++;
+    }
+    if (n < max - 1)
+        full[n++] = '/';
+    {
+        const char *q = v;
+
+        while (*q && n < max - 1)
+            full[n++] = *q++;
+    }
+    full[n] = 0;
+    fs_path_normalize(full, max);
+    if (ext4_lookup(full, ino, type, size) == 0) {
+        str_copy(out, full, max);
+        return 0;
+    }
+
+    /* 2) 磁盘根 */
+    str_copy(full, v, max);
+    fs_path_normalize(full, max);
+    if (ext4_lookup(full, ino, type, size) == 0) {
+        str_copy(out, full, max);
+        return 0;
+    }
+    return -1;
 }
 
 void fs_resolve_ext4_path(const char *path, char *out, int max)

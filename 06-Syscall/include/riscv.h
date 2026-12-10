@@ -52,6 +52,16 @@ static inline void w_mepc(uint64 x)
 #define SSTATUS_SIE (1L << 1) // Supervisor Interrupt Enable
 #define SSTATUS_UIE (1L << 0) // User Interrupt Enable
 #define SSTATUS_SUM (1L << 18) // Permit Supervisor User Memory access
+/*
+ * Floating-point state, sstatus.FS[14:13]。
+ * FS=0（Off）时 S/U 态执行任何浮点指令都会触发非法指令异常。
+ * 新用户进程必须置 Initial，否则 ld.so / libc 启动路径里的
+ * 浮点指令会把进程直接打死（QEMU 9.2 会检查，6.2 不检查）。
+ */
+#define SSTATUS_FS          (3L << 13)
+#define SSTATUS_FS_INITIAL  (1L << 13)
+#define SSTATUS_FS_CLEAN    (2L << 13)
+#define SSTATUS_FS_DIRTY    (3L << 13)
 
 static inline uint64 r_sstatus()
 {

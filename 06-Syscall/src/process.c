@@ -698,7 +698,8 @@ int create_process(proc_func_t entry, void *arg) {
      * 普通任务第一次 sret 回 U-mode 时打开中断：
      * sret 会令 SIE = SPIE，从而让定时器能抢占用户态。
      */
-    pcb->trapframe->status = SSTATUS_SPP | SSTATUS_SPIE | SSTATUS_SUM;
+    pcb->trapframe->status = SSTATUS_SPP | SSTATUS_SPIE | SSTATUS_SUM |
+                             SSTATUS_FS_INITIAL;
 
     pcb->trapframe->gpr.sp= (uintptr)pcb->trapframe;
 
@@ -736,8 +737,11 @@ int create_user_process(uint64 entry, uint64 sp, uint64 *root)
     p->trapframe->gpr.sp = sp;
     /* Linux/RISC-V 进程入口约定 a0 = 0（rtld_fini） */
     p->trapframe->gpr.a0 = 0;
-    /* SPP=0 -> U-mode；SUM 让 S-mode 的 trap handler 能访问用户栈/缓冲区 */
-    p->trapframe->status = SSTATUS_SPIE | SSTATUS_SUM;
+    /*
+     * SPP=0 -> U-mode；SUM 让 S-mode 的 trap handler 能访问用户栈/缓冲区；
+     * FS=Initial 打开浮点单元（FS=Off 时 U 态第一条 FP 指令就会 SIGILL）。
+     */
+    p->trapframe->status = SSTATUS_SPIE | SSTATUS_SUM | SSTATUS_FS_INITIAL;
     p->parent_pid = current_pid;
     p->vm_root = root;
     /* 继承 runner 设置好的脚本工作目录 */

@@ -43,6 +43,13 @@ struct trapframe {
     uintptr epc;
     uintptr stval;
     uintptr cause;
+    /*
+     * 浮点现场：f0~f31 + fcsr。用户进程可能在两次运行之间被
+     * 调度出去，而内核/其它进程会覆盖 FP 寄存器，所以每次
+     * U->S 保存、S->U 恢复（trapentry.S 里对应偏移 36..68）。
+     */
+    uint64 fpr[32];
+    uint64 fcsr;
 };
 
 // 函数声明

@@ -51,14 +51,93 @@
     STORE s3, 34*SIZE_REG(sp)
     STORE s4, 35*SIZE_REG(sp)
 
+    # ---- 浮点现场 ----
+    # sstatus.FS=Off 时 fsd/fld 自身也会触发非法指令，先置 Initial。
+    # t0 已经保存到 5*SIZE_REG，这里可以安全借用。
+    li    t0, 0x2000              # SSTATUS_FS_INITIAL
+    csrs  sstatus, t0
+    fsd   f0, 36*SIZE_REG(sp)
+    fsd   f1, 37*SIZE_REG(sp)
+    fsd   f2, 38*SIZE_REG(sp)
+    fsd   f3, 39*SIZE_REG(sp)
+    fsd   f4, 40*SIZE_REG(sp)
+    fsd   f5, 41*SIZE_REG(sp)
+    fsd   f6, 42*SIZE_REG(sp)
+    fsd   f7, 43*SIZE_REG(sp)
+    fsd   f8, 44*SIZE_REG(sp)
+    fsd   f9, 45*SIZE_REG(sp)
+    fsd   f10, 46*SIZE_REG(sp)
+    fsd   f11, 47*SIZE_REG(sp)
+    fsd   f12, 48*SIZE_REG(sp)
+    fsd   f13, 49*SIZE_REG(sp)
+    fsd   f14, 50*SIZE_REG(sp)
+    fsd   f15, 51*SIZE_REG(sp)
+    fsd   f16, 52*SIZE_REG(sp)
+    fsd   f17, 53*SIZE_REG(sp)
+    fsd   f18, 54*SIZE_REG(sp)
+    fsd   f19, 55*SIZE_REG(sp)
+    fsd   f20, 56*SIZE_REG(sp)
+    fsd   f21, 57*SIZE_REG(sp)
+    fsd   f22, 58*SIZE_REG(sp)
+    fsd   f23, 59*SIZE_REG(sp)
+    fsd   f24, 60*SIZE_REG(sp)
+    fsd   f25, 61*SIZE_REG(sp)
+    fsd   f26, 62*SIZE_REG(sp)
+    fsd   f27, 63*SIZE_REG(sp)
+    fsd   f28, 64*SIZE_REG(sp)
+    fsd   f29, 65*SIZE_REG(sp)
+    fsd   f30, 66*SIZE_REG(sp)
+    fsd   f31, 67*SIZE_REG(sp)
+    csrr  t0, fcsr
+    STORE t0, 68*SIZE_REG(sp)
+
 .endm
 
 
-.macro restore_all 
+.macro restore_all
     LOAD s1, 32*SIZE_REG(sp)
     LOAD s2, 33*SIZE_REG(sp)
+    # 返回用户态前保证 FS 至少是 Initial，否则 fld 和用户 FP 指令都会非法
+    li   t0, 0x2000               # SSTATUS_FS_INITIAL
+    or   s1, s1, t0
     csrw sstatus, s1
     csrw sepc, s2
+
+    # ---- 恢复浮点现场 ----
+    fld   f0, 36*SIZE_REG(sp)
+    fld   f1, 37*SIZE_REG(sp)
+    fld   f2, 38*SIZE_REG(sp)
+    fld   f3, 39*SIZE_REG(sp)
+    fld   f4, 40*SIZE_REG(sp)
+    fld   f5, 41*SIZE_REG(sp)
+    fld   f6, 42*SIZE_REG(sp)
+    fld   f7, 43*SIZE_REG(sp)
+    fld   f8, 44*SIZE_REG(sp)
+    fld   f9, 45*SIZE_REG(sp)
+    fld   f10, 46*SIZE_REG(sp)
+    fld   f11, 47*SIZE_REG(sp)
+    fld   f12, 48*SIZE_REG(sp)
+    fld   f13, 49*SIZE_REG(sp)
+    fld   f14, 50*SIZE_REG(sp)
+    fld   f15, 51*SIZE_REG(sp)
+    fld   f16, 52*SIZE_REG(sp)
+    fld   f17, 53*SIZE_REG(sp)
+    fld   f18, 54*SIZE_REG(sp)
+    fld   f19, 55*SIZE_REG(sp)
+    fld   f20, 56*SIZE_REG(sp)
+    fld   f21, 57*SIZE_REG(sp)
+    fld   f22, 58*SIZE_REG(sp)
+    fld   f23, 59*SIZE_REG(sp)
+    fld   f24, 60*SIZE_REG(sp)
+    fld   f25, 61*SIZE_REG(sp)
+    fld   f26, 62*SIZE_REG(sp)
+    fld   f27, 63*SIZE_REG(sp)
+    fld   f28, 64*SIZE_REG(sp)
+    fld   f29, 65*SIZE_REG(sp)
+    fld   f30, 66*SIZE_REG(sp)
+    fld   f31, 67*SIZE_REG(sp)
+    LOAD  t0, 68*SIZE_REG(sp)
+    csrw  fcsr, t0
 
 
 	# restore registers
