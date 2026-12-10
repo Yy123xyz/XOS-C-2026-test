@@ -13,7 +13,10 @@ void la_tlb_refill_c(void)
     unsigned long long pair = badv & ~0x1fffULL;
     unsigned long long pe, po;
 
-    if (badv < 0x0f000000UL) {
+    if (badv < 0x0f000000UL ||
+        (badv >= 0x18000000UL && badv < 0x19000000UL) ||
+        (badv >= 0x20000000UL && badv < 0x28000000UL) ||
+        (badv >= 0x40000000UL && badv < 0x80000000UL)) {
         /*
          * 低 240MB 是内核的物理内存区（内核镜像、页表、用户页）：
          * 内核 trap 在 PG 模式下访问物理地址时，直接恒等映射成 PLV0。

@@ -1,4 +1,7 @@
 #include "la.h"
+#include "virtio_pci.h"
+
+static unsigned char secbuf[512];
 
 
 
@@ -37,6 +40,17 @@ void la_main(void)
 
     /* 验证异常入口：ecall 应该被 trap 打印并跳过 */
     __asm__ volatile("li.w $a7, 0x1234\n\tsyscall 0");
+
+    /* 块设备自测：读 ext4 超级块（magic 在 0x438） */
+    if (virtio_blk_init() == 0 && virtio_blk_read(2, secbuf, 1) == 0) {
+        unsigned int magic = secbuf[0x38] | (secbuf[0x39] << 8);
+
+        uart_puts("[blk] superblock magic=");
+        uart_puthex(magic);
+        uart_puts(magic == 0xef53 ? " (ext4 ok)\n" : " (bad)\n");
+    } else {
+        uart_puts("[blk] read failed\n");
+    }
 
     /* 先把定时器停掉，隔离用户态问题 */
     csr_write(CSR_ECFG, 0);

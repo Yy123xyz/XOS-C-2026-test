@@ -88,7 +88,7 @@ make -C la-dev clean && make -C la-dev BASE=0x9000000000200000
 1. hello + UART ✅
 2. EENTRY + 时钟中断 + 异常入口 ✅
 3. 物理内存、页表、用户 ELF ✅（静态 ELF + write/exit，含软件 TLB refill）
-4. virtio-pci 块设备 + ext4 只读
+4. virtio-pci 块设备 ✅（已能读 ext4 超级块）；ext4 文件读取待做
 5. fork/exec/信号/wait4
 6. 改名 `la/` 接入顶层 Makefile，跟着评测迭代
 
@@ -128,3 +128,25 @@ make -C la-dev clean && make -C la-dev BASE=0x9000000000200000
 - **内存布局**：QEMU 把 boot_info 放 0-1MB、FDT 放 1-2MB，
   内核从 0x200000 开始；固定数据区 0x218000-0x230000；
   boot 栈 0x240000；内嵌用户 ELF 0x300000；PMM 从 0x400000。
+
+
+## 里程碑 4（进行中）：virtio-blk-pci
+
+已完成：
+- PCIe ECAM 0x20000000 扫描、BAR 分配（64 位 BAR 低/高半分开处理）、
+  使能 memory space + bus master；
+- 解析 virtio modern PCI capabilities（common/notify/ISR/device），
+  协商 VIRTIO_F_VERSION_1；
+- queue 0（256 项）desc/avail/used + 请求/数据/状态页；
+- `virtio_blk_read(sector, buf, count)`：读请求成功，
+  从磁盘读到 ext4 超级块 magic 0xef53。
+
+踩坑：
+- 读数据描述符必须带 `VIRTQ_DESC_F_WRITE`，否则 QEMU 完成请求但
+  不写数据（status=0、used 前进、数据全 0）。
+- CAP 里 name/offset 是**非对齐的 32 位小端字段**，拼高位时要用
+  `hi << (32 - 8*sh)`，不是 `hi << (32 - sh)`。
+- 64 位 BAR 的基址要记在低半部分的索引上。
+
+下一步：把 RV 的 ext4.c（读只读）接上 `virtio_blk_read`，再做
+fs 路径/exec，最后 port process/scheduler/fork。
