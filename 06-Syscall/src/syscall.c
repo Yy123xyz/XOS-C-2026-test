@@ -9,6 +9,7 @@
 #include "vm.h"
 #include "riscv.h"
 #include "string.h"
+#include "pmm.h"
 
 /*
  * 系统调用实现。
@@ -102,6 +103,103 @@ static int64 syscall_statfs(struct statfs_k *st)
     st->f_ffree = 2048;
     st->f_namelen = 255;
     st->f_frsize = 4096;
+    return 0;
+}
+
+/* ---------------- SysV 共享内存（iozone -t 4 需要） ---------------- */
+
+struct shm_seg_k {
+    int used;
+    int key;
+    int npages;
+    uint64 pa;
+    int natt;
+    int rmid;
+};
+
+static struct shm_seg_k shm_segs[SHM_MAX_SEGS];
+
+/* 194: shmget(key, size, flags) */
+static int64 syscall_shmget(int key, uint64 size, int flags)
+{
+    int idx, npages;
+    uint64 pa;
+
+    (void)flags;
+    if (size == 0 || size > SHM_SEG_SIZE)
+        return -EINVAL;
+    npages = (int)((size + 4095) / 4096);
+
+    /* 非 IPC_PRIVATE 的 key：已有段直接复用 */
+    if (key != 0) {
+        for (int i = 0; i < SHM_MAX_SEGS; i++)
+            if (shm_segs[i].used && shm_segs[i].key == key)
+                return i;
+    }
+    for (idx = 0; idx < SHM_MAX_SEGS; idx++)
+        if (!shm_segs[idx].used)
+            break;
+    if (idx == SHM_MAX_SEGS)
+        return -ENOSPC;
+
+    pa = pm_alloc_pages(npages);
+    if (!pa)
+        return -ENOMEM;
+    shm_segs[idx].used = 1;
+    shm_segs[idx].key = key;
+    shm_segs[idx].npages = npages;
+    shm_segs[idx].pa = pa;
+    shm_segs[idx].natt = 0;
+    shm_segs[idx].rmid = 0;
+    return idx;
+}
+
+/* 196: shmat(shmid, addr, flags) —— 映射到固定的 SHM 用户地址区 */
+static int64 syscall_shmat(int id, uint64 addr, int flags)
+{
+    uint64 va;
+    int i;
+
+    (void)addr;
+    (void)flags;
+    if (id < 0 || id >= SHM_MAX_SEGS || !shm_segs[id].used)
+        return -1;
+
+    va = SHM_VA_BASE + (uint64)id * SHM_SEG_SIZE;
+    for (i = 0; i < shm_segs[id].npages; i++) {
+        if (vm_map_page(va + (uint64)i * 4096,
+                        shm_segs[id].pa + (uint64)i * 4096,
+                        PTE_U | PTE_R | PTE_W | PTE_A | PTE_D) != 0)
+            return -1;
+    }
+    shm_segs[id].natt++;
+    return (int64)va;
+}
+
+/* 195: shmctl —— iozone 只调 IPC_RMID；段页等进程退出后自然闲置 */
+static int64 syscall_shmctl(int id, int cmd, void *buf)
+{
+    (void)buf;
+    if (id < 0 || id >= SHM_MAX_SEGS || !shm_segs[id].used)
+        return -EINVAL;
+    if (cmd == 0)          /* IPC_RMID */
+        shm_segs[id].rmid = 1;
+    return 0;
+}
+
+/* 197: shmdt */
+static int64 syscall_shmdt(uint64 addr)
+{
+    int id = (int)((addr - SHM_VA_BASE) / SHM_SEG_SIZE);
+
+    if (addr < SHM_VA_BASE || addr >= SHM_VA_BASE + SHM_VA_SIZE)
+        return -EINVAL;
+    if (!shm_segs[id].used)
+        return -EINVAL;
+    for (int i = 0; i < shm_segs[id].npages; i++)
+        vm_unmap_page(addr + (uint64)i * 4096);
+    if (shm_segs[id].natt > 0)
+        shm_segs[id].natt--;
     return 0;
 }
 
@@ -416,6 +514,81 @@ static int64 syscall_nanosleep(int64 sec, int64 nsec, int absolute)
     return 0;
 }
 
+/*
+ * 72: pselect6。glibc 的 select() 在 riscv64 上落到这里。
+ * 需要真正轮询 pipe fd：lmbench 的 benchmp 用 select 等子进程
+ * 通过管道报结果。nfds==0 时当 sleep 用（iozone）。
+ */
+static int64 syscall_pselect6(int nfds, uint64 rfds, uint64 wfds,
+                              uint64 efds, const struct timespec_k *ts,
+                              uint64 sig)
+{
+    uint64 rbits[16], wbits[16];
+    int words, i, fd;
+    uint64 deadline = 0;
+    int has_tmo = 0;
+
+    (void)sig;
+    (void)efds;
+    if (nfds < 0)
+        return -EINVAL;
+    if (nfds > 1024)
+        nfds = 1024;
+    words = (nfds + 63) / 64;
+    for (i = 0; i < 16; i++) {
+        rbits[i] = (rfds && i < words) ? ((uint64 *)rfds)[i] : 0;
+        wbits[i] = (wfds && i < words) ? ((uint64 *)wfds)[i] : 0;
+    }
+
+    if (ts) {
+        if (ts->tv_sec < 0 || ts->tv_nsec < 0 ||
+            ts->tv_nsec >= 1000000000)
+            return -EINVAL;
+        deadline = r_time() + (uint64)ts->tv_sec * TIMEBASE_HZ +
+                   (uint64)ts->tv_nsec /
+                       (1000000000ULL / TIMEBASE_HZ);
+        has_tmo = 1;
+    }
+
+    for (;;) {
+        int ready = 0;
+        uint64 rready[16] = {0}, wready[16] = {0};
+
+        for (fd = 0; fd < nfds; fd++) {
+            int bit = fd & 63;
+            int word = fd >> 6;
+
+            if ((rbits[word] >> bit) & 1) {
+                if (fs_fd_readable(fd)) {
+                    rready[word] |= 1ULL << bit;
+                    ready++;
+                }
+            }
+            if ((wbits[word] >> bit) & 1) {
+                /* 没有真正的写阻塞；管道/文件都当作可写 */
+                wready[word] |= 1ULL << bit;
+                ready++;
+            }
+            /* exceptfds 近似为永不就绪 */
+        }
+
+        if (ready > 0 || (has_tmo && r_time() >= deadline)) {
+            for (i = 0; i < words; i++) {
+                if (rfds)
+                    ((uint64 *)rfds)[i] = rready[i];
+                if (wfds)
+                    ((uint64 *)wfds)[i] = wready[i];
+            }
+            return ready;
+        }
+        if (signal_pending())
+            return -EINTR;
+        if (!has_tmo && nfds == 0)
+            return 0;
+        yield();
+    }
+}
+
 /* 秒 -> struct rtc_time（busybox hwclock 用） */
 static void fill_rtc_time(uint64 sec, int *tm)
 {
@@ -712,7 +885,17 @@ static int64 syscall_execve(const char *upath, char **uargv,
             if (*q == '/')
                 base = q + 1;
 
-        if (base[0] && fs_mem_exists(path)) {
+        /*
+         * PATH 搜索会 exec "/bin/cp" 这类路径；磁盘上没有，
+         * 内存 FS 也只放了几个占位。凡是标准 bin 目录里的名字都
+         * 交给测试根下的 busybox，由 argv[0] 选 applet。
+         * （lmbench 脚本用裸 cp/mkdir/rm，不这样会 ENOENT。）
+         */
+        if (base[0] && (fs_mem_exists(path) ||
+                        strncmp(path, "/bin/", 5) == 0 ||
+                        strncmp(path, "/sbin/", 6) == 0 ||
+                        strncmp(path, "/usr/bin/", 9) == 0 ||
+                        strncmp(path, "/usr/sbin/", 10) == 0)) {
             /* 调用者没给 argv 时，至少让 argv[0] 成为 applet 名 */
             char bbpath[EXEC_ARG_LEN];
 
@@ -1190,6 +1373,12 @@ void syscall(void)
         ret = fs_read_at((int)a0, (uint64)a3, (void *)a1, (uint32)a2);
         break;
 
+    /* 68：pwrite64(fd, buf, count, offset) */
+    case SYSCALL_pwrite64:
+        ret = fs_write_at((int)a0, (uint64)a3, (const void *)a1,
+                          (uint32)a2);
+        break;
+
     /* 71：sendfile(out_fd, in_fd, offset, count) */
     case SYSCALL_sendfile:
         ret = syscall_sendfile((int)a0, (int)a1, (int64 *)a2, (uint64)a3);
@@ -1199,6 +1388,14 @@ void syscall(void)
     case SYSCALL_ppoll:
         ret = syscall_ppoll((struct pollfd_k *)a0, (uint64)a1,
                             (void *)a2, (void *)a3);
+        break;
+
+    /* 72：pselect6（glibc select 的后端；iozone 当 sleep 用） */
+    case SYSCALL_pselect6:
+        ret = syscall_pselect6((int)a0, (uint64)a1, (uint64)a2,
+                               (uint64)a3,
+                               (const struct timespec_k *)a4,
+                               (uint64)a5);
         break;
 
     /* 48/439：faccessat / faccessat2 */
@@ -1425,6 +1622,26 @@ void syscall(void)
         ret = 0;
         break;
 
+    /*
+     * 调度参数：单核、单策略的内核，全部按 SCHED_OTHER 处理。
+     * cyclictest 启动时会先 get 再 set，缺了就直接 “unable to
+     * get scheduler parameters” 退出。
+     */
+    case SYSCALL_sched_getscheduler:
+        ret = 0;                     /* SCHED_OTHER */
+        break;
+
+    case SYSCALL_sched_getparam:
+        if (a1)
+            *(int *)a1 = 0;          /* struct sched_param { int priority } */
+        ret = 0;
+        break;
+
+    case SYSCALL_sched_setscheduler:
+    case SYSCALL_sched_setparam:
+        ret = 0;
+        break;
+
     case SYSCALL_sched_setaffinity:
         ret = 0;
         break;
@@ -1465,6 +1682,34 @@ void syscall(void)
     /* 179：sysinfo */
     case SYSCALL_sysinfo:
         ret = syscall_sysinfo((struct sysinfo_k *)a0);
+        break;
+
+    /*
+     * NUMA 策略：单 NUMA 节点，按默认策略返回成功即可。
+     * libnuma/cyclictest 启动时会 get_mempolicy 探测。
+     */
+    case SYSCALL_get_mempolicy:
+        if (a0)
+            *(int *)a0 = 0;          /* MPOL_DEFAULT */
+        ret = 0;
+        break;
+    case SYSCALL_set_mempolicy:
+    case SYSCALL_mbind:
+        ret = 0;
+        break;
+
+    /* 194/195/196/197：SysV 共享内存（iozone -t 4） */
+    case SYSCALL_shmget:
+        ret = syscall_shmget((int)a0, (uint64)a1, (int)a2);
+        break;
+    case SYSCALL_shmctl:
+        ret = syscall_shmctl((int)a0, (int)a1, (void *)a2);
+        break;
+    case SYSCALL_shmat:
+        ret = syscall_shmat((int)a0, (uint64)a1, (int)a2);
+        break;
+    case SYSCALL_shmdt:
+        ret = syscall_shmdt((uint64)a0);
         break;
 
     /* 116：syslog —— dmesg 读内核日志，返回一段固定文本 */

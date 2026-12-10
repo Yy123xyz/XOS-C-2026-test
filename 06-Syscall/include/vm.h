@@ -20,6 +20,18 @@ void vm_init(void);
 
 /* 把 va 映射到 pa，flags 用 PTE_R/W/X/U 等；成功 0，失败 -1。
  * 目标页表：优先 vm_set_load_root 指定的根，其次当前进程的根。 */
+/*
+ * SysV 共享内存固定映射区。注意 0x10000000 是 virtio-mmio 的
+ * 2MB 大页映射，不能占用；0x0c000000-0x0e000000 在 ld.so 之后、
+ * brk(0x20000000) 之前，是空的。
+ * fork 时该区间的 PTE 不复制物理页，父子共享同一块内存，
+ * iozone -t 4 依赖这个语义。
+ */
+#define SHM_VA_BASE    0x0c000000UL
+#define SHM_MAX_SEGS   32
+#define SHM_SEG_SIZE   0x00100000UL       /* 每段最多 1MB */
+#define SHM_VA_SIZE    (SHM_MAX_SEGS * SHM_SEG_SIZE)
+
 int vm_map_page(uint64 va, uint64 pa, uint64 flags);
 
 /* 解除 va 的映射；成功 0，未映射 -1 */

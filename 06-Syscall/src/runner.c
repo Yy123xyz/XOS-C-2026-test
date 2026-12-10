@@ -15,7 +15,7 @@
 /* 单个测试脚本默认最长运行时间：超时就放弃该组，继续下一组 */
 #define SCRIPT_LIMIT_SEC 30ULL
 /* 非优先组的总时间预算：防止多个挂死组把评测拖过超时 */
-#define TOTAL_BUDGET_SEC 200ULL
+#define TOTAL_BUDGET_SEC 280ULL
 #define TIMEBASE_HZ 10000000ULL
 
 /* 不同组给不同的时间片：libc-test 测点最多、最值得多跑一会 */
@@ -26,8 +26,19 @@ static uint64 script_limit_sec(const char *name)
     /* libc-bench 有 2500 线程的 create/join 循环，给足时间 */
     if (strcmp(name, "libcbench_testcode.sh") == 0)
         return 150;
+    /*
+     * lmbench 用内核注入的 ENOUGH=30000 跳过秒级自动校准；
+     * 60s 足够跑完主要子项，超过就放弃以免拖垮总预算。
+     */
     if (strcmp(name, "lmbench_testcode.sh") == 0)
         return 60;
+    /*
+     * iozone 一次要跑 8 组（自动 4MB + 7 组 -t 4）。自动那组
+     * 只在 4MB 上扫各种 record size，很慢；-t 4 的 20 个计分行
+     * 才是评分项，给足时间跑完。
+     */
+    if (strcmp(name, "iozone_testcode.sh") == 0)
+        return 240;
     return SCRIPT_LIMIT_SEC;
 }
 

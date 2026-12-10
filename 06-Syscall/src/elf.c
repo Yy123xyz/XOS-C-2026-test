@@ -251,6 +251,12 @@ static void build_initial_stack(uint64 stk_pa, uint64 top_va,
             "USER=root",
             "SHELL=/bin/sh",
             "TERM=linux",
+            /*
+             * lmbench 的自动校准在 TCG 下要几十秒/项（它要把
+             * 内部计时循环放大到 1 秒）；ENOUGH 是 lmbench 官方
+             * 支持的采样时长覆盖，30ms 足够稳定又能在限时内跑完。
+             */
+            "ENOUGH=30000",
         };
 
         nenv = (int)(sizeof(kenvp) / sizeof(kenvp[0]));

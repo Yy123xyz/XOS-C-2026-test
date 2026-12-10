@@ -45,6 +45,7 @@
 #define SYSCALL_pread64     67
 #define SYSCALL_pwrite64    68
 #define SYSCALL_sendfile    71
+#define SYSCALL_pselect6    72
 #define SYSCALL_ppoll       73
 #define SYSCALL_readlinkat  78
 #define SYSCALL_newfstatat  79
@@ -60,6 +61,10 @@
 #define SYSCALL_setitimer   103
 #define SYSCALL_clock_getres 114
 #define SYSCALL_syslog      116
+#define SYSCALL_sched_setparam 118
+#define SYSCALL_sched_setscheduler 119
+#define SYSCALL_sched_getscheduler 120
+#define SYSCALL_sched_getparam 121
 #define SYSCALL_sched_setaffinity 122
 #define SYSCALL_sched_getaffinity 123
 #define SYSCALL_sched_get_priority_max 125
@@ -86,6 +91,13 @@
 #define SYSCALL_prctl       167
 #define SYSCALL_getcpu      168
 #define SYSCALL_sysinfo     179
+#define SYSCALL_mbind       235
+#define SYSCALL_get_mempolicy 236
+#define SYSCALL_set_mempolicy 237
+#define SYSCALL_shmget      194
+#define SYSCALL_shmctl      195
+#define SYSCALL_shmat       196
+#define SYSCALL_shmdt       197
 
 /* libc 启动/运行时常见调用 */
 #define SYSCALL_set_tid_address 96

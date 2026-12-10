@@ -11,7 +11,7 @@
 
 #define FS_MAX_NODES   256         /* 最多多少个文件/目录（槽位可复用） */
 #define FS_NAME_MAX    32          /* 文件名最大长度 */
-#define FS_FILE_MAX    16384       /* 单个文件最大字节数（lmbench 会写 10KB） */
+#define FS_FILE_MAX    (8 * 1024 * 1024)  /* 单文件上限；iozone 要写 4MB */
 #define FS_MAX_FDS     64          /* 每个进程最多打开多少个文件（rlimit 可下调） */
 #define FS_PATH_MAX    128
 
@@ -144,6 +144,8 @@ int fs_fd_file_size(int fd, uint64 *size);   /* 任意普通文件（内存/EXT4
 int fs_mem_exists(const char *path);         /* 内存 FS 中是否存在（exec 的 applet 回退） */
 int fs_fd_readable(int fd);                  /* ppoll/read 用：是否可读 */
 int fs_read_at(int fd, uint64 off, void *buf, uint32 len);
+/* 按绝对偏移写入，不改变 fd 的读写位置（pwrite64；iozone 需要） */
+int fs_write_at(int fd, uint64 off, const void *buf, uint32 len);
 
 /* faccessat：检查路径是否存在；成功 0，失败 -ENOENT */
 int fs_faccessat(int dirfd, const char *path, int mode);

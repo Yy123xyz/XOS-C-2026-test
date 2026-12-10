@@ -18,7 +18,12 @@
 /*
  * 用户物理页池：位图分配，支持 fork 复制和进程退出回收。
  */
-#define USER_POOL_SIZE (128 * 1024 * 1024)
+/*
+ * 用户页池。iozone -t 4 的父进程会有 ~40MB 用户页（glibc malloc
+ * 区 + 每进程缓冲），fork 4 份需要 >160MB；128MB 会在第一次
+ * fork 就打满。平台 -m 1G，留出内核堆和页表后 320MB 足够。
+ */
+#define USER_POOL_SIZE (320 * 1024 * 1024)
 #define USER_POOL_PAGES (USER_POOL_SIZE / 4096)
 
 static uint64 boot_root[512] __attribute__((aligned(4096)));
@@ -442,8 +447,20 @@ int vm_copy_user(uint64 *dst, uint64 *src)
                     continue;
 
                 if (le & PTE_U) {
-                    uint64 old_pa = pte_pa(le);
-                    uint64 new_pa = vm_alloc_user_page();
+                    uint64 va = ((uint64)i << 21) | ((uint64)j << 12);
+                    uint64 old_pa;
+                    uint64 new_pa;
+
+                    /*
+                     * SysV shm 区间：父子进程共享同一物理页
+                     * （iozone -t 4 用共享内存传递子进程 pid）。
+                     */
+                    if (va >= SHM_VA_BASE && va < SHM_VA_BASE + SHM_VA_SIZE) {
+                        dl0[j] = le;
+                        continue;
+                    }
+                    old_pa = pte_pa(le);
+                    new_pa = vm_alloc_user_page();
 
                     if (!new_pa)
                         return -1;

@@ -4,6 +4,7 @@
 #include "print.h"
 #include "process.h"
 #include "string.h"
+#include "pmm.h"
 
 /*
  * 节点：目录或文件。
@@ -21,7 +22,12 @@ typedef struct {
     int64 atime_nsec;
     int64 mtime_sec;
     int64 mtime_nsec;
-    unsigned char data[FS_FILE_MAX];
+    /*
+     * 文件内容按需从内核页堆分配（不再固定 16KB）。
+     * iozone 要写 4MB 文件，固定数组会把 256 个节点撑成 1GB BSS。
+     */
+    unsigned char *data;
+    int cap;                 /* 已分配字节数，按 4KB 对齐 */
 } fs_node;
 
 #define FS_MAX_PIPES 8
@@ -127,6 +133,59 @@ static void str_copy(char *dst, const char *src, int max)
     dst[i] = 0;
 }
 
+#define FS_DATA_PAGE 4096
+
+static void fs_node_free_data(fs_node *n)
+{
+    if (n->data) {
+        pm_free_pages((uint64)(uintptr)n->data, n->cap / FS_DATA_PAGE);
+        n->data = 0;
+        n->cap = 0;
+    }
+}
+
+/* 保证节点至少能容纳 need 字节，必要时扩容并复制旧内容 */
+static int fs_node_reserve(fs_node *n, int need)
+{
+    int cap, npages, old_cap;
+    unsigned char *nd;
+
+    if (need <= n->cap)
+        return 0;
+    if (need < 0 || need > FS_FILE_MAX)
+        return -ENOSPC;
+
+    /* 按 2 倍扩容，减少反复分配；失败再退回按需大小 */
+    cap = n->cap ? n->cap : FS_DATA_PAGE;
+    while (cap < need)
+        cap *= 2;
+    if (cap > FS_FILE_MAX)
+        cap = FS_FILE_MAX;
+    cap = (cap + FS_DATA_PAGE - 1) & ~(FS_DATA_PAGE - 1);
+    npages = cap / FS_DATA_PAGE;
+    nd = (unsigned char *)(uintptr)pm_alloc_pages(npages);
+    if (!nd) {
+        cap = (need + FS_DATA_PAGE - 1) & ~(FS_DATA_PAGE - 1);
+        npages = cap / FS_DATA_PAGE;
+        nd = (unsigned char *)(uintptr)pm_alloc_pages(npages);
+        if (!nd)
+            return -ENOSPC;
+    }
+
+    if (n->data) {
+        int cpy = n->size;
+
+        if (cpy > cap)
+            cpy = cap;
+        memcpy(nd, n->data, (uint64)cpy);
+        old_cap = n->cap;
+        pm_free_pages((uint64)(uintptr)n->data, old_cap / FS_DATA_PAGE);
+    }
+    n->data = nd;
+    n->cap = cap;
+    return 0;
+}
+
 static int fs_alloc_node(void)
 {
     /* unlink 只清 used，这里优先复用空槽位，避免临时文件耗尽节点表 */
@@ -145,9 +204,15 @@ static int fs_create_node(int parent, const char *name, int type)
     if (idx < 0)
         return -1;
 
+    /* 复用槽位时先归还上一个文件的数据页 */
+    if (nodes[idx].data)
+        fs_node_free_data(&nodes[idx]);
+
     nodes[idx].used = 1;
     nodes[idx].type = type;
     nodes[idx].parent = parent;
+    nodes[idx].data = 0;
+    nodes[idx].cap = 0;
     nodes[idx].size = 0;
     nodes[idx].atime_sec = 0;
     nodes[idx].atime_nsec = 0;
@@ -173,6 +238,8 @@ static void fs_set_file_data(int node, const char *text)
     int n = str_len(text);
     if (n > FS_FILE_MAX)
         n = FS_FILE_MAX;
+    if (fs_node_reserve(&nodes[node], n) != 0)
+        n = 0;
     for (int i = 0; i < n; i++)
         nodes[node].data[i] = (unsigned char)text[i];
     nodes[node].size = n;
@@ -993,24 +1060,59 @@ int fs_write(int fd, const void *buf, int count)
     if (fdt()[fd].flags & O_APPEND)
         fdt()[fd].offset = node->size;
 
-    n = count;
-    if (fdt()[fd].offset + n > FS_FILE_MAX)
-        n = FS_FILE_MAX - fdt()[fd].offset;
-    if (n < 0)
-        return -ENOSPC;
-    /*
-     * 文件已写满时必须返回错误而不是 0：stdio 的缓冲写看到 0 会
-     * 认为“没写进去”而反复重试，libc-bench 的 5M putc 会卡死。
-     */
-    if (n == 0 && count > 0)
-        return -ENOSPC;
+    {
+        int64 off = fdt()[fd].offset;
 
-    for (int i = 0; i < n; i++)
-        node->data[fdt()[fd].offset + i] = ((const unsigned char *)buf)[i];
+        if (off < 0)
+            return -EINVAL;
+        n = count;
+        if (off + n > FS_FILE_MAX)
+            n = (int)(FS_FILE_MAX - off);
+        if (n < 0)
+            return -ENOSPC;
+        /*
+         * 文件已写满时必须返回错误而不是 0：stdio 的缓冲写看到 0 会
+         * 认为“没写进去”而反复重试，libc-bench 的 5M putc 会卡死。
+         */
+        if (n == 0 && count > 0)
+            return -ENOSPC;
 
-    fdt()[fd].offset += n;
-    if (fdt()[fd].offset > node->size)
-        node->size = fdt()[fd].offset;
+        if (fs_node_reserve(node, (int)(off + n)) != 0)
+            return -ENOSPC;
+        /* lseek 越过文件尾再写：中间的空洞必须是 0 */
+        if (off > node->size)
+            memset(node->data + node->size, 0,
+                   (uint64)(off - node->size));
+
+        for (int i = 0; i < n; i++)
+            node->data[off + i] = ((const unsigned char *)buf)[i];
+
+        fdt()[fd].offset = off + n;
+        if (fdt()[fd].offset > node->size)
+            node->size = (int)fdt()[fd].offset;
+    }
+    return n;
+}
+
+/* pwrite64：按绝对偏移写，保存/恢复 fd 的当前位置，且不受 O_APPEND 影响 */
+int fs_write_at(int fd, uint64 off, const void *buf, uint32 len)
+{
+    int64 saved;
+    int saved_flags;
+    int n;
+
+    if (fd < 0 || fd >= FS_MAX_FDS || !fdt()[fd].used || buf == 0)
+        return -EBADF;
+    if (fdt()[fd].kind != FD_KIND_NODE)
+        return -ESPIPE;
+
+    saved = fdt()[fd].offset;
+    saved_flags = fdt()[fd].flags;
+    fdt()[fd].offset = (int64)off;
+    fdt()[fd].flags &= ~O_APPEND;
+    n = fs_write(fd, buf, (int)len);
+    fdt()[fd].flags = saved_flags;
+    fdt()[fd].offset = saved;
     return n;
 }
 
@@ -1432,6 +1534,7 @@ int fs_unlinkat(int dirfd, const char *path, int flags)
         return -ENOTDIR;
     }
 
+    fs_node_free_data(&nodes[node]);
     nodes[node].used = 0;
     return 0;
 }
@@ -1493,6 +1596,7 @@ int fs_renameat(int olddirfd, const char *oldpath, int newdirfd,
     if (existing >= 0) {
         if (nodes[existing].type == FS_DIR)
             return -EACCES;
+        fs_node_free_data(&nodes[existing]);
         nodes[existing].used = 0;
     }
 
@@ -1539,10 +1643,10 @@ int fs_ftruncate(int fd, int64 length)
         return -EISDIR;
     if (length < 0 || length > FS_FILE_MAX)
         return -EINVAL;
-    if (length > node->size) {
-        for (int i = node->size; i < (int)length; i++)
-            node->data[i] = 0;
-    }
+    if (length > 0 && fs_node_reserve(node, (int)length) != 0)
+        return -ENOSPC;
+    if (length > node->size)
+        memset(node->data + node->size, 0, (uint64)(length - node->size));
     node->size = (int)length;
     return 0;
 }
