@@ -89,7 +89,7 @@ make -C la-dev clean && make -C la-dev BASE=0x9000000000200000
 2. EENTRY + 时钟中断 + 异常入口 ✅
 3. 物理内存、页表、用户 ELF ✅（静态 ELF + write/exit，含软件 TLB refill）
 4. virtio-blk-pci + ext4 只读 + 从磁盘 exec ELF ✅
-5. fork/exec/信号/wait4
+5. 进程/调度/fork/exec/wait ✅（信号待做）
 6. 改名 `la/` 接入顶层 Makefile，跟着评测迭代
 
 ## 已知待确认
@@ -162,3 +162,24 @@ fs 路径/exec，最后 port process/scheduler/fork。
   "hello from LA user mode"。
 - 内核 `.bss` 现在到 ~0x20c900，固定数据区仍在 0x218000 以上，
   不冲突。
+
+
+## 里程碑 5（第一版）：进程、调度、fork/exec/wait
+
+- 每进程 trapframe 放在固定区 0x218000 + i*0x200；CSR.SAVE1 指向
+  当前 tf，trap 入口用 SAVE2 交换、退出以 SAVE1 为准恢复
+  （调度器切换进程就是改 SAVE1/PGDL 并 invtlb）。
+- 处理 trap 时把 CRMD 切到 DA（DA=1,PG=0），内核不再消耗 TLB；
+  返回时按保存的 PRMD.PPLV 恢复：用户 PG=1/DA=0，内核 DA=1/PG=0。
+- fork：遍历 3 级页表复制 PLV=3 的用户页；子进程 ERA+=4、a0=0。
+- exec：从 ext4 按页加载新镜像，重写 tf（ERA/PRMD=0x17/SP）。
+- wait：无可回收子进程时置 BLOCKED；子进程 exit 时直接填父进程
+  tf 的 a0/status 并唤醒（父进程从 ecall 后继续）。
+- 关键坑：
+  - 普通 ertn 只恢复 PLV/IE，DA/PG 要自己按 PPLV 设；
+  - PRMD 不保存 DA/PG（QEMU 只存 PLV/IE）；
+  - proc_exit 调度后不能 idle，必须返回让 trap.S 用新 tf ertn；
+  - trap.S 必须先按 SAVE1 选 tf，再写 ERA/PRMD，否则会回到旧进程。
+
+串口实测：ptest fork 后子进程 exec /bin/hello 并退出，
+父进程 wait4 返回后继续打印。

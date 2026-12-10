@@ -8,14 +8,15 @@ LD  = $(TOOLPREFIX)ld
 OBJCOPY = $(TOOLPREFIX)objcopy
 
 BUILDDIR = out
-C_SRCS  = src/main.c src/trap.c src/pmm.c src/vm.c src/virtio_pci.c src/ext4.c src/string.c
+C_SRCS  = src/main.c src/trap.c src/pmm.c src/vm.c src/virtio_pci.c src/ext4.c src/string.c src/proc.c
 AS_SRCS = boot.S trap.S
 OBJS = $(addprefix $(BUILDDIR)/, $(addsuffix .o, $(basename $(C_SRCS) $(AS_SRCS))))
+USER_ELFS = user/hello user/ptest
 USER_ELF = user/hello
 USER_OBJ = $(BUILDDIR)/userbin.o
 OBJS += $(USER_OBJ)
 
-$(USER_ELF): user/hello.c
+$(USER_ELFS): %: %.c
 	$(CC) -nostdlib -static -O1 -e _start -o $@ $<
 
 $(USER_OBJ): $(USER_ELF)
@@ -28,7 +29,7 @@ CFLAGS += -Wall -Werror -O -fno-omit-frame-pointer -ggdb
 CFLAGS += -ffreestanding -fno-builtin -fno-pic -nostdlib
 CFLAGS += -Iinclude -Wno-unused-variable
 
-all: $(BUILDDIR)/kernel.elf
+all: $(BUILDDIR)/kernel.elf $(USER_ELFS)
 
 $(BUILDDIR)/%.o: %.c
 	@mkdir -p $(@D)

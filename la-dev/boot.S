@@ -15,8 +15,15 @@ _start:
     li.d $t0, 0x218000
     li.d $t1, -1
     csrxchg $t0, $t1, 0x32
+    li.d $t0, 0x218000       /* csrxchg 会把 t0 换成旧值，必须重装 */
+    csrxchg $t0, $t1, 0x31
     li.d $t0, 0x21c000
     csrxchg $t0, $t1, 0x33
+
+    /* STLB 页大小 = 4K：tlbfill 走 2048 项的组相联 STLB，
+     * 而不是随机 MTLB（否则内核/用户页会互相踢） */
+    li.d $t0, 12
+    csrwr $t0, 0x1e
 
     /* EENTRY / TLBRENTRY 固定在链接脚本安排的 4K 对齐地址 */
     li.d $t0, 0x201000

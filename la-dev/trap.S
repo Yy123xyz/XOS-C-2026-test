@@ -11,7 +11,15 @@
     .align 12
     .globl _trap_entry
 _trap_entry:
-    csrwr $tp, 0x32
+    csrwr $tp, 0x32            /* tp = &tf (SAVE2), SAVE2 = 被打断的 tp */
+    st.d $t0, $tp, 96          /* 先保存原 t0，再用它记录 tp */
+    csrrd $t0, 0x32
+    st.d $t0, $tp, 16          /* tf[2] = 被打断的 tp */
+
+    /* 内核处理 trap 时切回 DA（DA=1,PG=0），不再依赖内核 TLB */
+    li.d $t0, 0x8
+    li.d $t1, 0x18
+    csrxchg $t0, $t1, 0x0
 
     st.d $ra, $tp, 8
     st.d $sp, $tp, 24
@@ -23,7 +31,6 @@ _trap_entry:
     st.d $a5, $tp, 72
     st.d $a6, $tp, 80
     st.d $a7, $tp, 88
-    st.d $t0, $tp, 96
     st.d $t1, $tp, 104
     st.d $t2, $tp, 112
     st.d $t3, $tp, 120
@@ -60,6 +67,10 @@ _trap_entry:
 
     bl la_trap_c
 
+    /* 调度器可能把我们切到别的进程：先以 SAVE1 选定要返回的 tf，
+     * 再从这个 tf 恢复 ERA/PRMD/GPR，否则 ertn 会回到旧进程。 */
+    csrrd $tp, 0x31
+
     ld.d $t0, $tp, 256
     csrwr $t0, 0x6            /* ERA */
     ld.d $t0, $tp, 264
@@ -94,9 +105,25 @@ _trap_entry:
     ld.d $s6, $tp, 232
     ld.d $s7, $tp, 240
     ld.d $s8, $tp, 248
-    ld.d $t0, $tp, 96
 
-    csrwr $tp, 0x32           /* 恢复进入前的 $tp */
+    /* 按保存的 PPLV 决定返回模式：用户 PG=1/DA=0，内核 DA=1/PG=0。
+     * （QEMU 的 PRMD 只保存 PLV/IE，不含 DA/PG。） */
+    ld.d $t0, $tp, 264
+    andi $t0, $t0, 0x3
+    bnez $t0, 1f
+    li.d $t0, 0x8
+    b 2f
+1:
+    li.d $t0, 0x10
+2:
+    li.d $t1, 0x18
+    csrxchg $t0, $t1, 0x0
+    ld.d $t0, $tp, 96
+    ld.d $t1, $tp, 104
+
+    csrwr $tp, 0x32           /* SAVE2 = &tf，tp = 旧的 SAVE2 */
+    csrrd $tp, 0x31           /* tp = &tf */
+    ld.d $tp, $tp, 16         /* tp = 该进程保存的用户 tp */
     ertn
 
 /*

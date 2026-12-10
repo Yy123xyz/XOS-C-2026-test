@@ -2,14 +2,24 @@
 
 static unsigned long long ticks;
 
-#define SYS_write       64
-#define SYS_exit        93
-#define SYS_exit_group  94
+#define SYS_write            64
+#define SYS_exit             93
+#define SYS_exit_group       94
+#define SYS_set_tid_address  96
+#define SYS_set_robust_list  99
+#define SYS_getpid           172
+#define SYS_getppid          173
+#define SYS_brk              214
+#define SYS_clone            220
+#define SYS_execve           221
+#define SYS_wait4            260
+#define CLONE_VM             0x100
+#define WAIT_BLOCK           0x7fff
 
 void la_tlb_refill_c(void)
 {
     unsigned long long badv = csr_read(CSR_TLBRBADV);
-    /* TLB 一项覆盖 8KB 的奇偶页对：LO0=偶页(bit12=0)，LO1=奇页 */
+    /* TLB 一项覆盖 8KB 奇偶页对：LO0=偶页(bit12=0)，LO1=奇页 */
     unsigned long long pair = badv & ~0x1fffULL;
     unsigned long long pe, po;
 
@@ -18,9 +28,8 @@ void la_tlb_refill_c(void)
         (badv >= 0x20000000UL && badv < 0x28000000UL) ||
         (badv >= 0x40000000UL && badv < 0x80000000UL)) {
         /*
-         * 低 240MB 是内核的物理内存区（内核镜像、页表、用户页）：
-         * 内核 trap 在 PG 模式下访问物理地址时，直接恒等映射成 PLV0。
-         * 用户地址都 >= 0x120000000，不会落进这个范围。
+         * 内核物理/PCI 地址恒等映射成 PLV0。用户地址都 >= 0x120000000
+         * （栈在 0x30000000），不会落进这些范围。
          */
         unsigned long long flags = PTE_V | PTE_D | PTE_MAT;
 
@@ -37,12 +46,12 @@ void la_tlb_refill_c(void)
     __asm__ volatile("tlbfill");
 }
 
-static void do_syscall(void)
+static void do_syscall(volatile uint64 *tf)
 {
-    unsigned long long nr = trap_ctx[11];
-    unsigned long long a0 = trap_ctx[4];
-    unsigned long long a1 = trap_ctx[5];
-    unsigned long long a2 = trap_ctx[6];
+    unsigned long long nr = tf[TF_A7];
+    unsigned long long a0 = tf[TF_A0];
+    unsigned long long a1 = tf[TF_A1];
+    unsigned long long a2 = tf[TF_A2];
     long ret;
 
     switch (nr) {
@@ -63,20 +72,64 @@ static void do_syscall(void)
     }
     case SYS_exit:
     case SYS_exit_group:
-        uart_puts("[user exited, halt]\n");
-        for (;;)
-            __asm__ volatile("idle 0");
-    default:
-        ret = -38;
+        proc_exit(tf, (int)a0);
+        return;
+    case SYS_getpid:
+        ret = proc_getpid();
+        break;
+    case SYS_getppid:
+        ret = proc_getppid();
+        break;
+    case SYS_set_tid_address:
+        ret = proc_getpid();
+        break;
+    case SYS_set_robust_list:
+        ret = 0;
+        break;
+    case SYS_brk:
+        ret = 0;
+        break;
+    case SYS_clone:
+        /* 线程（CLONE_VM）暂不支持；其余按 fork 处理 */
+        if (a0 & CLONE_VM) {
+            ret = -38;
+            break;
+        }
+        if (proc_fork(tf) == 0)
+            ret = (long)tf[TF_A0];
+        else
+            ret = -12;                 /* ENOMEM */
+        break;
+    case SYS_execve:
+        if (proc_exec(tf, a0) == 0)
+            return;                    /* tf 已整体重写，不再动 */
+        ret = -2;
+        break;
+    case SYS_wait4: {
+        int r = proc_wait(tf, (int)a0, a1);
+
+        if (r == WAIT_BLOCK) {
+            tf[TF_A0] = 0;
+            tf[TF_ERA] += 4;
+            proc_schedule();
+            return;
+        }
+        ret = r;
         break;
     }
-    trap_ctx[4] = (unsigned long long)ret;
-    trap_ctx[32] += 4;
+    default:
+        ret = -38;                     /* ENOSYS */
+        break;
+    }
+
+    tf[TF_A0] = (unsigned long long)ret;
+    tf[TF_ERA] += 4;
 }
 
 void la_trap_c(void)
 {
-    unsigned long long estat = trap_ctx[34];
+    volatile uint64 *tf = (volatile uint64 *)csr_read(CSR_SAVE1);
+    unsigned long long estat = tf[TF_ESTAT];
     unsigned int ecode = (unsigned int)((estat >> 16) & 0x3f);
 
     if (ecode == 0) {
@@ -85,33 +138,21 @@ void la_trap_c(void)
 
             __asm__ volatile("csrwr %0, 0x44" : "+r"(one));
             ticks++;
-            if ((ticks % 10) == 0) {
-                uart_puts("[tick] ");
-                uart_puthex(ticks / 10);
-                uart_puts("s\n");
-            }
         }
         return;
     }
 
     if (ecode == 0xb) {
-        do_syscall();
+        do_syscall(tf);
         return;
     }
 
     uart_puts("[exception] estat=");
     uart_puthex(estat);
     uart_puts(" era=");
-    uart_puthex(trap_ctx[32]);
+    uart_puthex(tf[TF_ERA]);
     uart_puts(" badv=");
-    uart_puthex(trap_ctx[35]);
-    uart_puts(" prmd=");
-    uart_puthex(trap_ctx[33]);
-    uart_puts(" sp=");
-    uart_puthex(trap_ctx[3]);
-    uart_puts(" ra=");
-    uart_puthex(trap_ctx[1]);
+    uart_puthex(tf[TF_BADV]);
     uart_puts("\n");
-    for (;;)
-        ;
+    proc_exit(tf, 139);
 }

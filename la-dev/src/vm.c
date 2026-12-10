@@ -158,11 +158,10 @@ static uint64 load_elf(uint64 root, const uint8 *img, uint64 size)
     return eh->entry;
 }
 
-static void la_launch(uint64 root, uint64 entry)
+void la_map_user_stack(uint64 root)
 {
     uint64 v;
 
-    /* 用户栈：4 页，可写不可执行 */
     for (v = USER_STACK_TOP - 4 * PAGE_SIZE; v < USER_STACK_TOP;
          v += PAGE_SIZE) {
         uint64 pa = pmm_alloc_page();
@@ -170,15 +169,109 @@ static void la_launch(uint64 root, uint64 entry)
         page_zero(pa);
         la_map_page(root, v, pa, 3, 0);
     }
+}
 
+void la_map_kernel_bits(uint64 root)
+{
+    /* UART 页：trap 在 PG 模式下要打印串口 */
+    la_map_page(root, 0x1fe00000, 0x1fe00000, 0, 0);
+}
+
+uint64 la_vm_copy_root(uint64 src_root)
+{
+    /* 只复制用户页（PLV=3），内核区由 refill 的恒等映射负责 */
+    uint64 dst = new_table();
+    uint64 i, j, k;
+    uint64 *s2 = (uint64 *)src_root;
+    uint64 *d2 = (uint64 *)dst;
+
+    for (i = 0; i < 512; i++) {
+        uint64 e2;
+
+        if (!(s2[i] & PTE_V))
+            continue;
+        e2 = s2[i];
+        {
+            uint64 t1 = new_table();
+            uint64 *s1 = (uint64 *)(e2 & ~(PAGE_SIZE - 1));
+            uint64 *d1 = (uint64 *)t1;
+
+            d2[i] = t1 | PTE_V;
+            for (j = 0; j < 512; j++) {
+                uint64 e1;
+
+                if (!(s1[j] & PTE_V))
+                    continue;
+                e1 = s1[j];
+                {
+                    uint64 t0 = new_table();
+                    uint64 *s0 = (uint64 *)(e1 & ~(PAGE_SIZE - 1));
+                    uint64 *d0 = (uint64 *)t0;
+
+                    d1[j] = t0 | PTE_V;
+                    for (k = 0; k < 512; k++) {
+                        uint64 pte;
+
+                        if (!(s0[k] & PTE_V))
+                            continue;
+                        pte = s0[k];
+                        if (((pte >> 2) & 3) != 3)
+                            continue;   /* 内核映射不复制 */
+                        {
+                            uint64 pa = pmm_alloc_page();
+                            unsigned char *sp =
+                                (unsigned char *)(pte & 0x0000fffffffff000ULL);
+                            unsigned char *dp = (unsigned char *)pa;
+                            uint64 b;
+
+                            for (b = 0; b < PAGE_SIZE; b++)
+                                dp[b] = sp[b];
+                            d0[k] = (pa & 0x0000fffffffff000ULL) |
+                                    (pte & 0xfff);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    la_map_kernel_bits(dst);
+    return dst;
+}
+
+void la_put_user(uint64 uva, uint64 val, int len)
+{
+    int i;
+
+    for (i = 0; i < len; i++) {
+        uint64 pa = la_va_to_pa(uva + i);
+
+        if (pa)
+            *(unsigned char *)pa = (unsigned char)(val >> (8 * i));
+    }
+}
+
+uint64 la_get_user(uint64 uva, int len)
+{
+    uint64 v = 0;
+    int i;
+
+    for (i = 0; i < len; i++) {
+        uint64 pa = la_va_to_pa(uva + i);
+
+        if (pa)
+            v |= (uint64)(*(unsigned char *)pa) << (8 * i);
+    }
+    return v;
+}
+
+static void la_launch(uint64 root, uint64 entry)
+{
     /*
      * 用户态异常（syscall/时钟）进入内核时 QEMU 只清 PLV/IE，
      * CRMD.PG 保持 1：trap 入口是在开分页的 PLV0 下跑的。
      * 所以把内核代码/固定数据区/UART 也恒等映射进用户页表（PLV0）。
      */
-    for (v = 0x200000; v < 0x240000; v += PAGE_SIZE)
-        la_map_page(root, v, v, 0, 1);
-    la_map_page(root, 0x1fe00000, 0x1fe00000, 0, 0);
+    la_map_kernel_bits(root);
 
     /* QEMU 把 CSR_PGD 标记为只读（写会触发 INE），
      * 页表基址写 PGDL/PGDH 即可；我们的软件遍历用 la_pgd_root。 */
@@ -212,19 +305,18 @@ static void la_launch(uint64 root, uint64 entry)
 
 void la_run_user(const void *img, uint64 size)
 {
-    uint64 entry, root = new_table();
+    uint64 root, entry;
 
-    la_pgd_root = root;
-    entry = load_elf(root, (const uint8 *)img, size);
-    if (!entry) {
+    if (la_load_elf_image(img, size, &root, &entry) != 0) {
         uart_puts("[elf] load failed\n");
         return;
     }
+    la_pgd_root = root;
     la_launch(root, entry);
 }
 
-/* 从 ext4 直接加载并执行 ELF（避免把整个文件读进内核缓冲） */
-int la_exec_ext4(const char *path)
+/* 从 ext4 直接加载 ELF，返回 root 和 entry（不进入用户态） */
+int la_load_elf_ext4(const char *path, uint64 *out_root, uint64 *out_entry)
 {
     uint32 ino;
     uint8 type;
@@ -275,6 +367,41 @@ int la_exec_ext4(const char *path)
     }
 
     entry = exec_ehdr.entry;
+    la_map_user_stack(root);
+    la_map_kernel_bits(root);
+    *out_root = root;
+    *out_entry = entry;
+    return 0;
+}
+
+int la_load_elf_image(const void *img, uint64 size, uint64 *out_root,
+                      uint64 *out_entry)
+{
+    uint64 root = new_table();
+    uint64 entry = load_elf(root, (const uint8 *)img, size);
+
+    if (!entry)
+        return -1;
+    la_map_user_stack(root);
+    la_map_kernel_bits(root);
+    *out_root = root;
+    *out_entry = entry;
+    return 0;
+}
+
+/* 首次进入用户态（boot 还在 DA 模式，需要 TLBR 的 ertn 路径） */
+void la_enter_user(uint64 root, uint64 entry)
+{
+    la_launch(root, entry);
+}
+
+int la_exec_ext4(const char *path)
+{
+    uint64 root, entry;
+
+    if (la_load_elf_ext4(path, &root, &entry) != 0)
+        return -1;
+    la_pgd_root = root;
     uart_puts("[exec] ");
     uart_puts(path);
     uart_puts(" entry=");

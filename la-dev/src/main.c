@@ -74,8 +74,16 @@ void la_main(void)
     csr_write(CSR_ECFG, 0);
     csr_write(CSR_TCFG, 0);
 
-    if (ext4_present() && la_exec_ext4("/bin/hello") == 0) {
-        /* la_exec_ext4 不返回 */
+    if (ext4_present()) {
+        uint64 root, entry;
+
+        if (la_load_elf_ext4("/bin/ptest", &root, &entry) == 0) {
+            proc_init(root, entry);
+            uart_puts("[exec] /bin/ptest entry=");
+            uart_puthex(entry);
+            uart_puts("\n");
+            la_enter_user(root, entry);
+        }
     }
     la_run_user((const void *)USERBIN_ADDR, USERBIN_MAX);
 
