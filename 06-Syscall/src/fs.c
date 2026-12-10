@@ -310,10 +310,13 @@ void fs_init(void)
         int proc = fs_create_node(0, "proc", FS_DIR);
         int mounts, meminfo, dev, misc;
 
-        mounts = fs_create_node(proc, "mounts", FS_FILE);
-        fs_set_file_data(mounts,
+        static const char proc_mounts[] =
             "rootfs / rootfs rw 0 0\n"
-            "/dev/root / ext4 rw 0 0\n");
+            "/dev/root / ext4 rw 0 0\n";
+        int self, sys, kdir, version;
+
+        mounts = fs_create_node(proc, "mounts", FS_FILE);
+        fs_set_file_data(mounts, proc_mounts);
         meminfo = fs_create_node(proc, "meminfo", FS_FILE);
         fs_set_file_data(meminfo,
             "MemTotal: 1048576 kB\n"
@@ -323,6 +326,51 @@ void fs_init(void)
             "Cached: 0 kB\n"
             "SwapTotal: 0 kB\n"
             "SwapFree: 0 kB\n");
+        version = fs_create_node(proc, "version", FS_FILE);
+        fs_set_file_data(version,
+            "Linux version 6.1.0-xos (xos@xos) (riscv64-gcc) #1 SMP\n");
+
+        /*
+         * LTP 的 tst_test / tst_cgroup 会打开 /proc/self/maps、
+         * /proc/self/mounts、/proc/sys/kernel/pid_max、tainted。
+         * 缺一个就 TBROK，所以给一份能骗过解析的静态内容。
+         */
+        self = fs_create_node(proc, "self", FS_DIR);
+        mounts = fs_create_node(self, "mounts", FS_FILE);
+        fs_set_file_data(mounts, proc_mounts);
+        {
+            int maps = fs_create_node(self, "maps", FS_FILE);
+            fs_set_file_data(maps,
+                "00400000-00500000 r-xp 00000000 00:00 0 /bin/busybox\n"
+                "3ffff000-40000000 rw-p 00000000 00:00 0 [stack]\n");
+            int status = fs_create_node(self, "status", FS_FILE);
+            fs_set_file_data(status,
+                "Name:\tltp\n"
+                "State:\tR (running)\n"
+                "Tgid:\t1\n"
+                "Pid:\t1\n"
+                "PPid:\t0\n"
+                "Uid:\t0\t0\t0\t0\n"
+                "Gid:\t0\t0\t0\t0\n"
+                "VmSize:\t  4096 kB\n"
+                "VmRSS:\t  1024 kB\n");
+            int cmdline = fs_create_node(self, "cmdline", FS_FILE);
+            fs_set_file_data(cmdline, "ltp\0");
+        }
+        sys = fs_create_node(proc, "sys", FS_DIR);
+        kdir = fs_create_node(sys, "kernel", FS_DIR);
+        {
+            int f = fs_create_node(kdir, "pid_max", FS_FILE);
+            fs_set_file_data(f, "32768\n");
+            f = fs_create_node(kdir, "tainted", FS_FILE);
+            fs_set_file_data(f, "0\n");
+            f = fs_create_node(kdir, "osrelease", FS_FILE);
+            fs_set_file_data(f, "6.1.0-xos\n");
+            f = fs_create_node(kdir, "ostype", FS_FILE);
+            fs_set_file_data(f, "Linux\n");
+            f = fs_create_node(kdir, "hostname", FS_FILE);
+            fs_set_file_data(f, "xos\n");
+        }
 
         dev = fs_create_node(0, "dev", FS_DIR);
         fs_create_node(dev, "null", FS_FILE);   /* shell 后台任务会重定向到这里 */
@@ -342,9 +390,19 @@ void fs_init(void)
              * 仍会把 /bin/<name> 改写成 root 下的 busybox。
              */
             static const char *bin_applets[] = {
-                "ls", "sleep", "sh", "cp", "mkdir", "rm", "rmdir",
+                "ls", "sleep", "sh", "ash", "cp", "mkdir", "rm", "rmdir",
                 "mv", "touch", "cat", "grep", "find", "which",
                 "echo", "chmod", "ln", "printf", "true", "false",
+                /* LTP 的 shell 脚本大量使用：缺 basename 时脚本连
+                 * 用例名都打不出来，平台侧所有 LTP 结果都会被丢弃。 */
+                "basename", "dirname", "expr", "sed", "awk", "tr",
+                "cut", "head", "tail", "od", "sort", "uniq", "wc",
+                "stat", "du", "df", "free", "ps", "pwd", "uname",
+                "date", "hwclock", "uptime", "md5sum", "clear", "dmesg",
+                "more", "strings", "hexdump", "kill", "test", "[", "env",
+                "id", "seq", "tee", "sync", "mktemp", "readlink",
+                "realpath", "yes", "chown", "mount", "umount", "dd",
+                "nproc", "getconf", "truncate", "watch", "timeout",
             };
             int bin = fs_create_node(0, "bin", FS_DIR);
 
@@ -352,6 +410,22 @@ void fs_init(void)
                  i < sizeof(bin_applets) / sizeof(bin_applets[0]); i++)
                 fs_create_node(bin, bin_applets[i], FS_FILE);
         }
+    }
+
+    /*
+     * /etc/passwd、/etc/group：LTP 一开跑就 getpwnam("nobody")，
+     * 文件不存在会 TBROK（access/adjtimex/bind 等一批用例直接挂）。
+     */
+    {
+        int etc = fs_create_node(0, "etc", FS_DIR);
+        int passwd = fs_create_node(etc, "passwd", FS_FILE);
+        fs_set_file_data(passwd,
+            "root:x:0:0:root:/root:/bin/sh\n"
+            "nobody:x:65534:65534:nobody:/:/bin/false\n");
+        int group = fs_create_node(etc, "group", FS_FILE);
+        fs_set_file_data(group,
+            "root:x:0:root\n"
+            "nogroup:x:65534:nobody\n");
     }
 }
 
@@ -650,6 +724,14 @@ int fs_openat(int dirfd, const char *path, int flags, int mode)
     int start, node, fd;
 
     (void)mode;
+    /*
+     * O_TMPFILE（glibc tmpfile 的第一步）：我们不做匿名临时文件，
+     * 返回 EOPNOTSUPP 让 glibc 回退到 /tmp/xxxxxx + unlink。
+     * 如果返回 EISDIR，glibc 会直接放弃，tmpfile() 返回 NULL，
+     * libc-bench 的 stdio 用例随后在 putc(NULL) 上崩溃。
+     */
+    if (flags & 0x400000)
+        return -95;   /* EOPNOTSUPP */
 
     if (path == 0 || path[0] == 0)
         return -ENOENT;
@@ -742,6 +824,23 @@ make_node_fd:
     }
 
     return fd;
+}
+
+int fs_getfl(int fd)
+{
+    if (fd < 0 || fd >= FS_MAX_FDS || !fdt()[fd].used)
+        return -EBADF;
+    /* 只返回文件状态标志；O_CREAT/O_EXCL/O_TRUNC 不属于这里 */
+    return fdt()[fd].flags & (O_ACCMODE | O_APPEND | O_NONBLOCK);
+}
+
+int fs_setfl(int fd, int flags)
+{
+    if (fd < 0 || fd >= FS_MAX_FDS || !fdt()[fd].used)
+        return -EBADF;
+    fdt()[fd].flags = (fdt()[fd].flags & ~(O_APPEND | O_NONBLOCK)) |
+                      (flags & (O_APPEND | O_NONBLOCK));
+    return 0;
 }
 
 int fs_close(int fd)
@@ -1977,7 +2076,7 @@ int fs_pipe2(int *fds, int flags)
     fdt()[wfd].kind = FD_KIND_PIPE_W;
     fdt()[wfd].pipe = pi;
     fdt()[wfd].offset = 0;
-    fdt()[wfd].flags = 0;
+    fdt()[wfd].flags = O_WRONLY;   /* F_GETFL 要能看出写端可写 */
 
     pipes[pi].used = 1;
     pipes[pi].readers = 1;

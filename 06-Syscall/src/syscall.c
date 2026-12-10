@@ -33,6 +33,11 @@ struct timeval_k {
     int64 tv_usec;
 };
 
+struct itimerval_k {
+    struct timeval_k it_interval;
+    struct timeval_k it_value;
+};
+
 struct tms_k {
     int64 tms_utime;
     int64 tms_stime;
@@ -231,6 +236,19 @@ struct pollfd_k {
 
 #define POLLIN 0x0001
 
+/*
+ * 内核态阻塞循环必须自己轮询定时器。
+ * 系统调用在 S-mode 执行时 sstatus.SIE 是关的，时间中断根本进不来，
+ * 所以 alarm/SIGALRM、POSIX 定时器都不会自然到期；sleep 之类的
+ * 循环一直是靠直接读 r_time() 才工作的。pause()/poll 这类没有
+ * 超时的等待也必须轮询，否则永远醒不过来。
+ */
+static void poll_kernel_timers(void)
+{
+    posix_timer_expire();
+    itimer_expire();
+}
+
 /* ppoll：busybox ash 的 read 内建先 poll stdin 再读 */
 static int64 syscall_ppoll(struct pollfd_k *fds, uint64 nfds,
                            void *tmo, void *sigmask)
@@ -238,7 +256,8 @@ static int64 syscall_ppoll(struct pollfd_k *fds, uint64 nfds,
     int spins = 0;
 
     (void)sigmask;
-    if (!fds)
+    /* POSIX 允许 nfds==0 时 fds==NULL（glibc 的 pause 就是这么调的） */
+    if (!fds && nfds > 0)
         return -EINVAL;
     if (nfds > 64)
         nfds = 64;
@@ -264,10 +283,16 @@ static int64 syscall_ppoll(struct pollfd_k *fds, uint64 nfds,
          */
         if (ready > 0 || tmo)
             return ready;
+        poll_kernel_timers();
         if (signal_pending())
             return -EINTR;
-        if (++spins > 1000000)
-            return 0;
+        /*
+         * tmo==NULL 不能有 spin 上限：pause() 就是 ppoll(NULL,0,NULL)
+         * 无限等待，以前 100 万次循环后返回 0 会让 pause 提前返回，
+         * alarm() 还没来得及到期就被用户代码当成“信号到了”。
+         * 有信号时上面的 signal_pending / 调度器的 killed 会退出。
+         */
+        (void)spins;
         yield();
     }
 }
@@ -395,6 +420,7 @@ static int64 syscall_futex(int *uaddr, int op, int val,
         if (*(volatile int *)uaddr != val)
             return -EAGAIN;
         while (*(volatile int *)uaddr == val) {
+            poll_kernel_timers();
             if (signal_pending())
                 return -EINTR;
             if (has_timeout && r_time() >= deadline)
@@ -507,6 +533,7 @@ static int64 syscall_nanosleep(int64 sec, int64 nsec, int absolute)
 
     while (r_time() < target) {
         /* 被信号打断（pthread_cancel 的 sleep 取消点） */
+        poll_kernel_timers();
         if (signal_pending())
             return -EINTR;
         yield();
@@ -589,6 +616,7 @@ static int64 syscall_pselect6(int nfds, uint64 rfds, uint64 wfds,
             }
             return ready;
         }
+        poll_kernel_timers();
         if (signal_pending())
             return -EINTR;
         if (!has_tmo && nfds == 0)
@@ -704,12 +732,16 @@ static int64 syscall_fcntl(int fd, int cmd, int arg)
         return 0;
     case 2:   /* F_SETFD */
         return 0;
+    /*
+     * F_GETFL 必须返回 access mode（O_RDONLY/O_WRONLY/O_RDWR）。
+     * 以前一律返回 0（=O_RDONLY），glibc 的 fdopen(fd, "w+") 会
+     * 认为 fd 不可写而报 EINVAL —— tmpfile() 因此在 glibc 下
+     * 永远返回 NULL，libc-bench 的 stdio 用例崩溃。
+     */
     case 3:   /* F_GETFL */
-        if (fd < 0 || fd >= FS_MAX_FDS)
-            return -EBADF;
-        return 0;
+        return fs_getfl(fd);
     case 4:   /* F_SETFL */
-        return 0;
+        return fs_setfl(fd, arg);
     default:
         return -EINVAL;
     }
@@ -1948,15 +1980,78 @@ void syscall(void)
         ret = 0;
         break;
 
+    /*
+     * 114/115：getitimer / setitimer。
+     * glibc、musl 的 alarm() 都是 setitimer(ITIMER_REAL) 的薄封装，
+     * 而 alarm() 的返回值是上一个 alarm 的剩余秒数。以前这两个
+     * 系统调用都是空实现，LTP 的 alarm01..07 全部失败。
+     */
     case SYSCALL_getitimer:
-        if (a1)
-            memset((void *)a1, 0, 32);
+        if (a1 && current_process) {
+            struct itimerval_k *cur = (struct itimerval_k *)a1;
+            uint64 now = r_time();
+            uint64 rem = current_process->itimer_expire > now ?
+                         current_process->itimer_expire - now : 0;
+
+            memset(cur, 0, sizeof(*cur));
+            cur->it_value.tv_sec = (int64)(rem / TIMEBASE_HZ);
+            cur->it_value.tv_usec =
+                (int64)((rem % TIMEBASE_HZ) / (TIMEBASE_HZ / 1000000));
+            cur->it_interval.tv_sec =
+                (int64)(current_process->itimer_interval / TIMEBASE_HZ);
+            cur->it_interval.tv_usec =
+                (int64)((current_process->itimer_interval % TIMEBASE_HZ) /
+                        (TIMEBASE_HZ / 1000000));
+        }
         ret = 0;
         break;
 
     case SYSCALL_setitimer:
+    {
+        struct itimerval_k *nw = (struct itimerval_k *)a1;
+        struct itimerval_k *old = (struct itimerval_k *)a2;
+        pcb_t *p = current_process;
+
+        if (old && p) {
+            uint64 now = r_time();
+            uint64 rem = p->itimer_expire > now ?
+                         p->itimer_expire - now : 0;
+
+            memset(old, 0, sizeof(*old));
+            old->it_value.tv_sec = (int64)(rem / TIMEBASE_HZ);
+            old->it_value.tv_usec =
+                (int64)((rem % TIMEBASE_HZ) / (TIMEBASE_HZ / 1000000));
+            old->it_interval.tv_sec = (int64)(p->itimer_interval / TIMEBASE_HZ);
+            old->it_interval.tv_usec =
+                (int64)((p->itimer_interval % TIMEBASE_HZ) /
+                        (TIMEBASE_HZ / 1000000));
+        }
+
+        if (nw && p) {
+            int64 sec = nw->it_value.tv_sec;
+            int64 usec = nw->it_value.tv_usec;
+
+            if (sec < 0 || usec < 0 || usec >= 1000000) {
+                ret = -EINVAL;
+                break;
+            }
+            if (sec == 0 && usec == 0) {
+                p->itimer_expire = 0;
+            } else {
+                p->itimer_expire = r_time() +
+                    (uint64)sec * TIMEBASE_HZ +
+                    (uint64)usec * (TIMEBASE_HZ / 1000000);
+            }
+            sec = nw->it_interval.tv_sec;
+            usec = nw->it_interval.tv_usec;
+            if (sec < 0 || usec < 0)
+                sec = usec = 0;
+            p->itimer_interval = (uint64)sec * TIMEBASE_HZ +
+                                 (uint64)usec * (TIMEBASE_HZ / 1000000);
+        }
         ret = 0;
         break;
+    }
 
     /* 107-111：POSIX 定时器（cyclictest） */
     case SYSCALL_timer_create:

@@ -32,6 +32,7 @@
 #define O_EXCL      0x080
 #define O_TRUNC     0x200
 #define O_APPEND    0x400
+#define O_NONBLOCK  0x800
 #define O_DIRECTORY 0x10000
 
 /* openat 的特殊 dirfd：表示相对于当前工作目录 */
@@ -135,6 +136,9 @@ void fs_init(void);
 /* 系统调用实现，供 syscall.c 调用 */
 int fs_openat(int dirfd, const char *path, int flags, int mode);
 int fs_close(int fd);
+/* fcntl(F_GETFL/F_SETFL)：只暴露 access mode + append/nonblock */
+int fs_getfl(int fd);
+int fs_setfl(int fd, int flags);
 int fs_read(int fd, void *buf, int count);
 int fs_write(int fd, const void *buf, int count);
 int fs_getdents64(int fd, void *buf, int count);

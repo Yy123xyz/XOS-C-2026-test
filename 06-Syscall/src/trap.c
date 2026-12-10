@@ -99,7 +99,9 @@ void handle_interrupt() {
              * “下一个 tick / 下一个定时器” 中较早者重装。
              */
             posix_timer_expire();
-            sbi_set_timer(posix_timer_next_deadline(r_time() + TIMER_INTERVAL));
+            itimer_expire();
+            sbi_set_timer(itimer_next_deadline(
+                posix_timer_next_deadline(r_time() + TIMER_INTERVAL)));
             yield();
             break;
         case UserSoft:  // 软件中断

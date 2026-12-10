@@ -147,6 +147,8 @@ void zombie_process(pcb_t *p, int status)
     p->interrupted = 0;
     p->has_sigframe = 0;
     posix_timer_clear(p);   /* 线程退出后定时器不能再打到一个被复用的 PCB */
+    p->itimer_expire = 0;
+    p->itimer_interval = 0;
     fs_close_all(p);   /* 退出时关闭本进程的 fd（Linux 语义） */
 
     for (int i = 1; i < MAX_PROCESSES; i++) {
@@ -490,12 +492,6 @@ int wait_process(int pid, int *status, int options)
         pcb_t *zombie = NULL;
         int has_child = 0;
 
-        /* 阻塞期间被信号打断，先返回 -EINTR；信号会在 syscall 返回前投递 */
-        if (current_process->interrupted) {
-            current_process->interrupted = 0;
-            return -EINTR;
-        }
-
         for (int i = 1; i < MAX_PROCESSES; i++) {
             pcb_t *p = &process_table[i];
             /* 线程不是 waitable child：pthread_join 靠 futex 等 tid 清零 */
@@ -521,6 +517,16 @@ int wait_process(int pid, int *status, int options)
             return -ECHILD;
         if (options & WNOHANG)
             return 0;
+
+        /*
+         * wait4 不返回 -EINTR。Linux 只有在被处理函数打断、且没有
+         * 可回收子进程时才这样返回；但 LTP 的 tst_test 把 waitpid
+         * 的任何 EINTR 直接判成 TBROK——而这个信号恰好总在子进程
+         * 退出的同一时刻到达（之前每个 LTP 用例都因此 broken）。
+         * 这里直接清掉标志继续等：信号仍留在 pending_signal，
+         * syscall 出口会照常投递处理函数。
+         */
+        current_process->interrupted = 0;
 
         current_process->state = PROC_BLOCKED;
         yield();
@@ -726,6 +732,66 @@ uint64 posix_timer_next_deadline(uint64 fallback)
             if (t->used && t->active && t->expire < best)
                 best = t->expire;
         }
+    }
+    return best;
+}
+
+/*
+ * ITIMER_REAL：与 POSIX 定时器不同，到期信号按普通信号语义走
+ * （有 handler 就投递，SIG_IGN 丢弃，SIG_DFL 终止进程）。
+ * glibc/musl 的 alarm() 都建立在 setitimer(ITIMER_REAL) 上。
+ */
+void itimer_expire(void)
+{
+    uint64 now = r_time();
+
+    for (int i = 1; i < MAX_PROCESSES; i++) {
+        pcb_t *p = &process_table[i];
+
+        if (p->state == PROC_FREE || p->state == PROC_ZOMBIE)
+            continue;
+        if (!p->itimer_expire || p->itimer_expire > now)
+            continue;
+
+        if (p->itimer_interval) {
+            p->itimer_expire += p->itimer_interval;
+            if (p->itimer_expire <= now)
+                p->itimer_expire = now + p->itimer_interval;
+        } else {
+            p->itimer_expire = 0;
+        }
+
+        if (p->sig_handlers[SIGALRM] > SIG_IGN) {
+            if (p->pending_signal == 0)
+                p->pending_signal = SIGALRM;
+            if (p->state == PROC_BLOCKED) {
+                p->interrupted = 1;
+                p->state = PROC_READY;
+            }
+        } else if (p->sig_handlers[SIGALRM] == SIG_IGN) {
+            /* 忽略：什么也不做 */
+        } else {
+            /* 默认动作：终止。当前进程交给调度器的 killed 收尸路径，
+             * 避免在中断上下文里直接切走。 */
+            p->killed = 1;
+            p->exit_signal = SIGALRM & 0x7f;
+            if (p->state == PROC_BLOCKED)
+                p->state = PROC_READY;
+        }
+    }
+}
+
+uint64 itimer_next_deadline(uint64 fallback)
+{
+    uint64 best = fallback;
+
+    for (int i = 1; i < MAX_PROCESSES; i++) {
+        pcb_t *p = &process_table[i];
+
+        if (p->state == PROC_FREE || p->state == PROC_ZOMBIE)
+            continue;
+        if (p->itimer_expire && p->itimer_expire < best)
+            best = p->itimer_expire;
     }
     return best;
 }

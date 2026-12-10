@@ -21,6 +21,7 @@ typedef enum {
 #define SIGKILL     9
 #define SIGUSR1     10
 #define SIGSEGV     11
+#define SIGALRM     14
 #define SIGTERM     15
 #define SIGCHLD     17
 
@@ -121,6 +122,14 @@ typedef struct pcb_s {
 
     /* 本进程（线程）创建的 POSIX 定时器 */
     struct posix_timer timers[MAX_POSIX_TIMERS];
+
+    /*
+     * ITIMER_REAL（alarm()/setitimer）：绝对到期 ticks，0 表示未 arm。
+     * alarm() 的返回值是“上一个 alarm 剩余秒数”，必须真的记住剩余
+     * 时间，LTP 的 alarm01..07 全靠这个语义。
+     */
+    uint64 itimer_expire;
+    uint64 itimer_interval;
 } pcb_t;
 
 typedef uint64 (*proc_func_t)(void*);
@@ -178,6 +187,10 @@ void posix_timer_clear(pcb_t *p);
 void posix_timer_expire(void);
 /* 返回最早的定时器到期时间；没有定时器时返回 fallback */
 uint64 posix_timer_next_deadline(uint64 fallback);
+
+/* ITIMER_REAL：定时器中断里检查到期，SIGALRM 默认动作是终止进程 */
+void itimer_expire(void);
+uint64 itimer_next_deadline(uint64 fallback);
 
 void context_switch(struct context *, struct context *);
 
