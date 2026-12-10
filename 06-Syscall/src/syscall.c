@@ -799,6 +799,7 @@ static int exec_load_image(const char *path, char **argv, int argc,
         m->brk_mapped = 0;
         m->mmap_top = 0;
         memset(m->mmap_bits, 0, sizeof(m->mmap_bits));
+        memset(m->mmap_prot, 0, sizeof(m->mmap_prot));
     }
     return 0;
 }

@@ -110,6 +110,23 @@ static void mmap_unmark(pcb_t *p, uint64 va, int npages)
     }
 }
 
+static int mmap_prot_index(uint64 va)
+{
+    if (va < MMAP_VA_BASE || va >= MMAP_VA_BASE + MMAP_VA_SLOT)
+        return -1;
+    return (int)((va - MMAP_VA_BASE) / PGSIZE);
+}
+
+static void mmap_set_prot(pcb_t *p, uint64 va, int npages, int prot)
+{
+    int start = mmap_prot_index(va);
+
+    if (!p || start < 0)
+        return;
+    for (int i = 0; i < npages && start + i < (int)MMAP_SLOT_PAGES; i++)
+        p->mmap_prot[start + i] = (uint8)(prot & 7);
+}
+
 void mm_init(void)
 {
     /* 每个进程的状态在 pcb 里惰性初始化，这里没有全局池要清 */
@@ -204,13 +221,25 @@ uint64 mm_mmap(uint64 addr, uint64 length, int prot, int flags,
             return (uint64)-1;
     }
 
+    if (flags & MAP_FIXED)
+        mmap_mark(p, va, npages);
+    mmap_set_prot(p, va, npages, prot);
+
+    /*
+     * 匿名映射按需分页：这里只保留 VA 和 prot，首次访问时由
+     * mm_page_fault() 分配零页。否则 pthread_create 的 8MB 栈会被
+     * 立即分配+清零，8 个线程就要 64MB、启动几十毫秒，直接把
+     * cyclictest 的首次采样 Max 拉到 30ms。
+     */
+    if (!file_backed)
+        return va;
+
     pa = vm_alloc_user_pages(npages);
     if (!pa) {
         mmap_unmark(p, va, npages);
+        mmap_set_prot(p, va, npages, 0);
         return (uint64)-1;
     }
-    if (flags & MAP_FIXED)
-        mmap_mark(p, va, npages);
 
     pgflags = PTE_U | PTE_A | PTE_D;
     if (prot & PROT_WRITE)
@@ -250,6 +279,7 @@ fail:
     for (int i = 0; i < npages; i++)
         vm_unmap_page(va + (uint64)i * PGSIZE);
     mmap_unmark(p, va, npages);
+    mmap_set_prot(p, va, npages, 0);
     return (uint64)-1;
 }
 
@@ -267,13 +297,83 @@ int64 mm_munmap(uint64 addr, uint64 length)
     for (uint64 va = start; va < end; va += PGSIZE)
         vm_unmap_page(va);
     mmap_unmark(p, start, (int)((end - start) / PGSIZE));
+    if (p)
+        mmap_set_prot(p, start, (int)((end - start) / PGSIZE), 0);
     return 0;
 }
 
 int64 mm_mprotect(uint64 addr, uint64 length, int prot)
 {
+    pcb_t *p = process_mm_owner(curr_proc());
+    uint64 start, end;
+
     if (length == 0)
         return -EINVAL;
+    start = PGROUNDDOWN(addr);
+    end = PGROUNDUP(addr + length);
+    /* 未分配的按需页没有 PTE，prot 要记在数组里给缺页路径用 */
+    if (p) {
+        for (uint64 va = start; va < end; va += PGSIZE) {
+            int idx = mmap_prot_index(va);
+
+            if (idx >= 0)
+                p->mmap_prot[idx] = (uint8)(prot & 7);
+        }
+    }
     vm_mprotect(addr, length, prot);
+    return 0;
+}
+
+/*
+ * 用户态缺页：只处理匿名 mmap 保留区间里尚未分配 PTE 的页。
+ * 已映射页的权限错误返回 -1，交回 trap.c 按 SIGSEGV 投递。
+ */
+int mm_page_fault(uint64 va, int write, int exec)
+{
+    pcb_t *p = process_mm_owner(curr_proc());
+    uint64 page, pa, flags;
+    int idx, prot;
+
+    if (!p || !p->vm_root)
+        return -1;
+    page = PGROUNDDOWN(va);
+    idx = mmap_prot_index(page);
+    if (idx < 0 || idx >= (int)MMAP_SLOT_PAGES)
+        return -1;
+    if (!mbit_test(p->mmap_bits, idx))
+        return -1;
+    if (vm_user_page_mapped(p->vm_root, page))
+        return -1;
+
+    prot = p->mmap_prot[idx] & 7;
+    if (write) {
+        if (!(prot & PROT_WRITE))
+            return -1;
+    } else if (exec) {
+        if (!(prot & PROT_EXEC))
+            return -1;
+    } else {
+        if (!(prot & (PROT_READ | PROT_WRITE)))
+            return -1;
+    }
+
+    pa = vm_alloc_user_page();
+    if (!pa)
+        return -1;
+
+    flags = PTE_U | PTE_A | PTE_D;
+    if (prot & PROT_WRITE)
+        flags |= PTE_W | PTE_R;
+    else if (prot & PROT_READ)
+        flags |= PTE_R;
+    if (prot & PROT_EXEC)
+        flags |= PTE_X;
+    if (!(flags & (PTE_R | PTE_W | PTE_X)))
+        flags |= PTE_R;
+
+    if (vm_map_page(page, pa, flags) != 0) {
+        vm_free_user_page(pa);
+        return -1;
+    }
     return 0;
 }

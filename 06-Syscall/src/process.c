@@ -121,6 +121,7 @@ static void free_proc(pcb_t *p)
     p->brk_mapped = 0;
     p->mmap_top = 0;
     memset(p->mmap_bits, 0, sizeof(p->mmap_bits));
+    memset(p->mmap_prot, 0, sizeof(p->mmap_prot));
     p->cwd_node = 0;
     p->ext4_cwd[0] = 0;
     fs_close_all(p);
@@ -1020,6 +1021,7 @@ int fork_process_ex(struct trapframe *parent_tf, int share_vm, uint64 child_sp)
     child->brk_mapped = parent->brk_mapped;
     child->mmap_top = parent->mmap_top;
     memcpy(child->mmap_bits, parent->mmap_bits, sizeof(child->mmap_bits));
+    memcpy(child->mmap_prot, parent->mmap_prot, sizeof(child->mmap_prot));
     /* POSIX：fork 继承父进程的当前目录（之后各自独立） */
     child->cwd_node = parent->cwd_node;
     memcpy(child->ext4_cwd, parent->ext4_cwd, FS_PATH_MAX);

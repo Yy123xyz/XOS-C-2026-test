@@ -106,6 +106,8 @@ typedef struct pcb_s {
     uint64 mmap_top;
     /* mmap VA 位图：64MB 槽位 / 4KB = 16384 位，munmap 后复用 */
     uint64 mmap_bits[256];
+    /* 每个 mmap 页的 prot（低 3 位），用于按需分页时建 PTE */
+    uint8 mmap_prot[16384];
 
     /* 本进程的打开文件表（fork 时复制，退出时关闭） */
     fs_fd fds[FS_MAX_FDS];

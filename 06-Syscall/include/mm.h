@@ -43,6 +43,9 @@ int64 mm_brk(uint64 addr);
 uint64 mm_mmap(uint64 addr, uint64 length, int prot, int flags,
                int fd, int64 offset);
 
+/* 用户态缺页：如果 VA 属于匿名 mmap 的保留区间就分配零页并建 PTE */
+int mm_page_fault(uint64 va, int write, int exec);
+
 /* munmap / mprotect */
 int64 mm_munmap(uint64 addr, uint64 length);
 int64 mm_mprotect(uint64 addr, uint64 length, int prot);

@@ -37,7 +37,7 @@ static uint8 user_pool[USER_POOL_SIZE] __attribute__((aligned(4096)));
 static uint64 user_bits[USER_POOL_PAGES / 64];
 static uint64 user_used_pages;
 
-static void vm_free_user_page(uint64 pa);
+void vm_free_user_page(uint64 pa);
 
 /* virtio-mmio 恒等映射所在的一级页表下标 */
 #define MMIO_VA   0x10000000UL
@@ -253,7 +253,7 @@ uint64 vm_alloc_user_page(void)
     return vm_alloc_user_pages(1);
 }
 
-static void vm_free_user_page(uint64 pa)
+void vm_free_user_page(uint64 pa)
 {
     uint64 base = (uint64)(uintptr)user_pool;
 

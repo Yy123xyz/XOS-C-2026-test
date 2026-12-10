@@ -2,6 +2,7 @@
 #include "trap.h"
 #include "process.h"
 #include "syscall.h"
+#include "mm.h"
 /*
  * 时间片长度。QEMU virt 的 time 频率是 10MHz，
  * 1,000,000 ticks ≈ 100ms。
@@ -136,6 +137,19 @@ void handle_exception() {
             else if (cause_code == LoadMisaligned ||
                      cause_code == StoreMisaligned)
                 sig = SIGBUS;
+
+            /*
+             * 匿名 mmap 按需分页：保留区间里还没有 PTE 的页，
+             * 在这里分配零页；映射成功后直接重试故障指令。
+             */
+            if (from_user && current_process && current_process->pid != 0 &&
+                (cause_code == LoadPageFault ||
+                 cause_code == StorePageFault ||
+                 cause_code == InstructionPageFault) &&
+                mm_page_fault(tf->stval,
+                              cause_code == StorePageFault,
+                              cause_code == InstructionPageFault) == 0)
+                break;
 
             /*
              * 用户态同步异常（缺页、非法指令、非对齐）如果有信号
