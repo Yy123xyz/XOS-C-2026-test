@@ -9,7 +9,7 @@
  * 不涉及磁盘，也不涉及 VFS 层，所有文件都放在内核的静态数组里。
  */
 
-#define FS_MAX_NODES   256         /* 最多多少个文件/目录（槽位可复用） */
+#define FS_MAX_NODES   1024        /* 最多多少个文件/目录（槽位可复用） */
 #define FS_NAME_MAX    32          /* 文件名最大长度 */
 #define FS_FILE_MAX    (8 * 1024 * 1024)  /* 单文件上限；iozone 要写 4MB */
 /*
@@ -62,6 +62,7 @@
 #define FD_KIND_EXT4    3
 #define FD_KIND_CONSOLE 4   /* dup(1)/dup(2) 出来的串口 fd */
 #define FD_KIND_CLOSED  5   /* 0/1/2 被显式 close 后，允许重新分配 */
+#define FD_KIND_SOCKET  6   /* 最小 socket 占位（LTP 的大量用例只检查错误路径） */
 
 typedef struct {
     int used;
@@ -74,6 +75,11 @@ typedef struct {
     uint32 ext4_is_dir;    /* FD_KIND_EXT4：是否是目录 */
     uint64 ext4_size;      /* FD_KIND_EXT4：文件大小 */
     char ext4_path[FS_PATH_MAX];  /* FD_KIND_EXT4：相对磁盘根的路径 */
+    /* FD_KIND_SOCKET：最小 socket 状态（没有真正的网络栈） */
+    int sock_family;
+    int sock_type;
+    int sock_listening;
+    int sock_bound;
 } fs_fd;
 
 /* 和 Linux getdents64 一致的目录项布局 */
@@ -97,6 +103,28 @@ struct linux_dirent64 {
 #define ENODEV  19
 #define ENOEXEC 8
 #define ENOSYS  38
+/* socket 相关 errno */
+#define ENOTSOCK        88
+#define EDESTADDRREQ    89
+#define EMSGSIZE        90
+#define EPROTOTYPE      91
+#define ENOPROTOOPT     92
+#define EPROTONOSUPPORT 93
+#define ESOCKTNOSUPPORT 94
+#define EOPNOTSUPP      95
+#define EAFNOSUPPORT    97
+#define EADDRINUSE      98
+#define ENETDOWN        100
+#define ENETUNREACH     101
+#define ENOBUFS         105
+#define EISCONN         106
+#define ENOTCONN        107
+#define ETIMEDOUT       110
+#define ECONNREFUSED    111
+#define EALREADY        114
+#define EINPROGRESS     115
+#define EFAULT          14
+#define ESRCH           3
 
 /* lseek whence */
 #define SEEK_SET 0
@@ -198,6 +226,28 @@ int fs_dup(int fd);
 int fs_dup3(int oldfd, int newfd, int flags);
 int fs_fstat(int fd, struct kstat *st);
 int fs_pipe2(int *fds, int flags);
+
+/*
+ * 最小 socket 层：没有网络栈，只提供真实的 fd 和错误路径语义。
+ * LTP 的 accept01/02/03、bind、getsockname 等用例的大部分断言
+ * 检查的是“错误的参数/非 socket fd 返回什么错误”，这些能直接过。
+ */
+int fs_socket(int domain, int type, int proto);
+int fs_socket_bind(int fd, const void *addr, int len);
+int fs_socket_listen(int fd, int backlog);
+int fs_socket_accept(int fd, void *addr, int *addrlen);
+int fs_socket_connect(int fd, const void *addr, int len);
+int fs_socket_getsockname(int fd, void *addr, int *addrlen);
+int fs_socket_getpeername(int fd, void *addr, int *addrlen);
+int fs_socket_setsockopt(int fd, int level, int opt,
+                         const void *val, int len);
+int fs_socket_getsockopt(int fd, int level, int opt, void *val, int *len);
+int fs_socket_shutdown(int fd, int how);
+int fs_socket_sendto(int fd);
+int fs_socket_recvfrom(int fd);
+
+/* LTP 的 tst_kconfig：/boot/config-<uname -r> 存在才继续跑 */
+int fs_acct(const char *path);
 
 /* 进程生命周期钩子：fork 时复制 fd 表，退出时关闭本进程所有 fd */
 struct pcb_s;

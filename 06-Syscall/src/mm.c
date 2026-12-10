@@ -20,9 +20,6 @@
 
 #define BRK_VA_BASE     0x20000000UL
 #define BRK_VA_SLOT     0x01000000UL
-#define MMAP_VA_BASE    0x30000000UL
-/* 64MB：容纳 libc/ld.so、pthread 线程栈和 iozone 这类大缓冲 */
-#define MMAP_VA_SLOT    0x04000000UL
 #define USER_VA_LIMIT   0x40000000UL
 
 /*
@@ -42,8 +39,6 @@ static uint64 brk_base_of(pcb_t *p)
  * 不能只用 bump 指针：pthread_create/join 每轮都会 munmap 线程栈，
  * libc-bench 要循环 2500 次，64MB 槽位不复用很快就耗尽。
  */
-#define MMAP_SLOT_PAGES (MMAP_VA_SLOT / PGSIZE)
-
 static int mbit_test(const uint64 *bm, int i)
 {
     return (int)((bm[i / 64] >> (i % 64)) & 1);
@@ -108,6 +103,32 @@ static void mmap_unmark(pcb_t *p, uint64 va, int npages)
         for (int i = 0; i < n; i++)
             mbit_clear(p->mmap_bits, start + i);
     }
+}
+
+/*
+ * MAP_SHARED 位图：fork 时 vm_copy_user 据此把对应页改成共享，
+ * 父子的写操作落在同一块物理页上（LTP 的 results 计数器）。
+ */
+static void mmap_shared_mark(pcb_t *p, uint64 va, int npages)
+{
+    int start;
+
+    if (!p || va < MMAP_VA_BASE || va >= MMAP_VA_BASE + MMAP_VA_SLOT)
+        return;
+    start = (int)((va - MMAP_VA_BASE) / PGSIZE);
+    for (int i = 0; i < npages && start + i < MMAP_SLOT_PAGES; i++)
+        mbit_set(p->mmap_shared, start + i);
+}
+
+static void mmap_shared_unmark(pcb_t *p, uint64 va, int npages)
+{
+    int start;
+
+    if (!p || va < MMAP_VA_BASE || va >= MMAP_VA_BASE + MMAP_VA_SLOT)
+        return;
+    start = (int)((va - MMAP_VA_BASE) / PGSIZE);
+    for (int i = 0; i < npages && start + i < MMAP_SLOT_PAGES; i++)
+        mbit_clear(p->mmap_shared, start + i);
 }
 
 static int mmap_prot_index(uint64 va)
@@ -224,6 +245,10 @@ uint64 mm_mmap(uint64 addr, uint64 length, int prot, int flags,
     if (flags & MAP_FIXED)
         mmap_mark(p, va, npages);
     mmap_set_prot(p, va, npages, prot);
+    if (flags & MAP_SHARED)
+        mmap_shared_mark(p, va, npages);
+    else
+        mmap_shared_unmark(p, va, npages);
 
     /*
      * 只对 pthread 栈（MAP_STACK）做按需分页：保留 VA 和 prot，
@@ -239,6 +264,7 @@ uint64 mm_mmap(uint64 addr, uint64 length, int prot, int flags,
     pa = vm_alloc_user_pages(npages);
     if (!pa) {
         mmap_unmark(p, va, npages);
+        mmap_shared_unmark(p, va, npages);
         mmap_set_prot(p, va, npages, 0);
         return (uint64)-1;
     }
@@ -281,6 +307,7 @@ fail:
     for (int i = 0; i < npages; i++)
         vm_unmap_page(va + (uint64)i * PGSIZE);
     mmap_unmark(p, va, npages);
+    mmap_shared_unmark(p, va, npages);
     mmap_set_prot(p, va, npages, 0);
     return (uint64)-1;
 }
@@ -299,6 +326,7 @@ int64 mm_munmap(uint64 addr, uint64 length)
     for (uint64 va = start; va < end; va += PGSIZE)
         vm_unmap_page(va);
     mmap_unmark(p, start, (int)((end - start) / PGSIZE));
+    mmap_shared_unmark(p, start, (int)((end - start) / PGSIZE));
     if (p)
         mmap_set_prot(p, start, (int)((end - start) / PGSIZE), 0);
     return 0;

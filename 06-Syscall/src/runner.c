@@ -37,11 +37,12 @@ static uint64 script_limit_sec(const char *name)
     if (strcmp(name, "lmbench_testcode.sh") == 0)
         return 240;
     /*
-     * ltp 脚本会遍历 ltp/testcases/bin 下的所有测试并逐个 fork/exec，
-     * 平台给 300s 让尽量多的 CASE 输出 RUN/FAIL（被预算挤掉时另说）。
+     * ltp 是分数绝对大头：平台按每个用例 Summary 里的 passed 计数给分
+     * （第一名 LTP 约 1.28 万分）。glibc/musl 两个镜像各给 2400s，
+     * 加上其它组的 ~1240s，整轮 ≈ 100 分钟，小于 qemu.timeout=7200s。
      */
     if (strcmp(name, "ltp_testcode.sh") == 0)
-        return 300;
+        return 2400;
     /*
      * iozone 一次要跑 8 组（自动 4MB + 7 组 -t 4）。平台实测每个
      * -t 4 子组约 50-70s，7 组约 420s；240s 只能跑一半，给 600s。

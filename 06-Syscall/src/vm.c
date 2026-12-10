@@ -35,6 +35,11 @@ static uint64 *load_root;
 
 static uint8 user_pool[USER_POOL_SIZE] __attribute__((aligned(4096)));
 static uint64 user_bits[USER_POOL_PAGES / 64];
+/*
+ * 每页引用计数：MAP_SHARED 的页可能同时映射在父子进程里，
+ * 只有最后一个映射销毁时才真正归还页池。
+ */
+static uint8 user_ref[USER_POOL_PAGES];
 static uint64 user_used_pages;
 
 void vm_free_user_page(uint64 pa);
@@ -237,8 +242,10 @@ uint64 vm_alloc_user_pages(int npages)
     user_used_pages += (uint64)npages;
 
 found:
-    for (i = 0; i < (uint64)npages; i++)
+    for (i = 0; i < (uint64)npages; i++) {
         bit_set(user_bits, start + i);
+        user_ref[start + i] = 1;
+    }
 
     {
         uint64 pa = (uint64)(uintptr)(user_pool + start * 4096);
@@ -253,13 +260,32 @@ uint64 vm_alloc_user_page(void)
     return vm_alloc_user_pages(1);
 }
 
-void vm_free_user_page(uint64 pa)
+static void user_page_ref_inc(uint64 pa)
 {
     uint64 base = (uint64)(uintptr)user_pool;
 
     if (pa < base || pa >= base + USER_POOL_SIZE)
         return;
-    bit_clear(user_bits, (pa - base) / 4096);
+    if (user_ref[(pa - base) / 4096] < 255)
+        user_ref[(pa - base) / 4096]++;
+}
+
+void vm_free_user_page(uint64 pa)
+{
+    uint64 base = (uint64)(uintptr)user_pool;
+    uint64 idx;
+
+    if (pa < base || pa >= base + USER_POOL_SIZE)
+        return;
+    idx = (pa - base) / 4096;
+    if (user_ref[idx] > 1) {
+        user_ref[idx]--;   /* 还有别的地址空间映射着这一页 */
+        return;
+    }
+    if (user_ref[idx] == 1) {
+        user_ref[idx] = 0;
+        bit_clear(user_bits, idx);
+    }
 }
 
 /* ---------------- 根页表 ---------------- */
@@ -317,6 +343,7 @@ void vm_init(void)
     memset(pt_pool, 0, sizeof(pt_pool));
     memset(pt_bits, 0, sizeof(pt_bits));
     memset(user_bits, 0, sizeof(user_bits));
+    memset(user_ref, 0, sizeof(user_ref));
     user_used_pages = 0;
     load_root = 0;
 
@@ -408,7 +435,13 @@ void vm_switch(struct pcb_s *p)
     asm volatile("fence.i" ::: "memory");
 }
 
-int vm_copy_user(uint64 *dst, uint64 *src)
+void vm_switch_to_boot(void)
+{
+    w_satp(MAKE_SATP(boot_root));
+    sfence_vma();
+}
+
+int vm_copy_user(uint64 *dst, uint64 *src, const uint64 *shared_bits)
 {
     uint64 *sl1, *dl1;
 
@@ -459,6 +492,25 @@ int vm_copy_user(uint64 *dst, uint64 *src)
                         dl0[j] = le;
                         continue;
                     }
+
+                    /*
+                     * MAP_SHARED 匿名页：不复制，父子共享同一物理页
+                     * （LTP 的 tst_test 用 MAP_SHARED 计数器汇总子进程
+                     * 的 TPASS/TFAIL，不共享就永远是 Summary: 0）。
+                     */
+                    if (shared_bits &&
+                        va >= MMAP_VA_BASE &&
+                        va < MMAP_VA_BASE + MMAP_VA_SLOT) {
+                        uint64 pg = (va - MMAP_VA_BASE) >> 12;
+
+                        if (pg < MMAP_SLOT_PAGES &&
+                            ((shared_bits[pg >> 6] >> (pg & 63)) & 1)) {
+                            dl0[j] = le;
+                            user_page_ref_inc(pte_pa(le));
+                            continue;
+                        }
+                    }
+
                     old_pa = pte_pa(le);
                     new_pa = vm_alloc_user_page();
 
@@ -533,6 +585,7 @@ void vm_reset_user(void)
      * 清空用户页池、页表池和 boot 根的用户映射。
      */
     memset(user_bits, 0, sizeof(user_bits));
+    memset(user_ref, 0, sizeof(user_ref));
     user_used_pages = 0;
 
     memset(pt_bits, 0, sizeof(pt_bits));

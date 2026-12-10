@@ -176,6 +176,22 @@ void zombie_process(pcb_t *p, int status)
     p->itimer_interval = 0;
     fs_close_all(p);   /* 退出时关闭本进程的 fd（Linux 语义） */
 
+    /*
+     * 僵尸进程永远不再回到用户态：立即归还它的用户页和页表。
+     * 以前要等父进程 wait 或 PCB 槽位耗尽才回收，LTP 跑几百个
+     * 用例后（大量 daemon/fork 孤儿没人 wait）页池就被僵尸占满，
+     * 后续 fork 全部 "vm copy failed"，整个 ltp 组提前结束。
+     * MAP_SHARED 页有引用计数，这里只减引用、不会踩到父进程的页。
+     */
+    if (p->vm_root && !vm_root_used_by_others(p, p->vm_root)) {
+        uint64 *root = p->vm_root;
+
+        p->vm_root = NULL;
+        if (p == current_process)
+            vm_switch_to_boot();   /* 不能一边用 satp 一边释放根页表 */
+        vm_destroy_root(root);
+    }
+
     for (int i = 1; i < MAX_PROCESSES; i++) {
         pcb_t *q = &process_table[i];
         if (q == p || q->state == PROC_FREE || q->parent_pid != p->pid)
@@ -1055,7 +1071,8 @@ int fork_process_ex(struct trapframe *parent_tf, int share_vm, uint64 child_sp)
             pm_free_pages(stack_addr, (int)(stack_size / PAGE_SIZE));
             return -1;
         }
-        if (vm_copy_user(child_root, parent->vm_root) != 0) {
+        if (vm_copy_user(child_root, parent->vm_root,
+                         parent->mmap_shared) != 0) {
             printf("fork: vm copy failed (parent pid=%d)\n", current_pid);
             vm_destroy_root(child_root);
             pm_free_pages(stack_addr, (int)(stack_size / PAGE_SIZE));
@@ -1117,6 +1134,8 @@ int fork_process_ex(struct trapframe *parent_tf, int share_vm, uint64 child_sp)
     child->brk_mapped = parent->brk_mapped;
     child->mmap_top = parent->mmap_top;
     memcpy(child->mmap_bits, parent->mmap_bits, sizeof(child->mmap_bits));
+    memcpy(child->mmap_shared, parent->mmap_shared,
+           sizeof(child->mmap_shared));
     memcpy(child->mmap_prot, parent->mmap_prot, sizeof(child->mmap_prot));
     /* POSIX：fork 继承父进程的当前目录（之后各自独立） */
     child->cwd_node = parent->cwd_node;

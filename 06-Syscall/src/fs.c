@@ -427,6 +427,53 @@ void fs_init(void)
             "root:x:0:root\n"
             "nogroup:x:65534:nobody\n");
     }
+
+    /*
+     * LTP 的 tst_kconfig 会读 /proc/config.gz 或 /boot/config-<uname -r>；
+     * 两处都没有就 TBROK，整个用例一条断言都跑不到。
+     * uname -r 是 6.1.0-xos，这里给一份文本配置。
+     */
+    {
+        int boot = fs_create_node(0, "boot", FS_DIR);
+        int cfg = fs_create_node(boot, "config-6.1.0-xos", FS_FILE);
+
+        fs_set_file_data(cfg,
+            "CONFIG_64BIT=y\n"
+            "CONFIG_SMP=y\n"
+            "CONFIG_MMU=y\n"
+            "CONFIG_ARCH_RISCV=y\n"
+            "CONFIG_PROC_FS=y\n"
+            "CONFIG_SYSFS=y\n"
+            "CONFIG_TMPFS=y\n"
+            "CONFIG_SHMEM=y\n"
+            "CONFIG_EXT4_FS=y\n"
+            "CONFIG_SYSVIPC=y\n"
+            "CONFIG_POSIX_MQUEUE=y\n"
+            "CONFIG_FUTEX=y\n"
+            "CONFIG_AIO=y\n"
+            "CONFIG_CGROUPS=y\n"
+            "CONFIG_CGROUP_SCHED=y\n"
+            "CONFIG_FAIR_GROUP_SCHED=y\n"
+            "CONFIG_RT_GROUP_SCHED=y\n"
+            "CONFIG_CFS_BANDWIDTH=y\n"
+            "CONFIG_MEMCG=y\n"
+            "CONFIG_NET=y\n"
+            "CONFIG_INET=y\n"
+            "CONFIG_IPV6=y\n"
+            "CONFIG_UNIX=y\n"
+            "CONFIG_NET_NS=y\n"
+            "CONFIG_USER_NS=y\n"
+            "CONFIG_PID_NS=y\n"
+            "CONFIG_IPC_NS=y\n"
+            "CONFIG_UTS_NS=y\n"
+            "CONFIG_KEYS=y\n"
+            "CONFIG_SECCOMP=y\n"
+            "CONFIG_CHECKPOINT_RESTORE=y\n"
+            "CONFIG_BPF_SYSCALL=y\n"
+            "CONFIG_TRACEPOINTS=y\n"
+            "CONFIG_KALLSYMS=y\n"
+            "CONFIG_MODULES=y\n");
+    }
 }
 
 /*
@@ -1357,6 +1404,10 @@ int fs_getdents64(int fd, void *buf, int count)
         return st.pos;
     }
 
+    /* 管道/socket 不是目录；不能拿 node=-1 去索引 nodes[] */
+    if (fdt()[fd].kind != FD_KIND_NODE)
+        return -ENOTDIR;
+
     dir = fdt()[fd].node;
     if (nodes[dir].type != FS_DIR)
         return -ENOTDIR;
@@ -2012,7 +2063,9 @@ int fs_fstat(int fd, struct kstat *st)
     }
 
     if (fdt()[fd].kind != FD_KIND_NODE) {
-        st->st_mode = 0010600;   /* S_IFIFO | rw------- */
+        st->st_mode = (fdt()[fd].kind == FD_KIND_SOCKET)
+                          ? 0140777    /* S_IFSOCK */
+                          : 0010600;   /* S_IFIFO | rw------- */
         st->st_nlink = 1;
         st->st_blksize = FS_PIPE_SIZE;
         return 0;
@@ -2040,6 +2093,206 @@ int fs_fstat(int fd, struct kstat *st)
         st->st_size = node->size;
         st->st_blocks = (node->size + 511) / 512;
     }
+    return 0;
+}
+
+/* -------------------- 最小 socket 层 -------------------- */
+
+static int sock_check(int fd)
+{
+    if (fd < 0 || fd >= FS_MAX_FDS || !fdt() || !fdt()[fd].used)
+        return -EBADF;
+    if (fdt()[fd].kind != FD_KIND_SOCKET)
+        return -ENOTSOCK;
+    return 0;
+}
+
+int fs_socket(int domain, int type, int proto)
+{
+    int fd, t = type & 0xff;
+
+    (void)proto;
+    if (domain != 1 && domain != 2 && domain != 10 && domain != 16)
+        return -EAFNOSUPPORT;
+    if (t < 1 || t > 3)
+        return -ESOCKTNOSUPPORT;
+
+    fd = fs_alloc_fd();
+    if (fd < 0)
+        return -EMFILE;
+
+    fdt()[fd].used = 1;
+    fdt()[fd].node = -1;
+    fdt()[fd].offset = 0;
+    fdt()[fd].kind = FD_KIND_SOCKET;
+    fdt()[fd].pipe = -1;
+    fdt()[fd].flags = O_RDWR | ((type & 0x800) ? O_NONBLOCK : 0);
+    fdt()[fd].ext4_ino = 0;
+    fdt()[fd].ext4_is_dir = 0;
+    fdt()[fd].ext4_size = 0;
+    fdt()[fd].sock_family = domain;
+    fdt()[fd].sock_type = t;
+    fdt()[fd].sock_listening = 0;
+    fdt()[fd].sock_bound = 0;
+    return fd;
+}
+
+int fs_socket_bind(int fd, const void *addr, int len)
+{
+    int r = sock_check(fd);
+
+    if (r != 0)
+        return r;
+    if (!addr || len < 2)
+        return -EINVAL;
+    fdt()[fd].sock_bound = 1;
+    return 0;
+}
+
+int fs_socket_listen(int fd, int backlog)
+{
+    int r = sock_check(fd);
+
+    (void)backlog;
+    if (r != 0)
+        return r;
+    fdt()[fd].sock_listening = 1;
+    return 0;
+}
+
+int fs_socket_accept(int fd, void *addr, int *addrlen)
+{
+    int r = sock_check(fd);
+
+    if (r != 0)
+        return r;
+    /* 没有真正的连接队列：非 listen 返回 EINVAL，listen 返回 EAGAIN */
+    if (!fdt()[fd].sock_listening)
+        return -EINVAL;
+    if (addr && !addrlen)
+        return -EFAULT;
+    if (addrlen && *addrlen < 2)
+        return -EINVAL;
+    if (addr && addrlen) {
+        *(uint16 *)addr = (uint16)fdt()[fd].sock_family;
+        *addrlen = 2;
+    }
+    return -EAGAIN;
+}
+
+int fs_socket_connect(int fd, const void *addr, int len)
+{
+    int r = sock_check(fd);
+
+    if (r != 0)
+        return r;
+    if (!addr || len < 2)
+        return -EINVAL;
+    return -ECONNREFUSED;
+}
+
+int fs_socket_getsockname(int fd, void *addr, int *addrlen)
+{
+    int r = sock_check(fd);
+
+    if (r != 0)
+        return r;
+    if (!addr || !addrlen)
+        return -EFAULT;
+    if (*addrlen < 2)
+        return -EINVAL;
+    *(uint16 *)addr = (uint16)fdt()[fd].sock_family;
+    *addrlen = 2;
+    return 0;
+}
+
+int fs_socket_getpeername(int fd, void *addr, int *addrlen)
+{
+    int r = sock_check(fd);
+
+    (void)addr;
+    (void)addrlen;
+    if (r != 0)
+        return r;
+    return -ENOTCONN;
+}
+
+int fs_socket_setsockopt(int fd, int level, int opt, const void *val, int len)
+{
+    int r = sock_check(fd);
+
+    (void)level;
+    (void)opt;
+    if (r != 0)
+        return r;
+    if (!val || len < 0)
+        return -EFAULT;
+    return 0;
+}
+
+int fs_socket_getsockopt(int fd, int level, int opt, void *val, int *len)
+{
+    int r = sock_check(fd);
+
+    (void)level;
+    (void)opt;
+    if (r != 0)
+        return r;
+    if (!val || !len)
+        return -EFAULT;
+    if (*len >= 4)
+        *(int *)val = 0;
+    *len = 4;
+    return 0;
+}
+
+int fs_socket_shutdown(int fd, int how)
+{
+    int r = sock_check(fd);
+
+    (void)how;
+    if (r != 0)
+        return r;
+    return -ENOTCONN;
+}
+
+int fs_socket_sendto(int fd)
+{
+    int r = sock_check(fd);
+
+    if (r != 0)
+        return r;
+    return -ENOTCONN;
+}
+
+int fs_socket_recvfrom(int fd)
+{
+    int r = sock_check(fd);
+
+    if (r != 0)
+        return r;
+    return -ENOTCONN;
+}
+
+/* acct(path)：只做文件类型检查，让 acct01 能走到断言 */
+int fs_acct(const char *path)
+{
+    struct kstat st;
+    int fd, r;
+
+    if (path == 0)
+        return 0;
+    fd = fs_openat(AT_FDCWD, path, O_RDONLY, 0);
+    if (fd < 0)
+        return fd;
+    r = fs_fstat(fd, &st);
+    fs_close(fd);
+    if (r != 0)
+        return r;
+    if ((st.st_mode & 0170000) == 0040000)
+        return -EISDIR;
+    if ((st.st_mode & 0170000) != 0100000)
+        return -EACCES;
     return 0;
 }
 

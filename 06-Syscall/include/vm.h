@@ -62,8 +62,15 @@ void vm_set_load_root(uint64 *root);
 /* 上下文切换时切到 p 的地址空间（p 为 0 或内核任务时用 boot 根） */
 void vm_switch(struct pcb_s *p);
 
-/* 复制 src 地址空间的全部用户页到 dst（fork 用） */
-int vm_copy_user(uint64 *dst, uint64 *src);
+/*
+ * 复制 src 地址空间的全部用户页到 dst（fork 用）。
+ * shared_bits 指向父进程的 MAP_SHARED 位图（可为 0）：位图中标记
+ * 的 mmap 页不复制，父子共享同一物理页（引用计数 +1）。
+ */
+int vm_copy_user(uint64 *dst, uint64 *src, const uint64 *shared_bits);
+
+/* 把 satp 切回 boot 根（销毁当前进程地址空间前调用） */
+void vm_switch_to_boot(void);
 
 /* 释放 root 里映射的所有用户物理页（不释放页表本身），并清空用户映射 */
 void vm_free_user(uint64 *root);

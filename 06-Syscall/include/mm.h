@@ -31,6 +31,16 @@
 #define MAP_ANONYMOUS   0x20
 #define MAP_STACK       0x20000   /* pthread 栈；只对这种映射做惰性分页 */
 
+/*
+ * 用户 mmap 的虚拟地址窗口（每个进程相同基址，页表私有）。
+ * fork 复制地址空间时，MAP_SHARED 的页不复制物理页而是共享，
+ * 由 pcb->mmap_shared 位图记录（LTP 的结果计数器就靠这个跨
+ * fork 传递，否则 Summary 永远是 passed 0）。
+ */
+#define MMAP_VA_BASE    0x30000000UL
+#define MMAP_VA_SLOT    0x04000000UL
+#define MMAP_SLOT_PAGES 16384
+
 /* errno */
 #define ENOMEM  12
 #define ENODEV  19

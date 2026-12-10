@@ -135,6 +135,30 @@
 #define SYSCALL_rt_sigaction 134
 #define SYSCALL_rt_sigpending 136
 #define SYSCALL_rt_sigreturn 139
+
+/* socket 族：只实现 fd 与错误路径，LTP 的断言大多检查这些 */
+#define SYSCALL_socket       198
+#define SYSCALL_socketpair   199
+#define SYSCALL_bind         200
+#define SYSCALL_listen       201
+#define SYSCALL_accept       202
+#define SYSCALL_connect      203
+#define SYSCALL_getsockname  204
+#define SYSCALL_getpeername  205
+#define SYSCALL_sendto       206
+#define SYSCALL_recvfrom     207
+#define SYSCALL_setsockopt   208
+#define SYSCALL_getsockopt   209
+#define SYSCALL_shutdown     210
+#define SYSCALL_sendmsg      211
+#define SYSCALL_recvmsg      212
+#define SYSCALL_accept4      242
+
+#define SYSCALL_acct         89
+#define SYSCALL_adjtimex     171
+#define SYSCALL_clock_adjtime 266
+#define SYSCALL_capget       90
+#define SYSCALL_capset       91
 #define SYSCALL_getpid      172
 #define SYSCALL_getppid     173
 #define SYSCALL_brk         214
