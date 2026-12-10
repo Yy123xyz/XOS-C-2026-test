@@ -1440,6 +1440,7 @@ static int64 syscall_clone(struct trapframe *tf, uint64 flags,
 
     /* CLONE_PARENT_SETTID：把 tid 写到父进程给的地址 */
     if ((flags & 0x100000) && ptid) {
+        mm_touch_user(ptid, 4, 1);
         *(volatile int *)(uintptr)ptid = pid;
     }
 
@@ -1449,8 +1450,10 @@ static int64 syscall_clone(struct trapframe *tf, uint64 flags,
         if (flags & 0x00080000)
             child->trapframe->gpr.tp = tls;
         /* CLONE_CHILD_CLEARTID：线程退出时清零并唤醒 pthread_join */
-        if (flags & 0x00200000)
+        if (flags & 0x00200000) {
+            mm_touch_user(ctid, 4, 1);
             child->clear_child_tid = ctid;
+        }
     }
 
     /*
@@ -1468,6 +1471,56 @@ static int64 syscall_clone(struct trapframe *tf, uint64 flags,
     return pid;
 }
 
+/*
+ * 内核即将读写用户缓冲区前，把惰性页（目前只有 MAP_STACK 线程栈）
+ * 先补映射，避免内核态缺页。trapentry 不支持嵌套 S-mode 缺页。
+ */
+static void touch_user_args(int64 id, uint64 a0, uint64 a1,
+                            uint64 a2, uint64 a3, uint64 a4)
+{
+    switch (id) {
+    case SYSCALL_read:            mm_touch_user(a1, a2, 1); break;
+    case SYSCALL_write:           mm_touch_user(a1, a2, 0); break;
+    case SYSCALL_getdents64:      mm_touch_user(a1, a2, 1); break;
+    case SYSCALL_getcwd:          mm_touch_user(a0, a1, 1); break;
+    case SYSCALL_newfstatat:      mm_touch_user(a2, 256, 1); break;
+    case SYSCALL_fstat:           mm_touch_user(a1, 256, 1); break;
+    case SYSCALL_statfs:
+    case SYSCALL_fstatfs:         mm_touch_user(a1, 256, 1); break;
+    case SYSCALL_gettimeofday:    mm_touch_user(a0, 16, 1); break;
+    case SYSCALL_clock_gettime:   mm_touch_user(a1, 16, 1); break;
+    case SYSCALL_nanosleep:       mm_touch_user(a1, 16, 1); break;
+    case SYSCALL_clock_nanosleep: mm_touch_user(a3, 16, 1); break;
+    case SYSCALL_times:           mm_touch_user(a0, 32, 1); break;
+    case SYSCALL_uname:           mm_touch_user(a0, 390, 1); break;
+    case SYSCALL_sysinfo:         mm_touch_user(a0, 112, 1); break;
+    case SYSCALL_getrusage:       mm_touch_user(a1, 144, 1); break;
+    case SYSCALL_wait4:           mm_touch_user(a1, 4, 1); break;
+    case SYSCALL_pipe2:           mm_touch_user(a0, 8, 1); break;
+    case SYSCALL_rt_sigaction:    mm_touch_user(a2, 32, 1); break;
+    case SYSCALL_rt_sigprocmask:  mm_touch_user(a2, 8, 1); break;
+    case SYSCALL_rt_sigtimedwait: mm_touch_user(a1, 128, 1); break;
+    case SYSCALL_prlimit64:       mm_touch_user(a3, 16, 1); break;
+    case SYSCALL_getrandom:       mm_touch_user(a0, a1, 1); break;
+    case SYSCALL_readlinkat:      mm_touch_user(a2, a3, 1); break;
+    case SYSCALL_futex:           mm_touch_user(a0, 4, 1); break;
+    case SYSCALL_set_tid_address: mm_touch_user(a0, 4, 1); break;
+    case SYSCALL_ioctl:           mm_touch_user(a2, 64, 1); break;
+    case SYSCALL_pselect6:
+        mm_touch_user(a1, 256, 1);
+        mm_touch_user(a2, 256, 1);
+        mm_touch_user(a3, 256, 1);
+        mm_touch_user(a4, 16, 0);
+        break;
+    case SYSCALL_ppoll:
+        mm_touch_user(a0, a1 * 8, 1);
+        mm_touch_user(a2, 16, 0);
+        break;
+    default:
+        break;
+    }
+}
+
 void syscall(void)
 {
     struct trapframe *trapframe = curr_proc()->trapframe;
@@ -1479,6 +1532,10 @@ void syscall(void)
     int64 a4 = (int64)trapframe->gpr.a4;
     int64 a5 = (int64)trapframe->gpr.a5;
     int64 ret;
+
+    if (current_process && current_process->pid != 0)
+        touch_user_args(id, (uint64)a0, (uint64)a1, (uint64)a2,
+                        (uint64)a3, (uint64)a4);
 
     /*
      * rt_sigreturn 要整块恢复现场，不能在末尾再写 a0 / 投递信号。

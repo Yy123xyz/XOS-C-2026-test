@@ -4,6 +4,7 @@
 #include "pmm.h"
 #include "process.h"
 #include "vm.h"
+#include "mm.h"
 #include <string.h>
 #include <stdint.h>
 
@@ -265,6 +266,9 @@ void deliver_signal(pcb_t *p)
         uint64 uc = frame + UC_OFF;
         uint64 pc = p->trapframe->epc;
 
+        /* pthread 栈是惰性的：先把信号帧要写的两页补好 */
+        mm_touch_user(frame, USER_SIGFRAME_SIZE, 1);
+
         for (int i = 0; i < USER_SIGFRAME_SIZE / 8; i++)
             ((volatile uint64 *)frame)[i] = 0;
         build_user_siginfo(frame, sig, -6 /* SI_TKILL */, p->pid);
@@ -403,9 +407,10 @@ void exit_process(int status)
      * CLONE_CHILD_CLEARTID：线程退出时把用户态的 tid 清零。
      * pthread_join 在 futex 上轮询这个值，清零后即可返回。
      */
-    if (p->clear_child_tid && p->vm_root &&
-        vm_user_page_mapped(p->vm_root, p->clear_child_tid)) {
-        *(volatile int *)(uintptr)p->clear_child_tid = 0;
+    if (p->clear_child_tid && p->vm_root) {
+        mm_touch_user(p->clear_child_tid, 4, 1);
+        if (vm_user_page_mapped(p->vm_root, p->clear_child_tid))
+            *(volatile int *)(uintptr)p->clear_child_tid = 0;
     }
     p->clear_child_tid = 0;
 

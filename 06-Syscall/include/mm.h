@@ -29,6 +29,7 @@
 #define MAP_PRIVATE     0x02
 #define MAP_FIXED       0x10
 #define MAP_ANONYMOUS   0x20
+#define MAP_STACK       0x20000   /* pthread 栈；只对这种映射做惰性分页 */
 
 /* errno */
 #define ENOMEM  12
@@ -45,6 +46,9 @@ uint64 mm_mmap(uint64 addr, uint64 length, int prot, int flags,
 
 /* 用户态缺页：如果 VA 属于匿名 mmap 的保留区间就分配零页并建 PTE */
 int mm_page_fault(uint64 va, int write, int exec);
+
+/* 内核在访问用户缓冲区前调用：把该范围里的惰性页补好 */
+int mm_touch_user(uint64 addr, uint64 len, int write);
 
 /* munmap / mprotect */
 int64 mm_munmap(uint64 addr, uint64 length);

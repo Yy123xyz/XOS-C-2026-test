@@ -226,12 +226,14 @@ uint64 mm_mmap(uint64 addr, uint64 length, int prot, int flags,
     mmap_set_prot(p, va, npages, prot);
 
     /*
-     * 匿名映射按需分页：这里只保留 VA 和 prot，首次访问时由
-     * mm_page_fault() 分配零页。否则 pthread_create 的 8MB 栈会被
-     * 立即分配+清零，8 个线程就要 64MB、启动几十毫秒，直接把
-     * cyclictest 的首次采样 Max 拉到 30ms。
+     * 只对 pthread 栈（MAP_STACK）做按需分页：保留 VA 和 prot，
+     * 首次访问时由 mm_page_fault() 分配零页。否则 pthread_create
+     * 的 8MB 栈会被立即分配+清零，8 个线程就要 64MB、启动几十
+     * 毫秒，直接把 cyclictest 的首次采样 Max 拉到 30ms。
+     * 普通匿名 mmap（malloc、iozone/lmbench 缓冲）保持急切映射，
+     * 避免内核 copy_to_user 落在惰性页上触发嵌套 S-mode 缺页。
      */
-    if (!file_backed)
+    if (!file_backed && (flags & MAP_STACK))
         return va;
 
     pa = vm_alloc_user_pages(npages);
@@ -324,6 +326,31 @@ int64 mm_mprotect(uint64 addr, uint64 length, int prot)
     return 0;
 }
 
+static int mm_map_lazy_page(uint64 page, int prot)
+{
+    uint64 pa, flags;
+
+    pa = vm_alloc_user_page();
+    if (!pa)
+        return -1;
+
+    flags = PTE_U | PTE_A | PTE_D;
+    if (prot & PROT_WRITE)
+        flags |= PTE_W | PTE_R;
+    else if (prot & PROT_READ)
+        flags |= PTE_R;
+    if (prot & PROT_EXEC)
+        flags |= PTE_X;
+    if (!(flags & (PTE_R | PTE_W | PTE_X)))
+        flags |= PTE_R;
+
+    if (vm_map_page(page, pa, flags) != 0) {
+        vm_free_user_page(pa);
+        return -1;
+    }
+    return 0;
+}
+
 /*
  * 用户态缺页：只处理匿名 mmap 保留区间里尚未分配 PTE 的页。
  * 已映射页的权限错误返回 -1，交回 trap.c 按 SIGSEGV 投递。
@@ -331,7 +358,7 @@ int64 mm_mprotect(uint64 addr, uint64 length, int prot)
 int mm_page_fault(uint64 va, int write, int exec)
 {
     pcb_t *p = process_mm_owner(curr_proc());
-    uint64 page, pa, flags;
+    uint64 page;
     int idx, prot;
 
     if (!p || !p->vm_root)
@@ -356,24 +383,42 @@ int mm_page_fault(uint64 va, int write, int exec)
         if (!(prot & (PROT_READ | PROT_WRITE)))
             return -1;
     }
+    return mm_map_lazy_page(page, prot);
+}
 
-    pa = vm_alloc_user_page();
-    if (!pa)
-        return -1;
+/*
+ * 内核即将读写用户缓冲区时调用：把范围内尚未映射的惰性页补好。
+ * 目前惰性页只来自 MAP_STACK（pthread 栈）；普通匿名 mmap 是
+ * 急切映射的，所以这里对它们直接跳过。
+ */
+int mm_touch_user(uint64 addr, uint64 len, int write)
+{
+    pcb_t *p = process_mm_owner(curr_proc());
+    uint64 start, end;
 
-    flags = PTE_U | PTE_A | PTE_D;
-    if (prot & PROT_WRITE)
-        flags |= PTE_W | PTE_R;
-    else if (prot & PROT_READ)
-        flags |= PTE_R;
-    if (prot & PROT_EXEC)
-        flags |= PTE_X;
-    if (!(flags & (PTE_R | PTE_W | PTE_X)))
-        flags |= PTE_R;
+    if (!p || !p->vm_root || len == 0)
+        return 0;
+    start = PGROUNDDOWN(addr);
+    end = PGROUNDUP(addr + len);
+    for (uint64 va = start; va < end; va += PGSIZE) {
+        int idx = mmap_prot_index(va);
+        int prot;
 
-    if (vm_map_page(page, pa, flags) != 0) {
-        vm_free_user_page(pa);
-        return -1;
+        if (idx < 0 || idx >= (int)MMAP_SLOT_PAGES)
+            break;
+        if (!mbit_test(p->mmap_bits, idx))
+            continue;
+        if (vm_user_page_mapped(p->vm_root, va))
+            continue;
+        prot = p->mmap_prot[idx] & 7;
+        if (write) {
+            if (!(prot & PROT_WRITE))
+                continue;
+        } else {
+            if (!(prot & (PROT_READ | PROT_WRITE)))
+                continue;
+        }
+        mm_map_lazy_page(va, prot);
     }
     return 0;
 }

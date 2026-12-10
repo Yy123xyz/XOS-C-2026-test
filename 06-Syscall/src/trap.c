@@ -139,8 +139,11 @@ void handle_exception() {
                 sig = SIGBUS;
 
             /*
-             * 匿名 mmap 按需分页：保留区间里还没有 PTE 的页，
-             * 在这里分配零页；映射成功后直接重试故障指令。
+             * 用户态按需分页：MAP_STACK 的 pthread 栈保留区间里
+             * 还没有 PTE 的页，在这里分配零页并重试。
+             * 不能对 S-mode 走这条路：trapentry 的 sscratch/trapframe
+             * 设计不支持内核态嵌套缺页。内核要写用户缓冲区的地方
+             * 统一先用 mm_touch_user() 预映射。
              */
             if (from_user && current_process && current_process->pid != 0 &&
                 (cause_code == LoadPageFault ||
