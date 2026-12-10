@@ -183,3 +183,23 @@ fs 路径/exec，最后 port process/scheduler/fork。
 
 串口实测：ptest fork 后子进程 exec /bin/hello 并退出，
 父进程 wait4 返回后继续打印。
+
+## 2026-12-11：向 busybox / glibc 用户态推进
+
+- 已用 Loongson 工具链交叉编译出 **LA static busybox**（glibc，静态）。
+- 内核侧已补齐：每进程 fd 表、ext4 openat/read/lseek/fstat/
+  getdents64、brk、mmap、readv/writev、clock_gettime、getrandom、
+  prlimit64、futex、sigaction/sigprocmask 等；exec 构造
+  argc/argv/envp/auxv 初始栈（含 AT_PHDR/AT_ENTRY/AT_RANDOM）。
+- 修了两个关键 bug：
+  - trap 入口 t1 在保存前被 csrxchg 当 mask 用掉 → 用户 t1 每次
+    trap 被写坏；
+  - 初始栈的 16 字节对齐 padding 插到了 argc 和 argv 之间，
+    glibc 把 padding 当 argv[0]。
+- 现状：raw syscall 程序（fork/exec/wait、open/read）全部正常；
+  **glibc static** 程序（含 busybox）在 `__ctype_init` 访问 TLS
+  时崩溃，`_dl_phdr/_dl_phnum` 已正确（auxv 没问题），怀疑是
+  老工具链静态 glibc 的 TLS/locale 初始化对启动环境有额外要求。
+- 官方镜像的 glibc/musl 二进制基本都是**动态链接**（带 ld.so），
+  所以下一步优先实现 **PT_INTERP**（加载解释器、AT_BASE/AT_ENTRY、
+  把主程序的信息传给 ld.so），这也是拿 LA 分的必经之路。

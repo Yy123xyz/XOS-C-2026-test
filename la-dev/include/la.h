@@ -187,7 +187,9 @@ int proc_exec(volatile uint64 *tf, uint64 path_uva, uint64 argv_uva,
 void proc_exit(volatile uint64 *tf, int status);
 int proc_wait(volatile uint64 *tf, int pid, uint64 status_uptr);
 void proc_schedule(void);
-void la_enter_user(uint64 root, uint64 entry);
+void la_enter_user(uint64 root, uint64 entry, uint64 sp);
+uint64 proc_boot_stack(uint64 root, uint64 entry, uint64 phdr_va,
+                       int phnum, int phent, const char *path);
 int proc_getpid(void);
 int proc_getppid(void);
 void la_tlb_refill_c(void);

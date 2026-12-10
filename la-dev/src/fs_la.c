@@ -358,6 +358,8 @@ static void map_anon_pages(uint64 va, uint64 len)
             p[i] = 0;
         la_map_page(la_pgd_root, v, pa, 3, 0);
     }
+    /* 新映射可能补上之前 refill 里填成 invalid 的奇偶页，必须刷 TLB */
+    __asm__ volatile("invtlb 0, $zero, $zero" ::: "memory");
 }
 
 uint64 fs_la_brk(uint64 addr)

@@ -264,7 +264,7 @@ uint64 la_get_user(uint64 uva, int len)
     return v;
 }
 
-static void la_launch(uint64 root, uint64 entry)
+static void la_launch(uint64 root, uint64 entry, uint64 sp)
 {
     /*
      * 用户态异常（syscall/时钟）进入内核时 QEMU 只清 PLV/IE，
@@ -296,9 +296,8 @@ static void la_launch(uint64 root, uint64 entry)
     csr_write(CSR_TLBRERA, (entry & ~3ULL) | 1);       /* ISTLBR=1 */
     csr_write(CSR_TLBRPRMD, PRMD_PLV3 | CRMD_IE);      /* PPLV=3, PIE=1 */
 
-    __asm__ volatile(
-        "li.d $sp, 0x2ffffff0\n\t"
-        "ertn\n\t");
+    __asm__ volatile("move $sp, %0" :: "r"(sp) : "memory");
+    __asm__ volatile("ertn");
     for (;;)
         ;
 }
@@ -312,7 +311,7 @@ void la_run_user(const void *img, uint64 size)
         return;
     }
     la_pgd_root = root;
-    la_launch(root, entry);
+    la_launch(root, entry, USER_STACK_TOP - 16);
 }
 
 /* 从 ext4 直接加载 ELF，返回 root 和 entry（不进入用户态） */
@@ -399,9 +398,9 @@ int la_load_elf_image(const void *img, uint64 size, uint64 *out_root,
 }
 
 /* 首次进入用户态（boot 还在 DA 模式，需要 TLBR 的 ertn 路径） */
-void la_enter_user(uint64 root, uint64 entry)
+void la_enter_user(uint64 root, uint64 entry, uint64 sp)
 {
-    la_launch(root, entry);
+    la_launch(root, entry, sp);
 }
 
 int la_exec_ext4(const char *path)
@@ -416,6 +415,6 @@ int la_exec_ext4(const char *path)
     uart_puts(" entry=");
     uart_puthex(entry);
     uart_puts("\n");
-    la_launch(root, entry);
+    la_launch(root, entry, USER_STACK_TOP - 16);
     return 0;
 }

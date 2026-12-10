@@ -162,32 +162,26 @@ static uint64 build_user_stack(uint64 root, uint64 entry, uint64 phdr_va,
     /* 字符串（从高地址往下放） */
     for (i = envc - 1; i >= 0; i--) {
         int n = (int)strlen(envs[i]) + 1;
+        int k;
 
         top -= (uint64)n;
-        {
-            int k;
-
-            for (k = 0; k < n; k++)
-                la_put_user(top + k, (uint64)(unsigned char)envs[i][k], 1);
-        }
+        for (k = 0; k < n; k++)
+            la_put_user(top + k, (uint64)(unsigned char)envs[i][k], 1);
         envp[i] = top;
     }
     for (i = argc - 1; i >= 0; i--) {
         int n = (int)strlen(args[i]) + 1;
+        int k;
 
         top -= (uint64)n;
-        {
-            int k;
-
-            for (k = 0; k < n; k++)
-                la_put_user(top + k, (uint64)(unsigned char)args[i][k], 1);
-        }
+        for (k = 0; k < n; k++)
+            la_put_user(top + k, (uint64)(unsigned char)args[i][k], 1);
         argp[i] = top;
     }
 
     top &= ~15ULL;
 
-    /* auxv: PAGESZ, RANDOM, UID/EUID/GID/EGID, CLKTCK, ENTRY, PHDR, NULL */
+    /* auxv */
     {
         uint64 aux[32];
         int na = 0;
@@ -206,6 +200,15 @@ static uint64 build_user_stack(uint64 root, uint64 entry, uint64 phdr_va,
             aux[na++] = 5; aux[na++] = (uint64)phnum;
         }
         aux[na++] = 0; aux[na++] = 0;              /* AT_NULL */
+
+        /* 用 auxv 上方的 8 字节 padding 把最终 sp 调成 16 对齐 */
+        {
+            uint64 total = 8 + (uint64)(argc + 1) * 8 +
+                           (uint64)(envc + 1) * 8 + (uint64)na * 8;
+
+            if ((top - total) & 15)
+                top -= 8;
+        }
         top -= (uint64)na * 8;
         for (i = 0; i < na; i++)
             la_put_user(top + (uint64)i * 8, aux[i], 8);
@@ -223,14 +226,22 @@ static uint64 build_user_stack(uint64 root, uint64 entry, uint64 phdr_va,
         la_put_user(top + (uint64)i * 8, argp[i], 8);
     la_put_user(top + (uint64)argc * 8, 0, 8);
 
-    /* argc */
+    /* argc 紧跟在 argv 前面 */
     top -= 8;
     la_put_user(top, (uint64)argc, 8);
-
-    /* 保持 16 字节对齐 */
-    if (top & 15)
-        top -= 8;
     return top;
+}
+
+uint64 proc_boot_stack(uint64 root, uint64 entry, uint64 phdr_va,
+                       int phnum, int phent, const char *path)
+{
+    static char a[1][256];
+    int i;
+
+    for (i = 0; i < 255 && path[i]; i++)
+        a[0][i] = path[i];
+    a[0][i] = 0;
+    return build_user_stack(root, entry, phdr_va, phnum, phent, a, 1, 0, 0);
 }
 
 int proc_exec(volatile uint64 *tf, uint64 path_uva, uint64 argv_uva,
