@@ -1,5 +1,8 @@
 #include "la.h"
 #include "virtio_pci.h"
+#include "ext4.h"
+
+static char filebuf[256];
 
 static unsigned char secbuf[512];
 
@@ -52,10 +55,28 @@ void la_main(void)
         uart_puts("[blk] read failed\n");
     }
 
+    if (ext4_init() != 0) {
+        uart_puts("[ext4] init failed\n");
+    } else {
+        uint32 n = 0;
+
+        if (ext4_read_file("/hello.txt", filebuf, sizeof(filebuf) - 1,
+                           &n) == 0) {
+            filebuf[n] = 0;
+            uart_puts("[ext4] /hello.txt: ");
+            uart_puts(filebuf);
+        } else {
+            uart_puts("[ext4] read /hello.txt failed\n");
+        }
+    }
+
     /* 先把定时器停掉，隔离用户态问题 */
     csr_write(CSR_ECFG, 0);
     csr_write(CSR_TCFG, 0);
 
+    if (ext4_present() && la_exec_ext4("/bin/hello") == 0) {
+        /* la_exec_ext4 不返回 */
+    }
     la_run_user((const void *)USERBIN_ADDR, USERBIN_MAX);
 
     for (;;)

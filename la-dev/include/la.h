@@ -133,6 +133,7 @@ uint64 la_map_page(uint64 root, uint64 va, uint64 pa, uint64 plv, int exec);
 uint64 la_pte_lookup(uint64 root, uint64 va);
 uint64 la_va_to_pa(uint64 va);
 void la_run_user(const void *img, uint64 size);
+int la_exec_ext4(const char *path);
 void la_tlb_refill_c(void);
 
 #endif

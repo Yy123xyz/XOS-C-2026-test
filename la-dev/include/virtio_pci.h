@@ -13,6 +13,9 @@ void pci_write32(int bus, int dev, int fn, int off, uint32 val);
 
 /* 找 virtio-blk-pci 并初始化；成功返回 0 */
 int virtio_blk_init(void);
+int virtio_blk_present(void);
+
+#define VIRTIO_SECTOR_SIZE 512
 /* 读 count 个 512B 扇区到 buf（物理地址/恒等地址） */
 int virtio_blk_read(uint64 sector, void *buf, uint32 count);
 

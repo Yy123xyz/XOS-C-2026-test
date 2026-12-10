@@ -1,4 +1,5 @@
 #include "la.h"
+#include "ext4.h"
 
 #define USER_STACK_TOP 0x30000000UL
 
@@ -15,6 +16,11 @@ struct elf_phdr {
     uint32 type, flags;
     uint64 offset, vaddr, paddr, filesz, memsz, align;
 };
+
+#define EXEC_MAX_PH 16
+
+static struct elf_ehdr exec_ehdr;
+static struct elf_phdr exec_phdrs[EXEC_MAX_PH];
 
 static void page_zero(uint64 pa)
 {
@@ -152,17 +158,9 @@ static uint64 load_elf(uint64 root, const uint8 *img, uint64 size)
     return eh->entry;
 }
 
-void la_run_user(const void *img, uint64 size)
+static void la_launch(uint64 root, uint64 entry)
 {
-    uint64 entry, v, root;
-
-    root = new_table();
-    la_pgd_root = root;
-    entry = load_elf(root, (const uint8 *)img, size);
-    if (!entry) {
-        uart_puts("[elf] load failed\n");
-        return;
-    }
+    uint64 v;
 
     /* 用户栈：4 页，可写不可执行 */
     for (v = USER_STACK_TOP - 4 * PAGE_SIZE; v < USER_STACK_TOP;
@@ -210,4 +208,78 @@ void la_run_user(const void *img, uint64 size)
         "ertn\n\t");
     for (;;)
         ;
+}
+
+void la_run_user(const void *img, uint64 size)
+{
+    uint64 entry, root = new_table();
+
+    la_pgd_root = root;
+    entry = load_elf(root, (const uint8 *)img, size);
+    if (!entry) {
+        uart_puts("[elf] load failed\n");
+        return;
+    }
+    la_launch(root, entry);
+}
+
+/* 从 ext4 直接加载并执行 ELF（避免把整个文件读进内核缓冲） */
+int la_exec_ext4(const char *path)
+{
+    uint32 ino;
+    uint8 type;
+    uint64 size, entry, root, v;
+    int n, i;
+
+    if (!ext4_present() || ext4_lookup(path, &ino, &type, &size) != 0)
+        return -1;
+    if (ext4_read(ino, 0, &exec_ehdr, sizeof(exec_ehdr)) !=
+        (int)sizeof(exec_ehdr))
+        return -1;
+    if (exec_ehdr.machine != 258 || exec_ehdr.phnum == 0 ||
+        exec_ehdr.phnum > EXEC_MAX_PH)
+        return -1;
+    n = exec_ehdr.phnum * exec_ehdr.phentsize;
+    if (n > (int)sizeof(exec_phdrs))
+        return -1;
+    if (ext4_read(ino, exec_ehdr.phoff, exec_phdrs, n) != n)
+        return -1;
+
+    root = new_table();
+    la_pgd_root = root;
+
+    for (i = 0; i < exec_ehdr.phnum; i++) {
+        struct elf_phdr *ph = &exec_phdrs[i];
+
+        if (ph->type != 1 || ph->memsz == 0)
+            continue;
+        for (v = ph->vaddr & ~(PAGE_SIZE - 1);
+             v < ph->vaddr + ph->memsz; v += PAGE_SIZE) {
+            uint64 pa = pmm_alloc_page();
+            uint64 va0 = v < ph->vaddr ? ph->vaddr : v;
+            uint64 va1 = v + PAGE_SIZE;
+            uint64 fend = ph->vaddr + ph->filesz;
+
+            page_zero(pa);
+            if (va1 > fend)
+                va1 = fend;
+            if (va0 < va1) {
+                uint64 off = ph->offset + (va0 - ph->vaddr);
+
+                if (ext4_read(ino, off, (void *)(pa + (va0 - v)),
+                              (uint32)(va1 - va0)) < 0)
+                    return -1;
+            }
+            la_map_page(root, v, pa, 3, 1);
+        }
+    }
+
+    entry = exec_ehdr.entry;
+    uart_puts("[exec] ");
+    uart_puts(path);
+    uart_puts(" entry=");
+    uart_puthex(entry);
+    uart_puts("\n");
+    la_launch(root, entry);
+    return 0;
 }

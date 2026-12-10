@@ -359,6 +359,11 @@ int virtio_blk_init(void)
     return 0;
 }
 
+int virtio_blk_present(void)
+{
+    return g_blk_ok;
+}
+
 int virtio_blk_read(uint64 sector, void *buf, uint32 count)
 {
     volatile struct virtq_desc *desc = (volatile struct virtq_desc *)g_desc_pa;

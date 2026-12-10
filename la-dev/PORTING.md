@@ -88,7 +88,7 @@ make -C la-dev clean && make -C la-dev BASE=0x9000000000200000
 1. hello + UART ✅
 2. EENTRY + 时钟中断 + 异常入口 ✅
 3. 物理内存、页表、用户 ELF ✅（静态 ELF + write/exit，含软件 TLB refill）
-4. virtio-pci 块设备 ✅（已能读 ext4 超级块）；ext4 文件读取待做
+4. virtio-blk-pci + ext4 只读 + 从磁盘 exec ELF ✅
 5. fork/exec/信号/wait4
 6. 改名 `la/` 接入顶层 Makefile，跟着评测迭代
 
@@ -150,3 +150,15 @@ make -C la-dev clean && make -C la-dev BASE=0x9000000000200000
 
 下一步：把 RV 的 ext4.c（读只读）接上 `virtio_blk_read`，再做
 fs 路径/exec，最后 port process/scheduler/fork。
+
+
+## 里程碑 4 完成：ext4 + 从磁盘 exec
+
+- 直接复用 RV 的 `ext4.c`（507 行，架构无关），接上
+  `virtio_blk_read`；`/hello.txt` 内容读取成功。
+- 新增 `la_exec_ext4(path)`：不把整个 ELF 读进内核缓冲，而是
+  读 ehdr/phdr 后按页 `ext4_read` 到新分配的物理页，省内存。
+- 本地实测：`/bin/hello`（LA static ELF）从 ext4 加载并跑出
+  "hello from LA user mode"。
+- 内核 `.bss` 现在到 ~0x20c900，固定数据区仍在 0x218000 以上，
+  不冲突。
