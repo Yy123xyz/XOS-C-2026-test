@@ -15,11 +15,11 @@
 /* 单个测试脚本默认最长运行时间：超时就放弃该组，继续下一组 */
 #define SCRIPT_LIMIT_SEC 30ULL
 /*
- * 非优先组的总时间预算：防止多个挂死组把评测拖过超时。
- * iozone（约 220s）+ lmbench（最多 120s）之后还要给 ltp 留 60s；
- * 420s 是“跑完 iozone/lmbench 后仍能启动 ltp”的最小值。
+ * 平台评测配置 qemu.timeout=7200（2 小时），自设预算可以放宽：
+ * lmbench 240 + iozone 2×600 + ltp 300 + cyclictest ≈ 1750s。
+ * 以前 420s 会让两次 iozone 直接吃光预算，lmbench/ltp 被整组跳过。
  */
-#define TOTAL_BUDGET_SEC 420ULL
+#define TOTAL_BUDGET_SEC 1800ULL
 #define TIMEBASE_HZ 10000000ULL
 
 /* 不同组给不同的时间片：libc-test 测点最多、最值得多跑一会 */
@@ -31,25 +31,23 @@ static uint64 script_limit_sec(const char *name)
     if (strcmp(name, "libcbench_testcode.sh") == 0)
         return 150;
     /*
-     * lmbench 用内核注入的 ENOUGH=30000 跳过秒级自动校准；
-     * 本地 TCG 下前 17 项约 60s、lat_fs 约 50s，120s 能跑完大部分；
-     * 超过就放弃以免拖垮总预算。
+     * lmbench 用内核注入的 ENOUGH=10000 跳过秒级自动校准；
+     * 本地 QEMU 6.2 整组 36 项约 86s，平台 9.2 留 240s 余量。
      */
     if (strcmp(name, "lmbench_testcode.sh") == 0)
-        return 120;
+        return 240;
     /*
      * ltp 脚本会遍历 ltp/testcases/bin 下的所有测试并逐个 fork/exec，
-     * 30s 默认值跑不到 END，给 60s 让尽量多的 CASE 输出 RUN/FAIL。
+     * 平台给 300s 让尽量多的 CASE 输出 RUN/FAIL（被预算挤掉时另说）。
      */
     if (strcmp(name, "ltp_testcode.sh") == 0)
-        return 60;
+        return 300;
     /*
-     * iozone 一次要跑 8 组（自动 4MB + 7 组 -t 4）。自动那组
-     * 只在 4MB 上扫各种 record size，很慢；-t 4 的 20 个计分行
-     * 才是评分项，给足时间跑完。
+     * iozone 一次要跑 8 组（自动 4MB + 7 组 -t 4）。平台实测每个
+     * -t 4 子组约 50-70s，7 组约 420s；240s 只能跑一半，给 600s。
      */
     if (strcmp(name, "iozone_testcode.sh") == 0)
-        return 240;
+        return 600;
     return SCRIPT_LIMIT_SEC;
 }
 
@@ -741,8 +739,8 @@ void run_tests_from_disk(void)
         static const char *order[] = {
             "basic_testcode.sh", "lua_testcode.sh", "busybox_testcode.sh",
             "libctest_testcode.sh", "libcbench_testcode.sh",
-            "cyclictest_testcode.sh", "iozone_testcode.sh",
-            "lmbench_testcode.sh", "ltp_testcode.sh",
+            "cyclictest_testcode.sh", "lmbench_testcode.sh",
+            "iozone_testcode.sh", "ltp_testcode.sh",
             "netperf_testcode.sh", "iperf_testcode.sh",
         };
         const int norder = (int)(sizeof(order) / sizeof(order[0]));
