@@ -1,0 +1,213 @@
+#include "la.h"
+
+#define USER_STACK_TOP 0x30000000UL
+
+struct elf_ehdr {
+    uint8 ident[16];
+    uint16 type, machine;
+    uint32 version;
+    uint64 entry, phoff, shoff;
+    uint32 flags;
+    uint16 ehsize, phentsize, phnum, shentsize, shnum, shstrndx;
+};
+
+struct elf_phdr {
+    uint32 type, flags;
+    uint64 offset, vaddr, paddr, filesz, memsz, align;
+};
+
+static void page_zero(uint64 pa)
+{
+    uint8 *p = (uint8 *)pa;
+    uint64 i;
+
+    for (i = 0; i < PAGE_SIZE; i++)
+        p[i] = 0;
+}
+
+static uint64 new_table(void)
+{
+    uint64 pa = pmm_alloc_page();
+
+    page_zero(pa);
+    return pa;
+}
+
+uint64 la_map_page(uint64 root, uint64 va, uint64 pa, uint64 plv, int exec)
+{
+    uint64 i2 = (va >> 30) & 0x1ff;
+    uint64 i1 = (va >> 21) & 0x1ff;
+    uint64 i0 = (va >> 12) & 0x1ff;
+    uint64 *t2 = (uint64 *)root;
+    uint64 *t1, *t0;
+
+    if (!(t2[i2] & PTE_V)) {
+        uint64 nt = new_table();
+
+        t2[i2] = nt | PTE_V;
+    }
+    t1 = (uint64 *)(t2[i2] & ~(PAGE_SIZE - 1));
+    if (!(t1[i1] & PTE_V)) {
+        uint64 nt = new_table();
+
+        t1[i1] = nt | PTE_V;
+    }
+    t0 = (uint64 *)(t1[i1] & ~(PAGE_SIZE - 1));
+    t0[i0] = (pa & ~(PAGE_SIZE - 1)) | PTE_V | PTE_D |
+             PTE_PLV(plv) | PTE_MAT | (exec ? 0 : PTE_NX);
+    return 0;
+}
+
+uint64 la_pte_lookup(uint64 root, uint64 va)
+{
+    uint64 i2 = (va >> 30) & 0x1ff;
+    uint64 i1 = (va >> 21) & 0x1ff;
+    uint64 i0 = (va >> 12) & 0x1ff;
+    uint64 *t2 = (uint64 *)root;
+    uint64 *t1, *t0;
+
+    if (!(t2[i2] & PTE_V))
+        return 0;
+    t1 = (uint64 *)(t2[i2] & ~(PAGE_SIZE - 1));
+    if (!(t1[i1] & PTE_V))
+        return 0;
+    t0 = (uint64 *)(t1[i1] & ~(PAGE_SIZE - 1));
+    return (t0[i0] & PTE_V) ? t0[i0] : 0;
+}
+
+uint64 la_va_to_pa(uint64 va)
+{
+    uint64 pte = la_pte_lookup(la_pgd_root, va);
+
+    if (!pte)
+        return 0;
+    /* PTE 高位是 NX/NR/MAT 等标志，物理地址只有低 48 位 */
+    return ((pte & 0x0000fffffffff000ULL) | (va & (PAGE_SIZE - 1)));
+}
+
+void la_copy_user(void *dst, uint64 uva, uint64 len)
+{
+    uint8 *d = (uint8 *)dst;
+
+    while (len) {
+        uint64 pa = la_va_to_pa(uva);
+        uint64 off = uva & (PAGE_SIZE - 1);
+        uint64 n = PAGE_SIZE - off;
+        uint64 i;
+
+        if (n > len)
+            n = len;
+        if (!pa) {          /* 未映射：用 0 填充，避免内核异常 */
+            for (i = 0; i < n; i++)
+                d[i] = 0;
+        } else {
+            for (i = 0; i < n; i++)
+                d[i] = ((uint8 *)pa)[i];
+        }
+        d += n;
+        uva += n;
+        len -= n;
+    }
+}
+
+static uint64 load_elf(uint64 root, const uint8 *img, uint64 size)
+{
+    const struct elf_ehdr *eh = (const struct elf_ehdr *)img;
+    const struct elf_phdr *ph;
+    uint64 i;
+
+    if (size < sizeof(*eh) || eh->machine != 258) {   /* EM_LOONGARCH */
+        uart_puts("[elf] bad image\n");
+        return 0;
+    }
+
+    for (i = 0; i < eh->phnum; i++) {
+        uint64 off = eh->phoff + i * eh->phentsize;
+        uint64 v, end;
+
+        if (off + sizeof(*ph) > size)
+            break;
+        ph = (const struct elf_phdr *)(img + off);
+        if (ph->type != 1 || ph->memsz == 0)       /* PT_LOAD */
+            continue;
+
+        v = ph->vaddr & ~(PAGE_SIZE - 1);
+        end = ph->vaddr + ph->memsz;
+        for (; v < end; v += PAGE_SIZE) {
+            uint64 pa = pmm_alloc_page();
+            uint64 k;
+
+            page_zero(pa);
+            for (k = 0; k < PAGE_SIZE; k++) {
+                uint64 va = v + k;
+
+                if (va >= ph->vaddr && va < ph->vaddr + ph->filesz &&
+                    ph->offset + (va - ph->vaddr) < size)
+                    ((uint8 *)pa)[k] =
+                        img[ph->offset + (va - ph->vaddr)];
+            }
+            la_map_page(root, v, pa, 3, 1);
+        }
+    }
+    return eh->entry;
+}
+
+void la_run_user(const void *img, uint64 size)
+{
+    uint64 entry, v, root;
+
+    root = new_table();
+    la_pgd_root = root;
+    entry = load_elf(root, (const uint8 *)img, size);
+    if (!entry) {
+        uart_puts("[elf] load failed\n");
+        return;
+    }
+
+    /* 用户栈：4 页，可写不可执行 */
+    for (v = USER_STACK_TOP - 4 * PAGE_SIZE; v < USER_STACK_TOP;
+         v += PAGE_SIZE) {
+        uint64 pa = pmm_alloc_page();
+
+        page_zero(pa);
+        la_map_page(root, v, pa, 3, 0);
+    }
+
+    /*
+     * 用户态异常（syscall/时钟）进入内核时 QEMU 只清 PLV/IE，
+     * CRMD.PG 保持 1：trap 入口是在开分页的 PLV0 下跑的。
+     * 所以把内核代码/固定数据区/UART 也恒等映射进用户页表（PLV0）。
+     */
+    for (v = 0x200000; v < 0x240000; v += PAGE_SIZE)
+        la_map_page(root, v, v, 0, 1);
+    la_map_page(root, 0x1fe00000, 0x1fe00000, 0, 0);
+
+    /* QEMU 把 CSR_PGD 标记为只读（写会触发 INE），
+     * 页表基址写 PGDL/PGDH 即可；我们的软件遍历用 la_pgd_root。 */
+    csr_write(CSR_PGDL, root);
+    csr_write(CSR_PGDH, 0);
+    csr_write(CSR_ASID, 0);
+    csr_write(CSR_EUEN, 1);              /* FPE */
+
+    /* ertn 后：PLV3、开中断、开分页 */
+    csr_write(CSR_PRMD, PRMD_PLV3 | CRMD_IE | PRMD_PG);
+    csr_write(CSR_ERA, entry);
+
+    uart_puts("[user] entering at ");
+    uart_puthex(entry);
+    uart_puts("\n");
+
+    /*
+     * 普通 ertn 只恢复 PLV/IE，不会把 CRMD 从 DA=1/PG=0 切到分页模式。
+     * 借用 TLBR refill 的 ertn 路径（ISTLBR=1）完成"首次进入用户态"：
+     * 它会自动 CRMD.DA=0、PG=1，并从 TLBRPRMD 恢复 PLV/IE。
+     */
+    csr_write(CSR_TLBRERA, (entry & ~3ULL) | 1);       /* ISTLBR=1 */
+    csr_write(CSR_TLBRPRMD, PRMD_PLV3 | CRMD_IE);      /* PPLV=3, PIE=1 */
+
+    __asm__ volatile(
+        "li.d $sp, 0x2ffffff0\n\t"
+        "ertn\n\t");
+    for (;;)
+        ;
+}

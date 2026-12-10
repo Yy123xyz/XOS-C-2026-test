@@ -1,14 +1,18 @@
 /*
  * LoongArch 异常/中断入口。
  *
- * 约定：内核态始终让 $tp 指向 trap_ctx（32 个 GPR + 4 个 CSR）。
- * 这样入口不需要额外 scratch 寄存器，就能保存所有通用寄存器。
- * 以后用户态进来时，再用 CSR.SAVE0 把 $tp 从用户值切到这里。
+ * 用 CSR.SAVE2 保存进入前的 $tp，并把它换成内核的 trap_ctx 指针：
+ *   csrwr $tp, SAVE2   // SAVE2 预置为 &trap_ctx
+ * 这样无论 trap 来自内核（tp=&trap_ctx）还是用户（tp=TLS），
+ * 出口再做一次同样的交换即可恢复。
  */
+
     .section .text.trap, "ax"
     .align 12
     .globl _trap_entry
 _trap_entry:
+    csrwr $tp, 0x32
+
     st.d $ra, $tp, 8
     st.d $sp, $tp, 24
     st.d $a0, $tp, 32
@@ -49,6 +53,11 @@ _trap_entry:
     csrrd $t0, 0x7            /* BADV */
     st.d $t0, $tp, 280
 
+    /* trap 可能来自用户态：$sp 是用户虚拟地址，而入口在 DA 模式
+     * 下只能访问物理地址，必须切到内核 trap 栈再调 C。 */
+    li.d $t0, 0x228000
+    move $sp, $t0
+
     bl la_trap_c
 
     ld.d $t0, $tp, 256
@@ -86,4 +95,65 @@ _trap_entry:
     ld.d $s7, $tp, 240
     ld.d $s8, $tp, 248
     ld.d $t0, $tp, 96
+
+    csrwr $tp, 0x32           /* 恢复进入前的 $tp */
+    ertn
+
+/*
+ * TLB refill 入口：QEMU/硬件不做页表遍历，miss 时跳到 TLBRENTRY。
+ * 我们在 C 里用普通 load 遍历自己的页表，填 TLBEHI/LO0/LO1 后
+ * 执行 tlbfill。
+ *   SAVE3 预置为 &refill_ctx，交换后 $tp 可用作基址。
+ */
+    .section .text.tlbr, "ax"
+    .align 12
+    .globl _tlbr_entry
+_tlbr_entry:
+    csrwr $tp, 0x33
+
+    st.d $ra, $tp, 0
+    st.d $sp, $tp, 8
+    st.d $a0, $tp, 16
+    st.d $a1, $tp, 24
+    st.d $a2, $tp, 32
+    st.d $a3, $tp, 40
+    st.d $a4, $tp, 48
+    st.d $a5, $tp, 56
+    st.d $a6, $tp, 64
+    st.d $a7, $tp, 72
+    st.d $t0, $tp, 80
+    st.d $t1, $tp, 88
+    st.d $t2, $tp, 96
+    st.d $t3, $tp, 104
+    st.d $t4, $tp, 112
+    st.d $t5, $tp, 120
+    st.d $t6, $tp, 128
+    st.d $t7, $tp, 136
+    st.d $t8, $tp, 144
+
+    li.d $t0, 0x22c000
+    move $sp, $t0
+    bl la_tlb_refill_c
+
+    ld.d $sp, $tp, 8
+    ld.d $ra, $tp, 0
+    ld.d $a0, $tp, 16
+    ld.d $a1, $tp, 24
+    ld.d $a2, $tp, 32
+    ld.d $a3, $tp, 40
+    ld.d $a4, $tp, 48
+    ld.d $a5, $tp, 56
+    ld.d $a6, $tp, 64
+    ld.d $a7, $tp, 72
+    ld.d $t0, $tp, 80
+    ld.d $t1, $tp, 88
+    ld.d $t2, $tp, 96
+    ld.d $t3, $tp, 104
+    ld.d $t4, $tp, 112
+    ld.d $t5, $tp, 120
+    ld.d $t6, $tp, 128
+    ld.d $t7, $tp, 136
+    ld.d $t8, $tp, 144
+
+    csrwr $tp, 0x33
     ertn

@@ -2,33 +2,84 @@
 #define LA_H
 
 typedef unsigned long long uint64;
+typedef unsigned int uint32;
+typedef unsigned char uint8;
+typedef unsigned short uint16;
+typedef unsigned long uintptr;
+typedef long long int64;
 
 /* LoongArch virt 机器的 NS16550 串口 */
 #define UART_BASE 0x1fe001e0UL
 
 /* CSR 编号 */
-#define CSR_CRMD    0x0
-#define CSR_PRMD    0x1
-#define CSR_EUEN    0x2
-#define CSR_ECFG    0x4
-#define CSR_ESTAT   0x5
-#define CSR_ERA     0x6
-#define CSR_BADV    0x7
-#define CSR_EENTRY  0xc
-#define CSR_TCFG    0x41
-#define CSR_TVAL    0x42
-#define CSR_TICLR   0x44
+#define CSR_CRMD      0x0
+#define CSR_PRMD      0x1
+#define CSR_EUEN      0x2
+#define CSR_ECFG      0x4
+#define CSR_ESTAT     0x5
+#define CSR_ERA       0x6
+#define CSR_BADV      0x7
+#define CSR_EENTRY    0xc
+#define CSR_SAVE0     0x30
+#define CSR_SAVE1     0x31
+#define CSR_SAVE2     0x32
+#define CSR_SAVE3     0x33
+#define CSR_PGDL      0x19
+#define CSR_PGDH      0x1a
+#define CSR_PGD       0x1b
+#define CSR_ASID      0x18
+#define CSR_TLBRENTRY 0x88
+#define CSR_TLBRBADV  0x89
+#define CSR_TLBRERA   0x8a
+#define CSR_TLBRELO0  0x8c
+#define CSR_TLBRELO1  0x8d
+#define CSR_TLBREHI   0x8e
+#define CSR_TLBRPRMD  0x8f
+#define CSR_TCFG      0x41
+#define CSR_TICLR     0x44
 
-/* CRMD/PRMD 位 */
+/* CRMD/PRMD 位：PLV=0-1, IE=2, DA=3, PG=4 */
 #define CRMD_IE     (1UL << 2)
+#define PRMD_PG     (1UL << 4)
+#define PRMD_PLV3   3UL
+
 /* ECFG：定时器中断使能位 = IRQ_TIMER = 11 */
 #define ECFG_TIMER  (1UL << 11)
 
 /* 定时器：QEMU virt 恒定 100MHz（10ns/tick） */
 #define TIMER_HZ    100000000UL
-/* TCFG: En=bit0, Periodic=bit1, InitVal=bits2..47 */
 #define TCFG_EN        1UL
 #define TCFG_PERIODIC  2UL
+
+/* LA64 PTE / TLB entry 位（与 QEMU TLBENTRY 一致） */
+#define PTE_V      (1UL << 0)
+#define PTE_D      (1UL << 1)
+#define PTE_PLV(s) (((uint64)(s) & 3) << 2)
+#define PTE_MAT    (1UL << 4)          /* 1 = coherent cached */
+#define PTE_NX     (1UL << 62)
+
+#define PAGE_SIZE  4096UL
+
+/*
+ * 固定物理地址布局（全部在 1MB..2MB 的空闲 RAM 里，内核从 0x200000 开始）：
+ * 老版 LoongArch 工具链在自定义链接脚本下对全局符号的 GOT/PCREL
+ * 重定位计算有 bug（取到的地址会偏），所以和汇编共享的数据结构
+ * 一律用固定地址，不经过符号解析。
+ */
+#define TRAP_CTX_ADDR      0x218000UL
+#define REFILL_CTX_ADDR    0x21c000UL
+#define TRAP_STACK_TOP     0x228000UL
+#define REFILL_STACK_TOP   0x22c000UL
+#define PGD_ROOT_ADDR      0x220000UL
+#define USERBIN_ADDR       0x300000UL
+#define USERBIN_MAX        0x10000UL
+#define BOOT_STACK_TOP     0x240000UL
+#define PMM_START_ADDR     0x400000UL
+#define TRAP_ENTRY_ADDR    0x201000UL
+#define TLBR_ENTRY_ADDR    0x202000UL
+
+#define trap_ctx   ((volatile unsigned long long *)TRAP_CTX_ADDR)
+#define la_pgd_root (*(volatile unsigned long long *)PGD_ROOT_ADDR)
 
 static inline uint64 csr_read(int csr)
 {
@@ -72,5 +123,16 @@ static inline void uart_puthex(uint64 v)
     for (i = 60; i >= 0; i -= 4)
         uart_putc(h[(v >> i) & 0xf]);
 }
+
+/* pmm.c */
+uint64 pmm_alloc_page(void);
+
+/* vm.c */
+void la_copy_user(void *dst, uint64 uva, uint64 len);
+uint64 la_map_page(uint64 root, uint64 va, uint64 pa, uint64 plv, int exec);
+uint64 la_pte_lookup(uint64 root, uint64 va);
+uint64 la_va_to_pa(uint64 va);
+void la_run_user(const void *img, uint64 size);
+void la_tlb_refill_c(void);
 
 #endif

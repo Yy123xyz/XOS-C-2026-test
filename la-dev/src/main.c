@@ -1,7 +1,6 @@
 #include "la.h"
 
-extern char _trap_entry[];
-extern unsigned long long trap_ctx[36];
+
 
 static void uart_init(void)
 {
@@ -20,10 +19,6 @@ void la_main(void)
     uart_puts("\n[XOS-C] LoongArch bring-up OK\n");
     uart_puts("[XOS-C] enabling timer trap...\n");
 
-    /* $tp 永久指向 trap_ctx；入口汇编依赖这个约定 */
-    __asm__ volatile("move $tp, %0" :: "r"(&trap_ctx));
-
-    csr_write(CSR_EENTRY, (unsigned long long)_trap_entry);
     csr_write(CSR_ECFG, ECFG_TIMER);
 
     /*
@@ -39,8 +34,15 @@ void la_main(void)
 
     uart_puts("[XOS-C] timer armed, idling\n");
 
+
     /* 验证异常入口：ecall 应该被 trap 打印并跳过 */
     __asm__ volatile("li.w $a7, 0x1234\n\tsyscall 0");
+
+    /* 先把定时器停掉，隔离用户态问题 */
+    csr_write(CSR_ECFG, 0);
+    csr_write(CSR_TCFG, 0);
+
+    la_run_user((const void *)USERBIN_ADDR, USERBIN_MAX);
 
     for (;;)
         __asm__ volatile("idle 0");

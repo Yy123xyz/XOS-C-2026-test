@@ -87,7 +87,7 @@ make -C la-dev clean && make -C la-dev BASE=0x9000000000200000
 
 1. hello + UART ✅
 2. EENTRY + 时钟中断 + 异常入口 ✅
-3. 物理内存、页表（LA 三级页表 + CSR.PGD）、用户 ELF
+3. 物理内存、页表、用户 ELF ✅（静态 ELF + write/exit，含软件 TLB refill）
 4. virtio-pci 块设备 + ext4 只读
 5. fork/exec/信号/wait4
 6. 改名 `la/` 接入顶层 Makefile，跟着评测迭代
@@ -98,3 +98,33 @@ make -C la-dev clean && make -C la-dev BASE=0x9000000000200000
 - 定时器频率（QEMU virt 通常 100MHz，需用 CPUCFG 或实测确认）；
 - 中断控制器：LA virt 用 EXTIOI + PCH-PIC，接 PCI virtio 时需要；
 - 用户态信号的 sigcontext/ucontext 偏移（LA ABI 与 RV 完全不同）。
+
+
+## 里程碑 3 踩到/解决的坑（2026-12-11）
+
+- **QEMU 不做硬件页表遍历**：TLB miss 时抛 PIL/PIS/PIF 并把
+  `TLBRERA.ISTLBR=1`，跳 `CSR.TLBRENTRY`（0x88），必须由软件
+  `lddir/ldpte/tlbfill` 或自己遍历页表后 `tlbfill`。我们采用后者：
+  `la_tlb_refill_c()` 在 DA 模式下用普通 load 遍历自己的三级页表，
+  填 `TLBREHI/LO0/LO1` 后 `tlbfill`。
+- **TLB 一项覆盖 8KB 奇偶页对**：LO0 是 `badv & ~0x1fff` 页，
+  LO1 是 +0x1000，不是从 `badv & ~0xfff` 开始。
+- **普通 `ertn` 只恢复 PLV/IE**，不会把 CRMD 从 DA=1/PG=0 切到
+  分页模式。首次进入用户态借用 TLBR 的 ertn 路径：
+  `TLBRERA=(entry&~3)|1; TLBRPRMD=PLV3|IE; ertn`，QEMU 会自动
+  `CRMD.DA=0, PG=1`。
+- **用户态异常进入内核时 CRMD.PG 保持 1**（只清 PLV/IE），所以
+  trap 入口是在"开分页的 PLV0"下跑的：用户页表里必须能映射
+  内核代码、固定数据区和 UART；`la_tlb_refill_c` 对
+  `badv < 0x0f000000` 直接做 PLV0 恒等映射（内核物理区）。
+- **老 LoongArch GCC 8.3 在自定义链接脚本下有符号重定位 bug**：
+  `la.local`/GOT 取到的全局符号地址会偏几十到几百字节，
+  导致 trap_ctx、栈、GOT 全错。解决办法：
+  - 和汇编共享的数据结构全部用固定物理地址（la.h 里的
+    `TRAP_CTX_ADDR` 等），不经过符号；
+  - C 里只保留 static 全局；
+  - 链接脚本里 `. = 0x201000` 这种赋值在 output section *内部*
+    是相对节首的，必须在节外用绝对赋值（见 linker.ld）。
+- **内存布局**：QEMU 把 boot_info 放 0-1MB、FDT 放 1-2MB，
+  内核从 0x200000 开始；固定数据区 0x218000-0x230000；
+  boot 栈 0x240000；内嵌用户 ELF 0x300000；PMM 从 0x400000。
