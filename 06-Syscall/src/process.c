@@ -129,6 +129,31 @@ static void free_proc(pcb_t *p)
 }
 
 /*
+ * wait 状态里的信号编码：带 core dump 的信号要置 0x80
+ * （LTP abort01 等用 WCOREDUMP 判定）。
+ */
+static int signal_wait_status(int sig)
+{
+    int s = sig & 0x7f;
+
+    switch (s) {
+    case 3:   /* SIGQUIT */
+    case 4:   /* SIGILL  */
+    case 5:   /* SIGTRAP */
+    case 6:   /* SIGABRT */
+    case 7:   /* SIGBUS  */
+    case 8:   /* SIGFPE  */
+    case 11:  /* SIGSEGV */
+    case 24:  /* SIGXCPU */
+    case 25:  /* SIGXFSZ */
+    case 31:  /* SIGSYS  */
+        return s | 0x80;
+    default:
+        return s;
+    }
+}
+
+/*
  * 把进程变成僵尸：
  *   - 保留 PCB 和退出状态，等父进程 wait4 回收；
  *   - 活着的子进程交给 idle 收养，已经是僵尸的直接回收；
@@ -474,7 +499,7 @@ void exit_by_signal(int sig)
     }
 
     /* wait 状态低 7 位记录致命信号 */
-    zombie_process(p, sig & 0x7f);
+    zombie_process(p, signal_wait_status(sig));
     context_switch_to_idle();
 
     while (1)
@@ -635,7 +660,7 @@ int send_signal(int pid, int sig)
             if (q->vm_root != p->vm_root)
                 continue;
             q->killed = 1;
-            q->exit_signal = SIGKILL & 0x7f;
+            q->exit_signal = signal_wait_status(SIGKILL);
             if (q->state == PROC_BLOCKED)
                 q->state = PROC_READY;
         }
@@ -649,7 +674,7 @@ int send_signal(int pid, int sig)
     }
 
     p->killed = 1;
-    p->exit_signal = sig & 0x7f;
+    p->exit_signal = signal_wait_status(sig);
     if (p->state == PROC_BLOCKED)
         p->state = PROC_READY;
     return 0;

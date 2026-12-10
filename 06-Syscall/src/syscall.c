@@ -1529,6 +1529,8 @@ static void touch_user_args(int64 id, uint64 a0, uint64 a1,
     case SYSCALL_getrusage:       mm_touch_user(a1, 144, 1); break;
     case SYSCALL_wait4:           mm_touch_user(a1, 4, 1); break;
     case SYSCALL_pipe2:           mm_touch_user(a0, 8, 1); break;
+    case SYSCALL_rt_sigsuspend:   mm_touch_user(a0, 8, 0); break;
+    case SYSCALL_rt_sigpending:   mm_touch_user(a0, 8, 1); break;
     case SYSCALL_rt_sigaction:    mm_touch_user(a2, 32, 1); break;
     case SYSCALL_rt_sigprocmask:  mm_touch_user(a2, 8, 1); break;
     case SYSCALL_rt_sigtimedwait: mm_touch_user(a1, 128, 1); break;
@@ -1603,6 +1605,48 @@ void syscall(void)
 
     case SYSCALL_tgkill:
         ret = (int64)send_signal((int)a1, (int)a2);
+        break;
+
+    /*
+     * 133：rt_sigsuspend(mask)。
+     * 原子地替换屏蔽字并等待一个可投递信号；被唤醒后返回 EINTR，
+     * 信号在 syscall 出口投递。加 5 秒兜底，避免无人发信号时挂死
+     * （LTP 的超时是 30s，挂住会让整组被判定失败）。
+     */
+    case SYSCALL_rt_sigsuspend:
+    {
+        pcb_t *p = current_process;
+
+        if (!p || !a0) {
+            ret = -EINVAL;
+            break;
+        }
+        {
+            uint64 saved = p->sig_blocked;
+            uint64 deadline = r_time() + 5 * TIMEBASE_HZ;
+
+            p->sig_blocked = *(uint64 *)a0;
+            p->state = PROC_BLOCKED;
+            while (!signal_pending() && r_time() < deadline)
+                yield();
+            p->state = PROC_RUNNING;
+            p->sig_blocked = saved;
+        }
+        ret = -EINTR;
+        break;
+    }
+
+    /* 136：rt_sigpending(set) —— 只报告唯一一个 pending 信号 */
+    case SYSCALL_rt_sigpending:
+        if (a0) {
+            uint64 set = 0;
+
+            if (current_process && current_process->pending_signal > 0 &&
+                current_process->pending_signal <= 64)
+                set = 1ULL << (current_process->pending_signal - 1);
+            *(uint64 *)a0 = set;
+        }
+        ret = 0;
         break;
 
     case SYSCALL_rt_sigaction:

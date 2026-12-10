@@ -131,7 +131,9 @@
 #define SYSCALL_kill        129
 #define SYSCALL_tkill       130
 #define SYSCALL_tgkill      131
+#define SYSCALL_rt_sigsuspend 133
 #define SYSCALL_rt_sigaction 134
+#define SYSCALL_rt_sigpending 136
 #define SYSCALL_rt_sigreturn 139
 #define SYSCALL_getpid      172
 #define SYSCALL_getppid     173

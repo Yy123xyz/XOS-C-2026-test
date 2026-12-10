@@ -19,7 +19,7 @@
  * lmbench 240 + iozone 2×600 + ltp 300 + cyclictest ≈ 1750s。
  * 以前 420s 会让两次 iozone 直接吃光预算，lmbench/ltp 被整组跳过。
  */
-#define TOTAL_BUDGET_SEC 1800ULL
+#define TOTAL_BUDGET_SEC 6000ULL
 #define TIMEBASE_HZ 10000000ULL
 
 /* 不同组给不同的时间片：libc-test 测点最多、最值得多跑一会 */
