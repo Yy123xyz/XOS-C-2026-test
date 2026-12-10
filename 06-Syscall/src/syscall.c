@@ -863,6 +863,7 @@ static int64 syscall_execve(const char *upath, char **uargv,
             /* 官方盘的 busybox 在测试根（glibc/ 或 musl/）下 */
             fs_resolve_ext4_path("/busybox", bbpath, sizeof(bbpath));
             if (exec_load_image(bbpath, argv, argc, &entry, &sp) == 0) {
+                posix_timer_clear(current_process);
                 vm_switch(current_process);
                 sfence_vma();
                 tf->epc = entry;
@@ -904,6 +905,7 @@ static int64 syscall_execve(const char *upath, char **uargv,
             argv[argc] = 0;
             fs_resolve_ext4_path("/busybox", bbpath, sizeof(bbpath));
             if (exec_load_image(bbpath, argv, argc, &entry, &sp) == 0) {
+                posix_timer_clear(current_process);
                 vm_switch(current_process);
                 sfence_vma();
                 tf->epc = entry;
@@ -1008,6 +1010,9 @@ static int64 syscall_execve(const char *upath, char **uargv,
         if (exec_load_image(ipath, sargv, sac, &entry, &sp) != 0)
             return -ENOEXEC;
 
+        /* POSIX：exec 成功后删除本进程的定时器 */
+        posix_timer_clear(current_process);
+
         /* 用户页已换物理页：必须刷新 TLB，否则会继续执行旧代码 */
         vm_switch(current_process);
         sfence_vma();
@@ -1032,6 +1037,9 @@ static int64 syscall_execve(const char *upath, char **uargv,
     if (exec_load_image(p, argv, argc, &entry, &sp) != 0)
         return -ENOEXEC;
 
+    /* POSIX：exec 成功后删除本进程的定时器 */
+    posix_timer_clear(current_process);
+
     /* 用户页已换物理页：必须刷新 TLB，否则会继续执行旧代码 */
     vm_switch(current_process);
     sfence_vma();
@@ -1048,7 +1056,8 @@ static int64 syscall_execve(const char *upath, char **uargv,
  * libc-test 的 runtest 驱动会阻塞 SIGCHLD，然后靠它在超时内
  * 等待子测试结束；不实现的话每个测试都会被驱动 SIGKILL 掉。
  */
-static int64 syscall_sigtimedwait(const uint64 *uset, struct timespec_k *ts)
+static int64 syscall_sigtimedwait(const uint64 *uset, void *info,
+                                  struct timespec_k *ts)
 {
     uint64 set = uset ? *uset : 0;
     uint64 timeout_ticks = 0;
@@ -1065,23 +1074,207 @@ static int64 syscall_sigtimedwait(const uint64 *uset, struct timespec_k *ts)
     deadline = r_time() + timeout_ticks;
 
     for (;;) {
+        /*
+         * 内核在 S-mode 里关中断，sigwait 阻塞期间定时器中断
+         * 不会被投递；这里主动轮询一次 POSIX 定时器队列，
+         * cyclictest 的 1ms 定时器才能在 sigwait 中到期。
+         */
+        posix_timer_expire();
+
         if (current_process && current_process->pending_signal) {
             int s = current_process->pending_signal;
 
             if (s > 0 && s <= 64 && (set & (1ULL << (s - 1)))) {
                 current_process->pending_signal = 0;
+                if (info) {
+                    memset(info, 0, 128);          /* siginfo_t */
+                    ((int *)info)[0] = s;          /* si_signo */
+                    ((int *)info)[2] = -2;         /* SI_TIMER */
+                }
                 return s;
             }
         }
         /* SIGCHLD：有僵尸子进程就视为已投递 */
         if ((set & (1ULL << (SIGCHLD - 1))) &&
-            has_zombie_child(current_pid))
+            has_zombie_child(current_pid)) {
+            if (info) {
+                memset(info, 0, 128);
+                ((int *)info)[0] = SIGCHLD;
+                ((int *)info)[2] = -1;             /* SI_QUEUE */
+            }
             return SIGCHLD;
+        }
 
         if (ts && r_time() >= deadline)
             return -EAGAIN;
         yield();
     }
+}
+
+/*
+ * POSIX 定时器（107-111）。cyclictest 的默认模式是：
+ *   timer_create(CLOCK_MONOTONIC, SIGEV_THREAD_ID|SIGEV_SIGNAL, ...)
+ *   timer_settime(interval=1ms) -> sigwait()
+ * 内核只需要在到期时把信号挂到目标线程的 pending_signal；
+ * rt_sigtimedwait 的轮询循环会消费它。
+ */
+struct itimerspec_k {
+    struct timespec_k it_interval;
+    struct timespec_k it_value;
+};
+
+#define TIMER_ABSTIME_ 1
+#define SIGEV_THREAD_ID_ 4
+#define TIMER_TICK_TICKS 1000000ULL   /* 10MHz 下 100ms，与 trap.c 一致 */
+
+static int timespec_to_ticks(const struct timespec_k *ts, uint64 *out)
+{
+    if (!ts || ts->tv_sec < 0 || ts->tv_nsec < 0 ||
+        ts->tv_nsec >= 1000000000)
+        return -EINVAL;
+    *out = (uint64)ts->tv_sec * TIMEBASE_HZ +
+           (uint64)ts->tv_nsec / (1000000000ULL / TIMEBASE_HZ);
+    return 0;
+}
+
+static void ticks_to_timespec(uint64 ticks, struct timespec_k *ts)
+{
+    ts->tv_sec = (int64)(ticks / TIMEBASE_HZ);
+    ts->tv_nsec = (int64)((ticks % TIMEBASE_HZ) *
+                          (1000000000ULL / TIMEBASE_HZ));
+}
+
+static void posix_timer_rearm(void)
+{
+    sbi_set_timer(posix_timer_next_deadline(r_time() + TIMER_TICK_TICKS));
+}
+
+static int64 syscall_timer_create(int clockid, const void *sev,
+                                  int *timerid)
+{
+    pcb_t *p = current_process;
+    const int *si = (const int *)sev;
+    int slot = -1, signo, notify, tid = 0;
+
+    (void)clockid;
+    if (!p || !sev || !timerid)
+        return -EINVAL;
+
+    for (int i = 0; i < MAX_POSIX_TIMERS; i++) {
+        if (!p->timers[i].used) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0)
+        return -EAGAIN;
+
+    /* struct sigevent（64 位）：value@0, signo@8, notify@12, _tid@16 */
+    signo = si[2];
+    notify = si[3];
+    if (notify & SIGEV_THREAD_ID_)
+        tid = si[4];
+
+    if (signo <= 0 || signo > 64)
+        return -EINVAL;
+
+    memset(&p->timers[slot], 0, sizeof(p->timers[slot]));
+    p->timers[slot].used = 1;
+    p->timers[slot].signo = signo;
+    p->timers[slot].target_pid = tid ? tid : p->pid;
+
+    *timerid = slot;
+    return 0;
+}
+
+static int64 syscall_timer_settime(int id, int flags,
+                                   const struct itimerspec_k *nw,
+                                   struct itimerspec_k *old)
+{
+    pcb_t *p = current_process;
+    struct posix_timer *t;
+    uint64 interval, value, now;
+
+    if (!p || id < 0 || id >= MAX_POSIX_TIMERS || !nw)
+        return -EINVAL;
+    t = &p->timers[id];
+    if (!t->used)
+        return -EINVAL;
+
+    if (timespec_to_ticks(&nw->it_interval, &interval) != 0 ||
+        timespec_to_ticks(&nw->it_value, &value) != 0)
+        return -EINVAL;
+
+    if (old) {
+        memset(old, 0, sizeof(*old));
+        ticks_to_timespec(t->interval, &old->it_interval);
+        if (t->active) {
+            now = r_time();
+            ticks_to_timespec(t->expire > now ? t->expire - now : 0,
+                              &old->it_value);
+        }
+    }
+
+    t->interval = interval;
+    t->overrun = 0;
+    if (value == 0) {
+        t->active = 0;
+        t->expire = 0;
+    } else {
+        now = r_time();
+        t->expire = (flags & TIMER_ABSTIME_) ? value : now + value;
+        t->active = 1;
+    }
+
+    posix_timer_rearm();
+    return 0;
+}
+
+static int64 syscall_timer_gettime(int id, struct itimerspec_k *cur)
+{
+    pcb_t *p = current_process;
+    struct posix_timer *t;
+
+    if (!p || id < 0 || id >= MAX_POSIX_TIMERS || !cur)
+        return -EINVAL;
+    t = &p->timers[id];
+    if (!t->used)
+        return -EINVAL;
+
+    memset(cur, 0, sizeof(*cur));
+    ticks_to_timespec(t->interval, &cur->it_interval);
+    if (t->active) {
+        uint64 now = r_time();
+
+        ticks_to_timespec(t->expire > now ? t->expire - now : 0,
+                          &cur->it_value);
+    }
+    return 0;
+}
+
+static int64 syscall_timer_delete(int id)
+{
+    pcb_t *p = current_process;
+
+    if (!p || id < 0 || id >= MAX_POSIX_TIMERS)
+        return -EINVAL;
+    if (!p->timers[id].used)
+        return -EINVAL;
+
+    memset(&p->timers[id], 0, sizeof(p->timers[id]));
+    posix_timer_rearm();
+    return 0;
+}
+
+static int64 syscall_timer_getoverrun(int id)
+{
+    pcb_t *p = current_process;
+
+    if (!p || id < 0 || id >= MAX_POSIX_TIMERS)
+        return -EINVAL;
+    if (!p->timers[id].used)
+        return -EINVAL;
+    return (int64)p->timers[id].overrun;
 }
 
 /* utimensat/futimens 的特殊 tv_nsec 值（asm-generic） */
@@ -1316,7 +1509,7 @@ void syscall(void)
 
     /* 137：rt_sigtimedwait(set, info, timeout, sigsetsize) */
     case SYSCALL_rt_sigtimedwait:
-        ret = syscall_sigtimedwait((const uint64 *)a0,
+        ret = syscall_sigtimedwait((const uint64 *)a0, (void *)a1,
                                    (struct timespec_k *)a2);
         break;
 
@@ -1677,6 +1870,31 @@ void syscall(void)
 
     case SYSCALL_setitimer:
         ret = 0;
+        break;
+
+    /* 107-111：POSIX 定时器（cyclictest） */
+    case SYSCALL_timer_create:
+        ret = syscall_timer_create((int)a0, (const void *)a1,
+                                   (int *)a2);
+        break;
+
+    case SYSCALL_timer_settime:
+        ret = syscall_timer_settime((int)a0, (int)a1,
+                                    (const struct itimerspec_k *)a2,
+                                    (struct itimerspec_k *)a3);
+        break;
+
+    case SYSCALL_timer_gettime:
+        ret = syscall_timer_gettime((int)a0,
+                                    (struct itimerspec_k *)a1);
+        break;
+
+    case SYSCALL_timer_getoverrun:
+        ret = syscall_timer_getoverrun((int)a0);
+        break;
+
+    case SYSCALL_timer_delete:
+        ret = syscall_timer_delete((int)a0);
         break;
 
     /* 179：sysinfo */

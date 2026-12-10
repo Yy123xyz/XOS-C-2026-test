@@ -51,6 +51,19 @@ struct context {
 };
 
 
+/* POSIX 定时器：cyclictest 每个工作线程建一个，4 个槽位足够 */
+#define MAX_POSIX_TIMERS 4
+
+struct posix_timer {
+    int used;          /* timer_create 分配过（timer_settime 可反复 arm） */
+    int active;        /* 已 arm、等待到期 */
+    int signo;         /* 到期投递的信号（cyclictest 用 SIGALRM） */
+    int target_pid;    /* SIGEV_THREAD_ID 指定的线程；0 表示创建者 */
+    unsigned int overrun;
+    uint64 interval;   /* 周期（ticks）；0 表示 one-shot */
+    uint64 expire;     /* 绝对到期时间（ticks） */
+};
+
 // 进程控制块 (PCB)
 typedef struct pcb_s {
     struct trapframe *trapframe; // 指向中断帧的指针
@@ -103,6 +116,9 @@ typedef struct pcb_s {
      */
     int cwd_node;
     char ext4_cwd[FS_PATH_MAX];
+
+    /* 本进程（线程）创建的 POSIX 定时器 */
+    struct posix_timer timers[MAX_POSIX_TIMERS];
 } pcb_t;
 
 typedef uint64 (*proc_func_t)(void*);
@@ -154,6 +170,12 @@ pcb_t *find_proc_by_pid(int pid);
 void process_cleanup_except(int keep_pid);
 /* rt_sigtimedwait 用：该进程是否有已退出、待回收的子进程 */
 int has_zombie_child(int parent_pid);
+
+/* POSIX 定时器：到期把信号挂到目标线程，由 sigwait 消费 */
+void posix_timer_clear(pcb_t *p);
+void posix_timer_expire(void);
+/* 返回最早的定时器到期时间；没有定时器时返回 fallback */
+uint64 posix_timer_next_deadline(uint64 fallback);
 
 void context_switch(struct context *, struct context *);
 

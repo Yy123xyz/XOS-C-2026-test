@@ -144,6 +144,7 @@ void zombie_process(pcb_t *p, int status)
     p->pending_signal = 0;
     p->interrupted = 0;
     p->has_sigframe = 0;
+    posix_timer_clear(p);   /* 线程退出后定时器不能再打到一个被复用的 PCB */
     fs_close_all(p);   /* 退出时关闭本进程的 fd（Linux 语义） */
 
     for (int i = 1; i < MAX_PROCESSES; i++) {
@@ -214,14 +215,23 @@ void deliver_signal(pcb_t *p)
         return;
 
     sig = p->pending_signal;
-    if (sig <= 0 || sig > 64 || p->sig_handlers[sig] <= SIG_IGN) {
+    if (sig <= 0 || sig > 64) {
         p->pending_signal = 0;
         return;
     }
 
-    /* 屏蔽中的信号保持 pending，等 sigprocmask 解除屏蔽后再投递 */
+    /*
+     * 屏蔽中的信号保持 pending（POSIX 语义）：
+     * sigwait / sigtimedwait 需要看到它，而默认动作不能在这里清掉。
+     * 这个检查必须在 SIG_DFL/SIG_IGN 之前。
+     */
     if (p->sig_blocked & (1ULL << (sig - 1)))
         return;
+
+    if (p->sig_handlers[sig] <= SIG_IGN) {
+        p->pending_signal = 0;
+        return;
+    }
 
     /*
      * 信号处理函数还在执行时不要再嵌套投递（musl 的 handler
@@ -623,6 +633,87 @@ int send_signal(int pid, int sig)
     return 0;
 }
 
+/*
+ * POSIX 定时器（cyclictest 用）。
+ *
+ * cyclictest 的 MODE_CYCLIC 对每个工作线程 timer_create() 一个
+ * SIGEV_THREAD_ID 定时器，然后 sigwait() 等信号。信号是阻塞的、
+ * 通常没有用户 handler，所以到期时不能走 send_signal()（那会按
+ * 默认动作杀进程），只需要把信号挂到目标线程的 pending_signal，
+ * 由 rt_sigtimedwait 轮询消费。
+ */
+void posix_timer_clear(pcb_t *p)
+{
+    if (!p)
+        return;
+    memset(p->timers, 0, sizeof(p->timers));
+}
+
+void posix_timer_expire(void)
+{
+    uint64 now = r_time();
+
+    for (int i = 1; i < MAX_PROCESSES; i++) {
+        pcb_t *p = &process_table[i];
+
+        if (p->state == PROC_FREE)
+            continue;
+
+        for (int j = 0; j < MAX_POSIX_TIMERS; j++) {
+            struct posix_timer *t = &p->timers[j];
+
+            if (!t->used || !t->active || t->expire > now)
+                continue;
+
+            pcb_t *target = find_proc_by_pid(t->target_pid);
+
+            if (target && target->state != PROC_FREE &&
+                target->state != PROC_ZOMBIE) {
+                if (target->pending_signal == 0)
+                    target->pending_signal = t->signo;
+                else
+                    t->overrun++;
+            }
+
+            if (t->interval) {
+                t->expire += t->interval;
+                /*
+                 * 落后多个周期时不要补发一串中断（会形成中断风暴），
+                 * 直接跳到下一个未来周期，把跳过的次数记为 overrun。
+                 */
+                if (t->expire <= now) {
+                    uint64 miss = (now - t->expire) / t->interval + 1;
+
+                    t->overrun += (unsigned int)miss;
+                    t->expire += miss * t->interval;
+                }
+            } else {
+                t->active = 0;
+                t->expire = 0;
+            }
+        }
+    }
+}
+
+uint64 posix_timer_next_deadline(uint64 fallback)
+{
+    uint64 best = fallback;
+
+    for (int i = 1; i < MAX_PROCESSES; i++) {
+        pcb_t *p = &process_table[i];
+
+        if (p->state == PROC_FREE)
+            continue;
+        for (int j = 0; j < MAX_POSIX_TIMERS; j++) {
+            struct posix_timer *t = &p->timers[j];
+
+            if (t->used && t->active && t->expire < best)
+                best = t->expire;
+        }
+    }
+    return best;
+}
+
 void idle_process(void) {
     scheduler();
 }
@@ -638,6 +729,12 @@ void create_idle_process(void) {
 
     // 分配 trapframe 内存
     idle_pcb->trapframe = (struct trapframe *)(stack_addr+stack_size-sizeof(struct trapframe));
+    /*
+     * 内核栈来自物理页池，未必是零页；trapframe 里的 fpr/fcsr
+     * 等字段如果不初始化，第一次 sret 会把垃圾 fcsr 恢复给
+     * 用户态（frm 非法时任何 rm=DYN 的浮点指令都会 SIGILL）。
+     */
+    memset(idle_pcb->trapframe, 0, sizeof(*idle_pcb->trapframe));
     idle_pcb->trapframe->epc= (uint64 )idle_process;
     /*
      * 内核任务现在跑 S-mode（SPP=1）：内核页 U=0，S-mode 才能执行。
@@ -648,7 +745,12 @@ void create_idle_process(void) {
     idle_pcb->trapframe->gpr.sp= (uintptr)idle_pcb->trapframe;
     idle_pcb->context.ra = (uint64)procret;
 
-    idle_pcb->context.sp = (uintptr)stack_addr;
+    /*
+     * 第一次进入 procret 时的内核栈顶必须落在 trapframe 之下，
+     * 不能用 stack_addr（栈底）：procret 的 16 字节栈帧会写到
+     * 栈外，踩坏相邻物理页（可能是另一个进程栈顶的 trapframe）。
+     */
+    idle_pcb->context.sp = (uintptr)idle_pcb->trapframe;
     idle_pcb->state = PROC_RUNNING;
     idle_pcb->pid = 0;
     idle_pcb->parent_pid = -1;
@@ -691,6 +793,12 @@ int create_process(proc_func_t entry, void *arg) {
         // 分配 trapframe 内存
     pcb->trapframe = (struct trapframe *)(stack_addr+stack_size-sizeof(struct trapframe));
 
+    /*
+     * 第一次 sret 前必须初始化整个 trapframe：物理页池不保证零页，
+     * 未初始化的 fcsr 可能带非法 frm（5-7），用户态第一条
+     * rm=DYN 的浮点指令就会 SIGILL（cyclictest 的 print_stat 即此）。
+     */
+    memset(pcb->trapframe, 0, sizeof(*pcb->trapframe));
 
     pcb->trapframe->epc= (uint64 )entry;
 
@@ -703,7 +811,11 @@ int create_process(proc_func_t entry, void *arg) {
 
     pcb->trapframe->gpr.sp= (uintptr)pcb->trapframe;
 
-    pcb->context.sp = (uintptr)stack_addr;
+    /*
+     * 见 create_idle_process：第一次 procret 的栈帧必须留在
+     * 本进程栈内（trapframe 之下），否则会写到 stack_addr 之外。
+     */
+    pcb->context.sp = (uintptr)pcb->trapframe;
     pcb->context.ra = (uint64)procret;
 
     
@@ -873,7 +985,8 @@ int fork_process_ex(struct trapframe *parent_tf, int share_vm, uint64 child_sp)
     (void)parent_tf;
 
     child->context.ra = (uint64)procret;
-    child->context.sp = stack_addr;
+    /* 同 create_process：首次 procret 的栈帧要落在本进程栈内 */
+    child->context.sp = (uintptr)new_tf_addr;
     child->state = PROC_READY;
     child->pid = next_pid++;
     child->parent_pid = parent->pid;

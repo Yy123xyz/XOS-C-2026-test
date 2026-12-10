@@ -93,10 +93,12 @@ void handle_interrupt() {
     switch (cause_code) {
         case SupervisorTimer:
             /*
-             * 先重装下一次定时器，否则 STIP 会一直 pending，
-             * 表现为中断风暴/系统卡死；然后让出 CPU 触发轮转。
+             * POSIX 定时器可能要求比 100ms 调度 tick 更早的唤醒
+             * （cyclictest 用 1ms 周期）；先处理到期定时器，再按
+             * “下一个 tick / 下一个定时器” 中较早者重装。
              */
-            sbi_set_timer(r_time() + TIMER_INTERVAL);
+            posix_timer_expire();
+            sbi_set_timer(posix_timer_next_deadline(r_time() + TIMER_INTERVAL));
             yield();
             break;
         case UserSoft:  // 软件中断

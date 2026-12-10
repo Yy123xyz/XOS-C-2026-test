@@ -59,6 +59,12 @@
 #define SYSCALL_personality 92
 #define SYSCALL_getitimer   102
 #define SYSCALL_setitimer   103
+/* POSIX 每线程定时器（cyclictest） */
+#define SYSCALL_timer_create 107
+#define SYSCALL_timer_gettime 108
+#define SYSCALL_timer_getoverrun 109
+#define SYSCALL_timer_settime 110
+#define SYSCALL_timer_delete 111
 #define SYSCALL_clock_getres 114
 #define SYSCALL_syslog      116
 #define SYSCALL_sched_setparam 118
