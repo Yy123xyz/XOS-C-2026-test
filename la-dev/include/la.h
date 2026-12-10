@@ -97,6 +97,7 @@ typedef int int32;
 #define LA_MAX_FDS   32
 int proc_index(void);
 void fs_la_init(void);
+void fs_la_set_brk(uint64 v);
 void fs_la_after_fork(int parent, int child);
 void fs_la_on_exec(void);
 void fs_la_on_exit(void);
@@ -111,6 +112,7 @@ long fs_la_lseek(int fd, int64 off, int whence);
 long fs_la_fstat(int fd, uint64 st_uva);
 long fs_la_statat(int dirfd, uint64 path_uva, uint64 st_uva, int flags);
 long fs_la_getdents64(int fd, uint64 buf_uva, uint64 len);
+long fs_la_access(uint64 path_uva, int mode);
 #define PMM_START_ADDR     0x400000UL
 #define TRAP_ENTRY_ADDR    0x201000UL
 #define TLBR_ENTRY_ADDR    0x202000UL
@@ -172,9 +174,11 @@ uint64 la_va_to_pa(uint64 va);
 void la_run_user(const void *img, uint64 size);
 int la_exec_ext4(const char *path);
 int la_load_elf_ext4(const char *path, uint64 *out_root, uint64 *out_entry,
-                     uint64 *out_phdr, int *out_phnum, int *out_phent);
+                     uint64 *out_phdr, int *out_phnum, int *out_phent,
+                     uint64 *out_brk, uint64 *out_at_base,
+                     uint64 *out_at_entry);
 int la_load_elf_image(const void *img, uint64 size, uint64 *out_root,
-                      uint64 *out_entry);
+                      uint64 *out_entry, uint64 *out_brk);
 uint64 la_vm_copy_root(uint64 src_root);
 void la_put_user(uint64 uva, uint64 val, int len);
 uint64 la_get_user(uint64 uva, int len);
@@ -189,7 +193,8 @@ int proc_wait(volatile uint64 *tf, int pid, uint64 status_uptr);
 void proc_schedule(void);
 void la_enter_user(uint64 root, uint64 entry, uint64 sp);
 uint64 proc_boot_stack(uint64 root, uint64 entry, uint64 phdr_va,
-                       int phnum, int phent, const char *path);
+                       int phnum, int phent, uint64 at_base,
+                       uint64 at_entry, const char *path);
 int proc_getpid(void);
 int proc_getppid(void);
 void la_tlb_refill_c(void);

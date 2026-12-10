@@ -75,15 +75,18 @@ void la_main(void)
     csr_write(CSR_TCFG, 0);
 
     if (ext4_present()) {
-        uint64 root, entry, phdr_va = 0, sp;
+        uint64 root, entry, phdr_va = 0, sp, brk_end = 0;
+        uint64 at_base = 0, at_entry = 0;
         int phnum = 0, phent = 0;
 
-        if (la_load_elf_ext4("/bin/ptest", &root, &entry, &phdr_va,
-                             &phnum, &phent) == 0) {
+        if (la_load_elf_ext4("/bin/init", &root, &entry, &phdr_va,
+                             &phnum, &phent, &brk_end, &at_base,
+                             &at_entry) == 0) {
             proc_init(root, entry);
+            fs_la_set_brk(brk_end);
             sp = proc_boot_stack(root, entry, phdr_va, phnum, phent,
-                                 "/bin/ptest");
-            uart_puts("[exec] /bin/ptest entry=");
+                                 at_base, at_entry, "/bin/init");
+            uart_puts("[exec] /bin/init entry=");
             uart_puthex(entry);
             uart_puts("\n");
             la_enter_user(root, entry, sp);

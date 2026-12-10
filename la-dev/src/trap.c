@@ -33,6 +33,8 @@ static unsigned long long ticks;
 #define SYS_getegid          177
 #define SYS_prlimit64        261
 #define SYS_getrandom        278
+#define SYS_faccessat        48
+#define SYS_faccessat2       439
 #define SYS_mmap             222
 #define SYS_munmap           215
 #define SYS_mprotect         226
@@ -298,6 +300,10 @@ static void do_syscall(volatile uint64 *tf)
         }
         break;
     }
+    case SYS_faccessat:
+    case SYS_faccessat2:
+        ret = fs_la_access(a1, (int)a2);
+        break;
     case SYS_readlinkat:
         ret = -2;
         break;
@@ -341,6 +347,7 @@ void la_trap_c(void)
     uart_puthex(tf[TF_ERA]);
     uart_puts(" badv=");
     uart_puthex(tf[TF_BADV]);
+
     uart_puts("\n");
     proc_exit(tf, 139);
 }

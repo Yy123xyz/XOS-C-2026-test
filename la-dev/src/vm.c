@@ -304,9 +304,9 @@ static void la_launch(uint64 root, uint64 entry, uint64 sp)
 
 void la_run_user(const void *img, uint64 size)
 {
-    uint64 root, entry;
+    uint64 root, entry, brk;
 
-    if (la_load_elf_image(img, size, &root, &entry) != 0) {
+    if (la_load_elf_image(img, size, &root, &entry, &brk) != 0) {
         uart_puts("[elf] load failed\n");
         return;
     }
@@ -315,16 +315,16 @@ void la_run_user(const void *img, uint64 size)
 }
 
 /* 从 ext4 直接加载 ELF，返回 root 和 entry（不进入用户态） */
-int la_load_elf_ext4(const char *path, uint64 *out_root, uint64 *out_entry,
-                     uint64 *out_phdr, int *out_phnum, int *out_phent)
-{
-    uint32 ino;
-    uint8 type;
-    uint64 size, entry, root, v, phdr_va = 0;
-    int n, i;
+#define INTERP_BASE 0x400000000UL
 
-    if (!ext4_present() || ext4_lookup(path, &ino, &type, &size) != 0)
-        return -1;
+static int load_ext4_segments(uint64 root, uint32 ino, uint64 base,
+                              uint64 *out_brk, uint64 *out_phdr,
+                              uint64 *out_entry, int *out_phnum,
+                              int *out_phent)
+{
+    int n, i;
+    uint64 v, brk_end = 0, phdr_va = 0;
+
     if (ext4_read(ino, 0, &exec_ehdr, sizeof(exec_ehdr)) !=
         (int)sizeof(exec_ehdr))
         return -1;
@@ -337,28 +337,27 @@ int la_load_elf_ext4(const char *path, uint64 *out_root, uint64 *out_entry,
     if (ext4_read(ino, exec_ehdr.phoff, exec_phdrs, n) != n)
         return -1;
 
-    root = new_table();
-    la_pgd_root = root;
-
     for (i = 0; i < exec_ehdr.phnum; i++) {
         struct elf_phdr *ph = &exec_phdrs[i];
 
-        if (ph->type == 1 && phdr_va == 0)
+        if (ph->type == 1 && phdr_va == 0 && base == 0)
             phdr_va = ph->vaddr - ph->offset + exec_ehdr.phoff;
         if (ph->type != 1 || ph->memsz == 0)
             continue;
-        for (v = ph->vaddr & ~(PAGE_SIZE - 1);
-             v < ph->vaddr + ph->memsz; v += PAGE_SIZE) {
+        if (ph->vaddr + ph->memsz + base > brk_end)
+            brk_end = ph->vaddr + ph->memsz + base;
+        for (v = (ph->vaddr + base) & ~(PAGE_SIZE - 1);
+             v < ph->vaddr + base + ph->memsz; v += PAGE_SIZE) {
             uint64 pa = pmm_alloc_page();
-            uint64 va0 = v < ph->vaddr ? ph->vaddr : v;
+            uint64 va0 = v < ph->vaddr + base ? ph->vaddr + base : v;
             uint64 va1 = v + PAGE_SIZE;
-            uint64 fend = ph->vaddr + ph->filesz;
+            uint64 fend = ph->vaddr + base + ph->filesz;
 
             page_zero(pa);
             if (va1 > fend)
                 va1 = fend;
             if (va0 < va1) {
-                uint64 off = ph->offset + (va0 - ph->vaddr);
+                uint64 off = ph->offset + (va0 - (ph->vaddr + base));
 
                 if (ext4_read(ino, off, (void *)(pa + (va0 - v)),
                               (uint32)(va1 - va0)) < 0)
@@ -368,7 +367,109 @@ int la_load_elf_ext4(const char *path, uint64 *out_root, uint64 *out_entry,
         }
     }
 
-    entry = exec_ehdr.entry;
+    *out_brk = (brk_end + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    *out_phdr = phdr_va;
+    *out_entry = base + exec_ehdr.entry;
+    *out_phnum = exec_ehdr.phnum;
+    *out_phent = exec_ehdr.phentsize;
+    return 0;
+}
+
+int la_load_elf_ext4(const char *path, uint64 *out_root, uint64 *out_entry,
+                     uint64 *out_phdr, int *out_phnum, int *out_phent,
+                     uint64 *out_brk, uint64 *out_at_base,
+                     uint64 *out_at_entry)
+{
+    uint32 ino, iino;
+    uint8 type, itype;
+    uint64 size, isize, entry, root, brk_end = 0, phdr_va = 0;
+    uint64 at_base = 0, main_entry = 0, interp_entry = 0;
+    int phnum = 0, phent = 0;
+    char interp[160];
+
+    interp[0] = 0;
+    if (!ext4_present() || ext4_lookup(path, &ino, &type, &size) != 0)
+        return -1;
+    if (ext4_read(ino, 0, &exec_ehdr, sizeof(exec_ehdr)) !=
+        (int)sizeof(exec_ehdr))
+        return -1;
+    if (exec_ehdr.machine != 258 || exec_ehdr.phnum == 0 ||
+        exec_ehdr.phnum > EXEC_MAX_PH)
+        return -1;
+    {
+        int n = exec_ehdr.phnum * exec_ehdr.phentsize;
+
+        if (n > (int)sizeof(exec_phdrs))
+            return -1;
+        if (ext4_read(ino, exec_ehdr.phoff, exec_phdrs, n) != n)
+            return -1;
+    }
+    main_entry = exec_ehdr.entry;
+
+    /* 找 PT_INTERP 并读出解释器路径（在覆盖 exec_* 之前做） */
+    for (int k = 0; k < exec_ehdr.phnum; k++) {
+        if (exec_phdrs[k].type == 3 && exec_phdrs[k].filesz > 0 &&
+            exec_phdrs[k].filesz < sizeof(interp)) {
+            uint32 len = exec_phdrs[k].filesz;
+
+            if (ext4_read(ino, exec_phdrs[k].offset, interp, len) !=
+                (int)len)
+                return -1;
+            interp[len] = 0;
+            break;
+        }
+    }
+
+    root = new_table();
+    if (load_ext4_segments(root, ino, 0, &brk_end, &phdr_va, &entry,
+                           &phnum, &phent) != 0)
+        return -1;
+
+    if (interp[0]) {
+        uint64 ibase = INTERP_BASE;
+        uint64 main_brk = brk_end;
+        uint64 dummy;
+
+        if (ext4_lookup(interp, &iino, &itype, &isize) != 0)
+            return -1;
+        /* 解释器若是 ET_DYN，加一个固定基址；ET_EXEC 则按链接地址 */
+        {
+            struct elf_ehdr tmp;
+
+            if (ext4_read(iino, 0, &tmp, sizeof(tmp)) != (int)sizeof(tmp))
+                return -1;
+            /* ET_EXEC(2) 按链接地址加载；ET_DYN(3) 才加基址 */
+            if (tmp.type == 2)
+                ibase = 0;
+        }
+        if (load_ext4_segments(root, iino, ibase, &dummy, &phdr_va,
+                               &interp_entry, &phnum, &phent) != 0)
+            return -1;
+        at_base = ibase;
+        entry = interp_entry;
+        brk_end = main_brk;            /* 程序 break 仍以主程序为界 */
+
+        /* 重新读主程序的 phdr 信息给 auxv（load_ext4_segments 覆盖了） */
+        if (ext4_read(ino, 0, &exec_ehdr, sizeof(exec_ehdr)) ==
+            (int)sizeof(exec_ehdr)) {
+            int n = exec_ehdr.phnum * exec_ehdr.phentsize;
+
+            if (n <= (int)sizeof(exec_phdrs) &&
+                ext4_read(ino, exec_ehdr.phoff, exec_phdrs, n) == n) {
+                phdr_va = 0;
+                for (int k = 0; k < exec_ehdr.phnum; k++) {
+                    if (exec_phdrs[k].type == 1) {
+                        phdr_va = exec_phdrs[k].vaddr -
+                                  exec_phdrs[k].offset + exec_ehdr.phoff;
+                        break;
+                    }
+                }
+                phnum = exec_ehdr.phnum;
+                phent = exec_ehdr.phentsize;
+            }
+        }
+    }
+
     la_map_user_stack(root);
     la_map_kernel_bits(root);
     *out_root = root;
@@ -376,14 +477,20 @@ int la_load_elf_ext4(const char *path, uint64 *out_root, uint64 *out_entry,
     if (out_phdr)
         *out_phdr = phdr_va;
     if (out_phnum)
-        *out_phnum = exec_ehdr.phnum;
+        *out_phnum = phnum;
     if (out_phent)
-        *out_phent = exec_ehdr.phentsize;
+        *out_phent = phent;
+    if (out_brk)
+        *out_brk = brk_end;
+    if (out_at_base)
+        *out_at_base = at_base;
+    if (out_at_entry)
+        *out_at_entry = main_entry;
     return 0;
 }
 
 int la_load_elf_image(const void *img, uint64 size, uint64 *out_root,
-                      uint64 *out_entry)
+                      uint64 *out_entry, uint64 *out_brk)
 {
     uint64 root = new_table();
     uint64 entry = load_elf(root, (const uint8 *)img, size);
@@ -394,6 +501,8 @@ int la_load_elf_image(const void *img, uint64 size, uint64 *out_root,
     la_map_kernel_bits(root);
     *out_root = root;
     *out_entry = entry;
+    if (out_brk)
+        *out_brk = 0;
     return 0;
 }
 
@@ -407,7 +516,7 @@ int la_exec_ext4(const char *path)
 {
     uint64 root, entry;
 
-    if (la_load_elf_ext4(path, &root, &entry, 0, 0, 0) != 0)
+    if (la_load_elf_ext4(path, &root, &entry, 0, 0, 0, 0, 0, 0) != 0)
         return -1;
     la_pgd_root = root;
     uart_puts("[exec] ");

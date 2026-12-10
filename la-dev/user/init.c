@@ -16,11 +16,12 @@ static inline long sc(long n, long a, long b, long c, long d)
 
 void _start(void)
 {
-    static char *argv[] = { "/bin/lahello", 0 };
+    static char *argv[] = { "/bin/busybox", "sh", "-c",
+                            "echo sh-ok; cat /hello.txt; ls /", 0 };
     static char *envp[] = { "PATH=/bin", 0 };
     char msg[] = "init: exec busybox failed\n";
 
-    sc(221, (long)"/bin/lahello", (long)argv, (long)envp, 0);
+    sc(221, (long)"/bin/busybox", (long)argv, (long)envp, 0);
     sc(64, 1, (long)msg, sizeof(msg) - 1, 0);
     sc(93, 1, 0, 0, 0);
     for (;;)

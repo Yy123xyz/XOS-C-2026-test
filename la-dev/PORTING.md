@@ -203,3 +203,21 @@ fs 路径/exec，最后 port process/scheduler/fork。
 - 官方镜像的 glibc/musl 二进制基本都是**动态链接**（带 ld.so），
   所以下一步优先实现 **PT_INTERP**（加载解释器、AT_BASE/AT_ENTRY、
   把主程序的信息传给 ld.so），这也是拿 LA 分的必经之路。
+
+## 2026-12-11：PT_INTERP 动态链接 + 动态 busybox 跑通 shell
+
+- 从主程序 PT_INTERP 读解释器路径（如 /lib64/ld.so.1），从 ext4
+  加载 ET_DYN 到固定基址 0x400000000，入口改为解释器入口；
+  auxv 增加 AT_BASE，AT_ENTRY 指主程序入口、AT_PHDR 指主程序 phdr。
+- fs 路径先做 "."/".." 规范化（ld.so 会 open
+  "/usr/lib/../lib64/libc.so.6"）。
+- mmap 页面统一可执行（ld.so 依赖 mprotect，而我们目前是空实现）。
+- /bin/<applet> 不存在时 execve 回退到 /bin/busybox（argv[0] 保持
+  applet 名），access/stat 对 /bin/* 返回存在。
+- 本机实测：
+  - 动态 helloworld 经 ld.so 输出 "dynamic hello from ld.so"；
+  - 动态 busybox `sh -c "echo sh-ok; cat /hello.txt; ls /"`：
+    echo 内建、cat 读 ext4 文件、ls 列目录都正常。
+
+下一步：pipe2/dup/fcntl（管道与重定向）、可写内存 overlay
+（O_CREAT/write，basic 和 busybox 组都需要）、信号投递（LA ucontext）。

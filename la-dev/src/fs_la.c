@@ -50,6 +50,11 @@ static volatile struct la_fd *cur_fds(void)
     return fdtab[proc_index()];
 }
 
+void fs_la_set_brk(uint64 v)
+{
+    brk_cur[proc_index()] = v;
+}
+
 void fs_la_init(void)
 {
     int i;
@@ -88,6 +93,54 @@ void fs_la_on_exit(void)
         fdtab[pi][i].used = 0;
 }
 
+/* 把 "a/../b"、"./x" 这类路径规范化成绝对形式 */
+static void normalize_path(const char *src, char *dst, int max)
+{
+    char comps[16][64];
+    int n = 0, i;
+    const char *p = src;
+
+    while (*p) {
+        char c[64];
+        int k = 0;
+
+        while (*p == '/')
+            p++;
+        if (!*p)
+            break;
+        while (*p && *p != '/' && k < 63)
+            c[k++] = *p++;
+        c[k] = 0;
+        if (c[0] == '.' && c[1] == 0)
+            continue;
+        if (c[0] == '.' && c[1] == '.' && c[2] == 0) {
+            if (n > 0)
+                n--;
+            continue;
+        }
+        if (n < 16) {
+            for (i = 0; i <= k; i++)
+                comps[n][i] = c[i];
+            n++;
+        }
+    }
+    {
+        int pos = 0;
+
+        if (pos < max - 1)
+            dst[pos++] = '/';
+        for (i = 0; i < n; i++) {
+            int k = 0;
+
+            while (comps[i][k] && pos < max - 2)
+                dst[pos++] = comps[i][k++];
+            if (i != n - 1 && pos < max - 1)
+                dst[pos++] = '/';
+        }
+        dst[pos] = 0;
+    }
+}
+
 static void copy_path(char *dst, uint64 uva, int max)
 {
     int i;
@@ -123,7 +176,12 @@ long fs_la_openat(int dirfd, uint64 path_uva, int flags, int mode)
 
     (void)dirfd;
     (void)mode;
-    copy_path(path, path_uva, sizeof(path));
+    {
+        char raw[160];
+
+        copy_path(raw, path_uva, sizeof(raw));
+        normalize_path(raw, path, sizeof(path));
+    }
 
     /* 标准输入输出：0/1/2 已初始化，其它路径按 ext4 解析 */
     if (!ext4_present() || ext4_lookup(path, &ino, &type, &size) != 0)
@@ -261,6 +319,45 @@ long fs_la_fstat(int fd, uint64 st_uva)
     return 0;
 }
 
+static int is_bin_applet(const char *path)
+{
+    const char *rest = 0;
+
+    if (strncmp(path, "/bin/", 5) == 0)
+        rest = path + 5;
+    else if (strncmp(path, "/sbin/", 6) == 0)
+        rest = path + 6;
+    else if (strncmp(path, "/usr/bin/", 9) == 0)
+        rest = path + 9;
+    else if (strncmp(path, "/usr/sbin/", 10) == 0)
+        rest = path + 10;
+    if (!rest || !*rest)
+        return 0;
+    while (*rest) {
+        if (*rest == '/')
+            return 0;                  /* 只能有一层名字 */
+        rest++;
+    }
+    return 1;
+}
+
+long fs_la_access(uint64 path_uva, int mode)
+{
+    char path[160], raw[160];
+    uint32 ino;
+    uint8 type;
+    uint64 size;
+
+    (void)mode;
+    copy_path(raw, path_uva, sizeof(raw));
+    normalize_path(raw, path, sizeof(path));
+    if (ext4_present() && ext4_lookup(path, &ino, &type, &size) == 0)
+        return 0;
+    if (is_bin_applet(path))
+        return 0;
+    return -2;
+}
+
 long fs_la_statat(int dirfd, uint64 path_uva, uint64 st_uva, int flags)
 {
     char path[160];
@@ -271,9 +368,21 @@ long fs_la_statat(int dirfd, uint64 path_uva, uint64 st_uva, int flags)
 
     (void)dirfd;
     (void)flags;
-    copy_path(path, path_uva, sizeof(path));
-    if (!ext4_present() || ext4_lookup(path, &ino, &type, &size) != 0)
+    {
+        char raw[160];
+
+        copy_path(raw, path_uva, sizeof(raw));
+        normalize_path(raw, path, sizeof(path));
+    }
+    if (!ext4_present() || ext4_lookup(path, &ino, &type, &size) != 0) {
+        if (is_bin_applet(path)) {
+            fill_stat(&st, 4242, 0, 0);
+            st.st_mode = 0100755;
+            put_stat(st_uva, &st);
+            return 0;
+        }
         return -2;
+    }
     fill_stat(&st, ino, type == EXT4_FT_DIR, size);
     put_stat(st_uva, &st);
     return 0;
@@ -356,7 +465,9 @@ static void map_anon_pages(uint64 va, uint64 len)
 
         for (i = 0; i < PAGE_SIZE; i++)
             p[i] = 0;
-        la_map_page(la_pgd_root, v, pa, 3, 0);
+        /* ld.so 会先 mmap 再 mprotect 成可执行；我们的 mprotect 是
+         * 空实现，所以匿名页统一映射成可执行。 */
+        la_map_page(la_pgd_root, v, pa, 3, 1);
     }
     /* 新映射可能补上之前 refill 里填成 invalid 的奇偶页，必须刷 TLB */
     __asm__ volatile("invtlb 0, $zero, $zero" ::: "memory");
@@ -369,8 +480,6 @@ uint64 fs_la_brk(uint64 addr)
     if (brk_cur[pi] == 0)
         brk_cur[pi] = BRK_BASE;
     if (addr == 0)
-        return brk_cur[pi];
-    if (addr < BRK_BASE)
         return brk_cur[pi];
     if (addr > brk_cur[pi])
         map_anon_pages(brk_cur[pi], addr - brk_cur[pi]);

@@ -124,6 +124,16 @@ int proc_fork(volatile uint64 *tf)
     return 0;
 }
 
+static int strchr2(const char *p)
+{
+    while (*p) {
+        if (*p == '/')
+            return 1;
+        p++;
+    }
+    return 0;
+}
+
 #define EXEC_MAX_ARGS 8
 static char argbuf[EXEC_MAX_ARGS][256];
 static char envbuf[EXEC_MAX_ARGS][256];
@@ -143,7 +153,8 @@ static int copy_str_u64(char *dst, uint64 uva, int max)
 
 /* 在新地址空间里构造 argc/argv/envp/auxv 初始栈，返回最终 sp */
 static uint64 build_user_stack(uint64 root, uint64 entry, uint64 phdr_va,
-                               int phnum, int phent, char (*args)[256],
+                               int phnum, int phent, uint64 at_base,
+                               uint64 at_entry, char (*args)[256],
                                int argc, char (*envs)[256], int envc)
 {
     uint64 top = (USER_STACK_TOP - 16) & ~15ULL;
@@ -193,7 +204,10 @@ static uint64 build_user_stack(uint64 root, uint64 entry, uint64 phdr_va,
         aux[na++] = 13; aux[na++] = 0;             /* AT_GID */
         aux[na++] = 14; aux[na++] = 0;             /* AT_EGID */
         aux[na++] = 17; aux[na++] = 100;           /* AT_CLKTCK */
-        aux[na++] = 9;  aux[na++] = entry;         /* AT_ENTRY */
+        aux[na++] = 9;  aux[na++] = at_entry;      /* AT_ENTRY */
+        if (at_base) {
+            aux[na++] = 7;  aux[na++] = at_base;   /* AT_BASE */
+        }
         if (phdr_va) {
             aux[na++] = 3; aux[na++] = phdr_va;    /* AT_PHDR */
             aux[na++] = 4; aux[na++] = (uint64)phent;
@@ -233,7 +247,8 @@ static uint64 build_user_stack(uint64 root, uint64 entry, uint64 phdr_va,
 }
 
 uint64 proc_boot_stack(uint64 root, uint64 entry, uint64 phdr_va,
-                       int phnum, int phent, const char *path)
+                       int phnum, int phent, uint64 at_base,
+                       uint64 at_entry, const char *path)
 {
     static char a[1][256];
     int i;
@@ -241,14 +256,15 @@ uint64 proc_boot_stack(uint64 root, uint64 entry, uint64 phdr_va,
     for (i = 0; i < 255 && path[i]; i++)
         a[0][i] = path[i];
     a[0][i] = 0;
-    return build_user_stack(root, entry, phdr_va, phnum, phent, a, 1, 0, 0);
+    return build_user_stack(root, entry, phdr_va, phnum, phent, at_base,
+                            at_entry, a, 1, 0, 0);
 }
 
 int proc_exec(volatile uint64 *tf, uint64 path_uva, uint64 argv_uva,
               uint64 envp_uva)
 {
     char path[128];
-    uint64 root, entry, phdr_va = 0;
+    uint64 root, entry, phdr_va = 0, brk_end = 0, at_base = 0, at_entry = 0;
     int phnum = 0, phent = 0;
     int argc = 0, envc = 0, i;
 
@@ -285,13 +301,36 @@ int proc_exec(volatile uint64 *tf, uint64 path_uva, uint64 argv_uva,
         argc = 1;
     }
 
-    if (la_load_elf_ext4(path, &root, &entry, &phdr_va, &phnum, &phent) != 0)
-        return -1;
+    if (la_load_elf_ext4(path, &root, &entry, &phdr_va, &phnum, &phent,
+                         &brk_end, &at_base, &at_entry) != 0) {
+        /* /bin/<applet> 不存在时回退到 busybox（argv[0] 仍是 applet 名） */
+        const char *p = path + 1;
+
+        while (*p && *p != '/')
+            p++;
+        if (path[0] == '/' && *p == '/' && p[1] && strchr2(p + 1) == 0) {
+            {
+                const char *bb = "/bin/busybox";
+                int bi;
+
+                for (bi = 0; bi < 127 && bb[bi]; bi++)
+                    path[bi] = bb[bi];
+                path[bi] = 0;
+            }
+            if (la_load_elf_ext4(path, &root, &entry, &phdr_va, &phnum,
+                                 &phent, &brk_end, &at_base, &at_entry) != 0)
+                return -1;
+        } else {
+            return -1;
+        }
+    }
 
     procs[current].root = root;
+    fs_la_set_brk(brk_end);
     {
         uint64 sp = build_user_stack(root, entry, phdr_va, phnum, phent,
-                                     argbuf, argc, envbuf, envc);
+                                     at_base, at_entry, argbuf, argc,
+                                     envbuf, envc);
 
         csr_write(CSR_PGDL, root);
         csr_write(CSR_PGDH, 0);
