@@ -5,7 +5,33 @@
 整个 `make all` 失败，连 `kernel-rv` 都不会生成。所以只有 LA 内核能稳定
 构建、并且至少能启动之后，才把它改名为 `la/`。
 
-## 已完成（bring-up 第一步）
+## 已完成
+
+### 1. hello + UART
+### 2. EENTRY + 时钟中断 + 异常入口
+
+- `$tp` 固定指向 `trap_ctx`（32 GPR + ERA/PRMD/ESTAT/BADV），
+  `_trap_entry` 4K 对齐，保存/恢复全部通用寄存器后 `ertn`；
+- 定时器 100ms（QEMU constant timer 的 TCFG 编码：bit[47:2]
+  直接当 10ns 计数，写 `10000000` 而不是 `<<2`）；
+- 中断里写 TICLR.bit0 清中断，每 10 次打印 `[tick] Ns`；
+- `syscall 0` 的异常路径已验证（打印 a7 并 ERA+=4 继续）。
+
+串口实测：
+
+```
+[XOS-C] LoongArch bring-up OK
+[XOS-C] enabling timer trap...
+[XOS-C] timer armed, idling
+[syscall] a7=0x0000000000001234
+[tick] 0x0000000000000001s
+[tick] 0x0000000000000002s
+```
+
+> 本机运行要用 `-serial file:/tmp/ser.log -monitor none -display none`
+> （`-nographic` 在管道/非 tty 环境下不会把 serial0 接到 stdio）。
+
+## 最早的 bring-up 记录
 
 - 用 `/opt/loongson-gnu-toolchain-8.3-.../loongarch64-linux-gnu-gcc`
   交叉编译，产出 `EM_LOONGARCH` 的 ELF；
@@ -59,9 +85,9 @@ make -C la-dev clean && make -C la-dev BASE=0x9000000000200000
 
 ## 里程碑
 
-1. hello + UART（当前）
-2. EENTRY + 时钟中断 + 串口打印 trap
-3. 物理内存、页表、用户 ELF（先跑 basic 的 brk/getpid 单测）
+1. hello + UART ✅
+2. EENTRY + 时钟中断 + 异常入口 ✅
+3. 物理内存、页表（LA 三级页表 + CSR.PGD）、用户 ELF
 4. virtio-pci 块设备 + ext4 只读
 5. fork/exec/信号/wait4
 6. 改名 `la/` 接入顶层 Makefile，跟着评测迭代

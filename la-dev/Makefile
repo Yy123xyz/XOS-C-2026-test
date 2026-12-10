@@ -6,8 +6,8 @@ LD  = $(TOOLPREFIX)ld
 OBJCOPY = $(TOOLPREFIX)objcopy
 
 BUILDDIR = out
-C_SRCS  = src/main.c
-AS_SRCS = boot.S
+C_SRCS  = src/main.c src/trap.c
+AS_SRCS = boot.S trap.S
 OBJS = $(addprefix $(BUILDDIR)/, $(addsuffix .o, $(basename $(C_SRCS) $(AS_SRCS))))
 
 BASE ?= 0x200000

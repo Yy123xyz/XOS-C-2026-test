@@ -13,6 +13,8 @@ SECTIONS
 
     .text : {
         *(.text.start)
+        . = ALIGN(4096);
+        *(.text.trap)
         *(.text .text.*)
     }
 
