@@ -578,6 +578,14 @@ static int64 syscall_pselect6(int nfds, uint64 rfds, uint64 wfds,
                     ((uint64 *)rfds)[i] = rready[i];
                 if (wfds)
                     ((uint64 *)wfds)[i] = wready[i];
+                /*
+                 * 必须把 exceptfds 清零。管道/文件没有异常条件，
+                 * 但 lmbench 的 benchmp 会把结果管道同时放进
+                 * exceptfds 并检查 FD_ISSET；如果保留调用者原来
+                 * 的位，父进程会误判管道异常并丢弃所有测量结果。
+                 */
+                if (efds)
+                    ((uint64 *)efds)[i] = 0;
             }
             return ready;
         }
@@ -795,6 +803,18 @@ static int exec_load_image(const char *path, char **argv, int argc,
     return 0;
 }
 
+/*
+ * exec 成功后重置浮点现场（Linux 语义）：新程序从默认 fcsr(frm=RNE)
+ * 开始，避免继承旧程序/内核留下的非法 frm 值。
+ */
+static void reset_user_fp(struct trapframe *tf)
+{
+    if (!tf)
+        return;
+    memset(tf->fpr, 0, sizeof(tf->fpr));
+    tf->fcsr = 0;
+}
+
 /* vfork 父进程阻塞在 clone 里，子进程 exec 成功后叫醒它 */
 static void exec_wake_vfork_parent(void)
 {
@@ -864,6 +884,8 @@ static int64 syscall_execve(const char *upath, char **uargv,
             fs_resolve_ext4_path("/busybox", bbpath, sizeof(bbpath));
             if (exec_load_image(bbpath, argv, argc, &entry, &sp) == 0) {
                 posix_timer_clear(current_process);
+                reset_user_fp(tf);
+                current_process->clear_child_tid = 0;
                 vm_switch(current_process);
                 sfence_vma();
                 tf->epc = entry;
@@ -906,6 +928,8 @@ static int64 syscall_execve(const char *upath, char **uargv,
             fs_resolve_ext4_path("/busybox", bbpath, sizeof(bbpath));
             if (exec_load_image(bbpath, argv, argc, &entry, &sp) == 0) {
                 posix_timer_clear(current_process);
+                reset_user_fp(tf);
+                current_process->clear_child_tid = 0;
                 vm_switch(current_process);
                 sfence_vma();
                 tf->epc = entry;
@@ -1012,6 +1036,8 @@ static int64 syscall_execve(const char *upath, char **uargv,
 
         /* POSIX：exec 成功后删除本进程的定时器 */
         posix_timer_clear(current_process);
+        reset_user_fp(tf);
+        current_process->clear_child_tid = 0;
 
         /* 用户页已换物理页：必须刷新 TLB，否则会继续执行旧代码 */
         vm_switch(current_process);
@@ -1039,6 +1065,8 @@ static int64 syscall_execve(const char *upath, char **uargv,
 
     /* POSIX：exec 成功后删除本进程的定时器 */
     posix_timer_clear(current_process);
+    reset_user_fp(tf);
+    current_process->clear_child_tid = 0;
 
     /* 用户页已换物理页：必须刷新 TLB，否则会继续执行旧代码 */
     vm_switch(current_process);
@@ -2022,6 +2050,11 @@ void syscall(void)
     /* 226：mprotect(addr, length, prot) */
     case SYSCALL_mprotect:
         ret = mm_mprotect((uint64)a0, (uint64)a1, (int)a2);
+        break;
+
+    /* 227：msync —— 文件映射是读时复制，没有回写需求，直接成功 */
+    case SYSCALL_msync:
+        ret = 0;
         break;
 
     case SYSCALL_madvise:

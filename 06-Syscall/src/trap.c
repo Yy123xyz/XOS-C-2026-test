@@ -129,6 +129,32 @@ void handle_exception() {
             break;
         default: {
             int from_user = (tf->status & SSTATUS_SPP) == 0;
+            int sig = SIGSEGV;
+
+            if (cause_code == IllegalInstruction)
+                sig = SIGILL;
+            else if (cause_code == LoadMisaligned ||
+                     cause_code == StoreMisaligned)
+                sig = SIGBUS;
+
+            /*
+             * 用户态同步异常（缺页、非法指令、非对齐）如果有信号
+             * handler，Linux 语义是投递信号并重试故障指令，而不是
+             * 直接杀进程。lmbench 的 lat_sig prot 就是靠反复触发
+             * store page fault 来测保护异常开销；这里必须保留 epc。
+             *
+             * 如果已经在 handler 里又故障（has_sigframe），说明
+             * handler 本身坏了，按原逻辑杀掉，避免死循环。
+             */
+            if (from_user && current_process && current_process->pid != 0 &&
+                current_process->sig_handlers[sig] > SIG_IGN &&
+                !current_process->has_sigframe &&
+                !(current_process->sig_blocked & (1ULL << (sig - 1)))) {
+                current_process->pending_signal = sig;
+                current_process->interrupted = 1;
+                deliver_signal(current_process);
+                break;
+            }
 
             printf("Exception: cause=%d pid=%d epc=%p ra=%p stval=%p%s\n",
                    cause_code, current_pid, tf->epc, tf->gpr.ra, tf->stval,
@@ -140,16 +166,8 @@ void handle_exception() {
              * 内核态异常多半是 exec 失败后继续使用已销毁的地址空间，
              * 同样杀掉当前进程，避免整机卡在异常循环里。
              */
-            if (current_process && current_process->pid != 0) {
-                int sig = SIGSEGV;
-
-                if (cause_code == IllegalInstruction)
-                    sig = SIGILL;
-                else if (cause_code == LoadMisaligned ||
-                         cause_code == StoreMisaligned)
-                    sig = SIGBUS;
+            if (current_process && current_process->pid != 0)
                 exit_by_signal(sig);
-            }
             tf->epc=tf->epc+4;
             break;
         }

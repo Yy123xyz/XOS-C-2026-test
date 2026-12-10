@@ -12,7 +12,12 @@
 #define FS_MAX_NODES   256         /* 最多多少个文件/目录（槽位可复用） */
 #define FS_NAME_MAX    32          /* 文件名最大长度 */
 #define FS_FILE_MAX    (8 * 1024 * 1024)  /* 单文件上限；iozone 要写 4MB */
-#define FS_MAX_FDS     64          /* 每个进程最多打开多少个文件（rlimit 可下调） */
+/*
+ * 每个进程最多打开多少个文件（rlimit 可下调）。
+ * basic/test_dup2 会 dup2(1, 100)，64 直接 EBADF；Linux 默认 1024，
+ * 这里取 256，兼顾 fd 编号空间与每 PCB 的 fd 表内存。
+ */
+#define FS_MAX_FDS     256
 #define FS_PATH_MAX    128
 
 #define FS_DIR  1

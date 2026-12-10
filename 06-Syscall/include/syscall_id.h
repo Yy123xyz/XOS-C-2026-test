@@ -142,6 +142,7 @@
 #define SYSCALL_munmap      215
 #define SYSCALL_mremap       216
 #define SYSCALL_mprotect    226
+#define SYSCALL_msync       227
 #define SYSCALL_mlock       228
 #define SYSCALL_munlock     229
 #define SYSCALL_mlockall    230

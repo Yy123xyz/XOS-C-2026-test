@@ -552,6 +552,16 @@ void vm_reset_user(void)
     sfence_vma();
 }
 
+int vm_user_page_mapped(uint64 *root, uint64 va)
+{
+    uint64 *pte;
+
+    if (!root)
+        return 0;
+    pte = walk_in(root, va, 0);
+    return pte && (*pte & PTE_V) && (*pte & PTE_U);
+}
+
 uint64 vm_user_pool_size(void)
 {
     return USER_POOL_SIZE;

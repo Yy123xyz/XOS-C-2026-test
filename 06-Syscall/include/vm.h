@@ -74,6 +74,9 @@ void vm_destroy_root(uint64 *root);
 /* 重置用户页池和页表池（两个测试点之间、确认无用户进程时调用） */
 void vm_reset_user(void);
 
+/* 查询用户 VA 所在页是否已映射（exit 清 clear_child_tid 前用） */
+int vm_user_page_mapped(uint64 *root, uint64 va);
+
 /* 用户页池统计 */
 uint64 vm_user_pool_size(void);
 uint64 vm_user_pool_used(void);

@@ -30,7 +30,7 @@ typedef struct {
     int cap;                 /* 已分配字节数，按 4KB 对齐 */
 } fs_node;
 
-#define FS_MAX_PIPES 8
+#define FS_MAX_PIPES 128   /* lat_ctx 一次要 96 个管道 */
 #define FS_PIPE_SIZE 4096
 
 typedef struct {
@@ -335,10 +335,22 @@ void fs_init(void)
          * /bin/<name> 时会改跑 root 下的 busybox，由 argv[0] 选 applet。
          */
         {
+            /*
+             * busybox ash 的 PATH 搜索会先 stat/access 候选路径，
+             * 不存在就直接报 "not found"，根本走不到 execve 回退。
+             * 所以常用 applet 都要有占位节点；真正执行时 execve
+             * 仍会把 /bin/<name> 改写成 root 下的 busybox。
+             */
+            static const char *bin_applets[] = {
+                "ls", "sleep", "sh", "cp", "mkdir", "rm", "rmdir",
+                "mv", "touch", "cat", "grep", "find", "which",
+                "echo", "chmod", "ln", "printf", "true", "false",
+            };
             int bin = fs_create_node(0, "bin", FS_DIR);
-            fs_create_node(bin, "ls", FS_FILE);
-            fs_create_node(bin, "sleep", FS_FILE);
-            fs_create_node(bin, "sh", FS_FILE);
+
+            for (unsigned i = 0;
+                 i < sizeof(bin_applets) / sizeof(bin_applets[0]); i++)
+                fs_create_node(bin, bin_applets[i], FS_FILE);
         }
     }
 }
@@ -803,19 +815,21 @@ int fs_read(int fd, void *buf, int count)
     if (fdt()[fd].kind != FD_KIND_NODE) {
         int pi = fdt()[fd].pipe;
         fs_pipe *pp;
-        int spins = 0;
 
         if (fdt()[fd].kind != FD_KIND_PIPE_R || pi < 0 || pi >= FS_MAX_PIPES)
             return -EBADF;
         pp = &pipes[pi];
+        /*
+         * 阻塞管道的读语义：没有数据就等（靠调度器轮转），
+         * 只有所有写端关闭才返回 0(EOF)。以前 100000 次 yield
+         * 后返回 EAGAIN，会被 lmbench bw_pipe 当成错误。
+         */
         while (pp->count == 0) {
             if (pp->writers == 0)
                 return 0;
             if (signal_pending())
                 return -EINTR;
             yield();
-            if (++spins > 100000)
-                return -EAGAIN;
         }
         n = count < pp->count ? count : pp->count;
         for (int i = 0; i < n; i++) {
@@ -1030,26 +1044,35 @@ int fs_write(int fd, const void *buf, int count)
     if (fdt()[fd].kind != FD_KIND_NODE) {
         int pi = fdt()[fd].pipe;
         fs_pipe *pp;
-        int spins = 0;
 
         if (fdt()[fd].kind != FD_KIND_PIPE_W || pi < 0 || pi >= FS_MAX_PIPES)
             return -EBADF;
         pp = &pipes[pi];
-        while (pp->count + count > FS_PIPE_SIZE) {
+        /*
+         * POSIX 管道允许部分写：缓冲区有多少空间就先写多少，
+         * 返回实际写入量。以前要求整个 count 一次塞下，而
+         * lmbench bw_pipe 一次写 1MB（缓冲区只有 4KB），写端
+         * 永远等不到空间，最后 EAGAIN/挂死。
+         */
+        for (;;) {
+            int space = FS_PIPE_SIZE - pp->count;
+            int n, i;
+
+            if (space > 0) {
+                n = count < space ? count : space;
+                for (i = 0; i < n; i++) {
+                    pp->buf[pp->wpos] = ((const unsigned char *)buf)[i];
+                    pp->wpos = (pp->wpos + 1) % FS_PIPE_SIZE;
+                }
+                pp->count += n;
+                return n;
+            }
             if (pp->readers == 0)
                 return -EPIPE;
             if (signal_pending())
                 return -EINTR;
             yield();
-            if (++spins > 100000)
-                return -EAGAIN;
         }
-        for (int i = 0; i < count; i++) {
-            pp->buf[pp->wpos] = ((const unsigned char *)buf)[i];
-            pp->wpos = (pp->wpos + 1) % FS_PIPE_SIZE;
-        }
-        pp->count += count;
-        return count;
     }
 
     node = &nodes[fdt()[fd].node];

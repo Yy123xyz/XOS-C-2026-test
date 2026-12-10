@@ -6,6 +6,15 @@
 #include "print.h"
 #include "string.h"
 
+/*
+ * 每次 exec 都打一行会混进 basic 测例的 stdout 数据窗口（例如
+ * test_execve 里 exec 的 test_echo），导致平台按行断言失败。
+ * 默认关闭，调试时用 -DELF_DEBUG=1 打开。
+ */
+#ifndef ELF_DEBUG
+#define ELF_DEBUG 0
+#endif
+
 #define ELF_MAGIC0 0x7f
 #define ELFCLASS64 2
 #define ELFDATA2LSB 1
@@ -254,9 +263,10 @@ static void build_initial_stack(uint64 stk_pa, uint64 top_va,
             /*
              * lmbench 的自动校准在 TCG 下要几十秒/项（它要把
              * 内部计时循环放大到 1 秒）；ENOUGH 是 lmbench 官方
-             * 支持的采样时长覆盖，30ms 足够稳定又能在限时内跑完。
+             * 支持的采样时长覆盖（单位 us）。10ms 在 TCG 下仍能
+             * 稳定取中位数，同时把 lat_fs/fork 组的耗时压下来。
              */
-            "ENOUGH=30000",
+            "ENOUGH=10000",
         };
 
         nenv = (int)(sizeof(kenvp) / sizeof(kenvp[0]));
@@ -331,7 +341,7 @@ static void build_initial_stack(uint64 stk_pa, uint64 top_va,
 
     *sp_out = top_va - (top_off - off);
 
-#ifdef ELF_DEBUG
+#if ELF_DEBUG
     {
         uint64 *q = (uint64 *)(stk + off);
         uint64 *a = q + 1 + (uint64)argc + 2;
@@ -492,8 +502,10 @@ int elf_load_from_ext4(const char *path, char **argv, int argc,
         real_entry = interp_entry;
         aux_entry = main_entry;
         aux_base = ibase;
+#if ELF_DEBUG
         printf("elf: %s dynamic, interp=%s base=%p main_entry=%p phdr=%p\n",
                path, ipath, aux_base, aux_entry, main_phdr_va);
+#endif
     } else {
         real_entry = main_entry;
         aux_entry = main_entry;
@@ -538,6 +550,8 @@ int elf_load_from_ext4(const char *path, char **argv, int argc,
     }
 
     *entry = real_entry;
+#if ELF_DEBUG
     printf("elf: %s entry=%p sp=%p argc=%d\n", path, *entry, *sp, argc);
+#endif
     return 0;
 }

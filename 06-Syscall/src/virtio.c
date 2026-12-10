@@ -614,12 +614,37 @@ uint64 virtio_blk_capacity(void)
     return blk_capacity;
 }
 
-static int blk_request(uint32 type, uint64 sector, void *buf, uint32 bytes)
+/*
+ * 设备/队列异常后的恢复：virtio 规范建议请求超时后复位设备。
+ * 重新探测 + reset + 重新挂队列，避免带着错位的 used 环继续读。
+ */
+static int blk_recover(void)
 {
-    uint16 slot;
-    uint32 timeout = 200000000;
+    blk_ready = 0;
+    if (virtio_blk_init() != 0) {
+        printf("virtio-blk: recover failed\n");
+        return -1;
+    }
+    printf("virtio-blk: recovered after queue error\n");
+    return 0;
+}
+
+static int blk_request_once(uint32 type, uint64 sector, void *buf,
+                            uint32 bytes)
+{
+    uint16 slot, ui;
+    uint32 timeout = 50000000;
 
     if (!blk_ready || bytes == 0)
+        return -1;
+
+    /*
+     * 单请求轮询依赖 used->idx 每次只前进一项。上一请求如果超时，
+     * 设备可能过一会才补上 used 项，last_used 就与设备错位；下一次
+     * 请求会直接命中旧的 used 项，blk_status 保持初始 0xff
+     * （平台日志里的 status=255）。发现错位就不要硬读。
+     */
+    if (*(volatile uint16 *)&used->idx != last_used)
         return -1;
 
     blk_req.type = type;
@@ -660,13 +685,51 @@ static int blk_request(uint32 type, uint64 sector, void *buf, uint32 bytes)
         __sync_synchronize();
     }
     __sync_synchronize();
-    last_used++;
+
+    /*
+     * 只接受属于本次 desc[0] 的完成项。注意 used.len 是设备写入的
+     * 字节数：读请求 = 数据长度 + 1（状态字节），写请求 = 1，所以
+     * 不能要求 len==1，只校验 descriptor id。
+     */
+    ui = *(volatile uint16 *)&used->idx;
+    {
+        /*
+         * used->idx 是 16 位计数器，会从 0xffff 回绕到 0。
+         * 必须用无符号回绕求“上一个完成项”：
+         *   (ui + queue_size - 1) % queue_size
+         * 写成 (ui - 1) % queue_size 时 ui=0 会得到 -1，强转
+         * uint16 变成 0xffff，越界读到 used 环后面的缓冲区。
+         */
+        unsigned slot_idx =
+            (unsigned)(ui + queue_size - 1) % (unsigned)queue_size;
+        struct vring_used_elem *e = &used->ring[slot_idx];
+
+        if (e->id != 0) {
+            printf("virtio-blk: bad used entry id=%x len=%x ui=%x last=%x\n",
+                   (unsigned)e->id, (unsigned)e->len, (unsigned)ui,
+                   (unsigned)last_used);
+            return -1;
+        }
+    }
+    last_used = ui;
 
     if (blk_status != 0) {
         printf("virtio-blk: request status=%d\n", (int)blk_status);
         return -1;
     }
     return 0;
+}
+
+static int blk_request(uint32 type, uint64 sector, void *buf, uint32 bytes)
+{
+    int r = blk_request_once(type, sector, buf, bytes);
+
+    if (r != 0 && blk_ready) {
+        if (blk_recover() != 0)
+            return -1;
+        r = blk_request_once(type, sector, buf, bytes);
+    }
+    return r;
 }
 
 int virtio_blk_read(uint64 sector, void *buf, uint32 nsectors)

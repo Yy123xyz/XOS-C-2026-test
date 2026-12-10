@@ -158,8 +158,10 @@ void zombie_process(pcb_t *p, int status)
     }
 
     parent = find_proc_by_pid(p->parent_pid);
-    if (parent && parent->state == PROC_BLOCKED)
-        parent->state = PROC_READY;
+    if (parent) {
+        if (parent->state == PROC_BLOCKED)
+            parent->state = PROC_READY;
+    }
 }
 
 extern void sigreturn_trampoline(void);
@@ -400,10 +402,11 @@ void exit_process(int status)
      * CLONE_CHILD_CLEARTID：线程退出时把用户态的 tid 清零。
      * pthread_join 在 futex 上轮询这个值，清零后即可返回。
      */
-    if (p->clear_child_tid && p->vm_root) {
+    if (p->clear_child_tid && p->vm_root &&
+        vm_user_page_mapped(p->vm_root, p->clear_child_tid)) {
         *(volatile int *)(uintptr)p->clear_child_tid = 0;
-        p->clear_child_tid = 0;
     }
+    p->clear_child_tid = 0;
 
     /* 与 Linux wait 状态编码保持一致：正常退出码放在高 8 位 */
     zombie_process(p, (status & 0xff) << 8);
@@ -586,6 +589,13 @@ int send_signal(int pid, int sig)
         return 0;
 
     h = (sig > 0 && sig <= 64) ? p->sig_handlers[sig] : 0;
+
+    /*
+     * SIGCHLD 的默认动作是忽略，不是终止。kill(pid, SIGCHLD)
+     * 在没装 handler 时不能让目标进程变成僵尸。
+     */
+    if (sig == SIGCHLD && h <= SIG_IGN)
+        return 0;
 
     /* SIGKILL 不可捕获/忽略；其它信号才走用户 handler 或 SIG_IGN */
     if (sig != SIGKILL && h > SIG_IGN) {

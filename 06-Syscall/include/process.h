@@ -179,7 +179,7 @@ uint64 posix_timer_next_deadline(uint64 fallback);
 
 void context_switch(struct context *, struct context *);
 
-#define MAX_PROCESSES 64
+#define MAX_PROCESSES 128   /* lat_ctx -s 96 需要 96+ 进程 */
 extern pcb_t *curr_proc();
 extern pcb_t *current_process;
 extern int current_pid;

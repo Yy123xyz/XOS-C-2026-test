@@ -16,10 +16,10 @@
 #define SCRIPT_LIMIT_SEC 30ULL
 /*
  * 非优先组的总时间预算：防止多个挂死组把评测拖过超时。
- * iozone（约 220s）+ lmbench（60s）之后还要给 ltp 留 60s；
- * 350s 是“跑完 iozone/lmbench 后仍能启动 ltp”的最小值。
+ * iozone（约 220s）+ lmbench（最多 120s）之后还要给 ltp 留 60s；
+ * 420s 是“跑完 iozone/lmbench 后仍能启动 ltp”的最小值。
  */
-#define TOTAL_BUDGET_SEC 350ULL
+#define TOTAL_BUDGET_SEC 420ULL
 #define TIMEBASE_HZ 10000000ULL
 
 /* 不同组给不同的时间片：libc-test 测点最多、最值得多跑一会 */
@@ -32,10 +32,11 @@ static uint64 script_limit_sec(const char *name)
         return 150;
     /*
      * lmbench 用内核注入的 ENOUGH=30000 跳过秒级自动校准；
-     * 60s 足够跑完主要子项，超过就放弃以免拖垮总预算。
+     * 本地 TCG 下前 17 项约 60s、lat_fs 约 50s，120s 能跑完大部分；
+     * 超过就放弃以免拖垮总预算。
      */
     if (strcmp(name, "lmbench_testcode.sh") == 0)
-        return 60;
+        return 120;
     /*
      * ltp 脚本会遍历 ltp/testcases/bin 下的所有测试并逐个 fork/exec，
      * 30s 默认值跑不到 END，给 60s 让尽量多的 CASE 输出 RUN/FAIL。
