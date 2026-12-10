@@ -1,8 +1,42 @@
 #include "la.h"
+#include "string.h"
 
 static unsigned long long ticks;
 
+#define SYS_ioctl            29
+#define SYS_mkdirat          34
+#define SYS_unlinkat         35
+#define SYS_mount            40
+#define SYS_umount2          39
+#define SYS_openat           56
+#define SYS_close            57
+#define SYS_getdents64       61
+#define SYS_lseek            62
+#define SYS_read             63
 #define SYS_write            64
+#define SYS_readv            65
+#define SYS_writev           66
+#define SYS_pread64          67
+#define SYS_readlinkat       78
+#define SYS_newfstatat       79
+#define SYS_fstat            80
+#define SYS_futex            98
+#define SYS_clock_gettime    113
+#define SYS_rt_sigreturn     139
+#define SYS_rt_sigaction     134
+#define SYS_rt_sigprocmask   135
+#define SYS_uname            160
+#define SYS_gettimeofday     169
+#define SYS_getuid           174
+#define SYS_geteuid          175
+#define SYS_getgid           176
+#define SYS_getegid          177
+#define SYS_prlimit64        261
+#define SYS_getrandom        278
+#define SYS_mmap             222
+#define SYS_munmap           215
+#define SYS_mprotect         226
+#define SYS_madvise          233
 #define SYS_exit             93
 #define SYS_exit_group       94
 #define SYS_set_tid_address  96
@@ -46,51 +80,135 @@ void la_tlb_refill_c(void)
     __asm__ volatile("tlbfill");
 }
 
+static void put64(uint64 uva, uint64 v)
+{
+    int i;
+
+    for (i = 0; i < 8; i++)
+        la_put_user(uva + i, (v >> (8 * i)) & 0xff, 1);
+}
+
+static uint64 rdtime(void)
+{
+    uint64 v;
+
+    __asm__ volatile("rdtime.d %0, $zero" : "=r"(v));
+    return v;
+}
+
+static long do_rwv(int fd, uint64 iov_uva, int cnt, int is_write)
+{
+    long total = 0;
+    int i;
+
+    for (i = 0; i < cnt && i < 16; i++) {
+        uint64 base = la_get_user(iov_uva + (uint64)i * 16, 8);
+        uint64 len = la_get_user(iov_uva + (uint64)i * 16 + 8, 8);
+        long r = is_write ? fs_la_write(fd, base, len)
+                          : fs_la_read(fd, base, len);
+
+        if (r < 0)
+            return total ? total : r;
+        total += r;
+        if ((uint64)r < len)
+            break;
+    }
+    return total;
+}
+
 static void do_syscall(volatile uint64 *tf)
 {
     unsigned long long nr = tf[TF_A7];
     unsigned long long a0 = tf[TF_A0];
     unsigned long long a1 = tf[TF_A1];
     unsigned long long a2 = tf[TF_A2];
+    unsigned long long a3 = tf[TF_A3];
+    unsigned long long a4 = tf[TF_A4];
+    unsigned long long a5 = tf[TF_A5];
     long ret;
 
     switch (nr) {
-    case SYS_write: {
-        unsigned long long i;
-        char ch;
+    case SYS_write:
+        ret = fs_la_write((int)a0, a1, a2);
+        break;
+    case SYS_read:
+        ret = fs_la_read((int)a0, a1, a2);
+        break;
+    case SYS_openat:
+        ret = fs_la_openat((int)a0, a1, (int)a2, (int)a3);
+        break;
+    case SYS_close:
+        ret = fs_la_close((int)a0);
+        break;
+    case SYS_lseek:
+        ret = fs_la_lseek((int)a0, (long long)a1, (int)a2);
+        break;
+    case SYS_fstat:
+        ret = fs_la_fstat((int)a0, a1);
+        break;
+    case SYS_newfstatat:
+        ret = fs_la_statat((int)a0, a1, a2, (int)a3);
+        break;
+    case SYS_getdents64:
+        ret = fs_la_getdents64((int)a0, a1, a2);
+        break;
+    case SYS_readv:
+        ret = do_rwv((int)a0, a1, (int)a2, 0);
+        break;
+    case SYS_writev:
+        ret = do_rwv((int)a0, a1, (int)a2, 1);
+        break;
+    case SYS_pread64: {
+        long cur = fs_la_lseek((int)a0, 0, 1);
+        long r;
 
-        if (a0 != 1 && a0 != 2) {
-            ret = -9;
+        if (cur < 0) {
+            ret = cur;
             break;
         }
-        for (i = 0; i < a2; i++) {
-            la_copy_user(&ch, a1 + i, 1);
-            uart_putc(ch);
-        }
-        ret = (long)a2;
+        fs_la_lseek((int)a0, (long long)a3, 0);
+        r = fs_la_read((int)a0, a1, a2);
+        fs_la_lseek((int)a0, cur, 0);
+        ret = r;
         break;
     }
+    case SYS_brk:
+        ret = (long)fs_la_brk(a0);
+        break;
+    case SYS_mmap:
+        ret = (long)fs_la_mmap(a0, a1, a2, a3, (int)a4, a5);
+        break;
+    case SYS_munmap:
+    case SYS_mprotect:
+    case SYS_madvise:
+        ret = 0;
+        break;
     case SYS_exit:
     case SYS_exit_group:
         proc_exit(tf, (int)a0);
         return;
     case SYS_getpid:
+    case SYS_set_tid_address:
         ret = proc_getpid();
         break;
     case SYS_getppid:
         ret = proc_getppid();
         break;
-    case SYS_set_tid_address:
-        ret = proc_getpid();
-        break;
-    case SYS_set_robust_list:
+    case SYS_getuid:
+    case SYS_geteuid:
+    case SYS_getgid:
+    case SYS_getegid:
         ret = 0;
         break;
-    case SYS_brk:
+    case SYS_set_robust_list:
+    case SYS_mount:
+    case SYS_umount2:
+    case SYS_ioctl:
+    case SYS_rt_sigaction:
+    case SYS_rt_sigprocmask:
         ret = 0;
         break;
     case SYS_clone:
-        /* 线程（CLONE_VM）暂不支持；其余按 fork 处理 */
         if (a0 & CLONE_VM) {
             ret = -38;
             break;
@@ -98,11 +216,11 @@ static void do_syscall(volatile uint64 *tf)
         if (proc_fork(tf) == 0)
             ret = (long)tf[TF_A0];
         else
-            ret = -12;                 /* ENOMEM */
+            ret = -12;
         break;
     case SYS_execve:
-        if (proc_exec(tf, a0) == 0)
-            return;                    /* tf 已整体重写，不再动 */
+        if (proc_exec(tf, a0, a1, a2) == 0)
+            return;
         ret = -2;
         break;
     case SYS_wait4: {
@@ -117,6 +235,76 @@ static void do_syscall(volatile uint64 *tf)
         ret = r;
         break;
     }
+    case SYS_clock_gettime: {
+        uint64 t = rdtime();
+
+        put64(a1, t / 100000000UL);
+        put64(a1 + 8, (t % 100000000UL) * 10);
+        ret = 0;
+        break;
+    }
+    case SYS_gettimeofday: {
+        uint64 t = rdtime();
+
+        put64(a0, t / 100000000UL);
+        put64(a0 + 8, (t % 100000000UL) / 100);
+        ret = 0;
+        break;
+    }
+    case SYS_getrandom: {
+        uint64 t = rdtime();
+        uint64 i;
+
+        for (i = 0; i < a1; i++)
+            la_put_user(a0 + i, (t >> ((i & 7) * 8)) & 0xff, 1);
+        ret = (long)a1;
+        break;
+    }
+    case SYS_uname: {
+        static const char *f[6] = { "Linux", "xos", "6.1.0-xos",
+                                    "#1 SMP", "riscv64", "(none)" };
+        int i, k;
+
+        for (i = 0; i < 6; i++)
+            for (k = 0; k < 65; k++)
+                la_put_user(a0 + (uint64)i * 65 + k,
+                            k < (int)strlen(f[i]) ? f[i][k] : 0, 1);
+        ret = 0;
+        break;
+    }
+    case SYS_prlimit64: {
+        uint64 cur = 1024, max = 1024;
+
+        if (a0 == 3) {                 /* RLIMIT_STACK */
+            cur = 8 * 1024 * 1024;
+            max = cur;
+        }
+        if (a3) {
+            put64(a3, cur);
+            put64(a3 + 8, max);
+        }
+        ret = 0;
+        break;
+    }
+    case SYS_futex: {
+        int op = (int)(a1 & 0x7f);
+
+        if (op == 0) {                 /* FUTEX_WAIT */
+            int v = (int)la_get_user(a0, 4);
+
+            ret = (v == (int)a2) ? 0 : -11;
+        } else {
+            ret = (long)a2;            /* WAKE 等 */
+        }
+        break;
+    }
+    case SYS_readlinkat:
+        ret = -2;
+        break;
+    case SYS_mkdirat:
+    case SYS_unlinkat:
+        ret = -30;                     /* EROFS */
+        break;
     default:
         ret = -38;                     /* ENOSYS */
         break;

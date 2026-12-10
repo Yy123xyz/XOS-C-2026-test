@@ -7,6 +7,7 @@ typedef unsigned char uint8;
 typedef unsigned short uint16;
 typedef unsigned long uintptr;
 typedef long long int64;
+typedef int int32;
 
 /* LoongArch virt 机器的 NS16550 串口 */
 #define UART_BASE 0x1fe001e0UL
@@ -80,6 +81,9 @@ typedef long long int64;
 #define TF_A0      4
 #define TF_A1      5
 #define TF_A2      6
+#define TF_A3      7
+#define TF_A4      8
+#define TF_A5      9
 #define TF_A7      11
 #define TF_SP      3
 #define TF_ERA     32
@@ -87,6 +91,26 @@ typedef long long int64;
 #define TF_ESTAT   34
 #define TF_BADV    35
 #define TF_BYTES   288
+
+/* fs_la.c */
+#define LA_MAX_PROCS 8
+#define LA_MAX_FDS   32
+int proc_index(void);
+void fs_la_init(void);
+void fs_la_after_fork(int parent, int child);
+void fs_la_on_exec(void);
+void fs_la_on_exit(void);
+uint64 fs_la_brk(uint64 addr);
+uint64 fs_la_mmap(uint64 addr, uint64 len, uint64 prot, uint64 flags,
+                  int fd, uint64 off);
+long fs_la_openat(int dirfd, uint64 path_uva, int flags, int mode);
+long fs_la_close(int fd);
+long fs_la_read(int fd, uint64 buf_uva, uint64 len);
+long fs_la_write(int fd, uint64 buf_uva, uint64 len);
+long fs_la_lseek(int fd, int64 off, int whence);
+long fs_la_fstat(int fd, uint64 st_uva);
+long fs_la_statat(int dirfd, uint64 path_uva, uint64 st_uva, int flags);
+long fs_la_getdents64(int fd, uint64 buf_uva, uint64 len);
 #define PMM_START_ADDR     0x400000UL
 #define TRAP_ENTRY_ADDR    0x201000UL
 #define TLBR_ENTRY_ADDR    0x202000UL
@@ -147,7 +171,8 @@ uint64 la_pte_lookup(uint64 root, uint64 va);
 uint64 la_va_to_pa(uint64 va);
 void la_run_user(const void *img, uint64 size);
 int la_exec_ext4(const char *path);
-int la_load_elf_ext4(const char *path, uint64 *out_root, uint64 *out_entry);
+int la_load_elf_ext4(const char *path, uint64 *out_root, uint64 *out_entry,
+                     uint64 *out_phdr, int *out_phnum, int *out_phent);
 int la_load_elf_image(const void *img, uint64 size, uint64 *out_root,
                       uint64 *out_entry);
 uint64 la_vm_copy_root(uint64 src_root);
@@ -157,7 +182,8 @@ uint64 la_get_user(uint64 uva, int len);
 /* proc.c */
 void proc_init(uint64 root, uint64 entry);
 int proc_fork(volatile uint64 *tf);
-int proc_exec(volatile uint64 *tf, uint64 path_uva);
+int proc_exec(volatile uint64 *tf, uint64 path_uva, uint64 argv_uva,
+              uint64 envp_uva);
 void proc_exit(volatile uint64 *tf, int status);
 int proc_wait(volatile uint64 *tf, int pid, uint64 status_uptr);
 void proc_schedule(void);

@@ -1,5 +1,6 @@
 #include "la.h"
 #include "ext4.h"
+#include "string.h"
 
 #define MAX_PROCS 8
 #define TF_BASE   0x218000UL      /* 进程 0 的 trapframe；后续每 0x200 一个 */
@@ -19,6 +20,11 @@ struct proc {
 static struct proc procs[MAX_PROCS];
 static int current;
 static int next_pid = 2;
+
+int proc_index(void)
+{
+    return current;
+}
 
 static volatile uint64 *tf_slot(int i)
 {
@@ -49,6 +55,7 @@ void proc_init(uint64 root, uint64 entry)
     procs[0].parent = 0;
     procs[0].root = root;
     current = 0;
+    fs_la_init();
     la_pgd_root = root;
     csr_write(CSR_SAVE1, (uint64)tf_slot(0));
 }
@@ -102,6 +109,7 @@ int proc_fork(volatile uint64 *tf)
     procs[i].parent = procs[current].pid;
     procs[i].status = 0;
     procs[i].root = la_vm_copy_root(procs[current].root);
+    fs_la_after_fork(current, i);
     {
         volatile uint64 *ctf = tf_slot(i);
         int k;
@@ -116,11 +124,122 @@ int proc_fork(volatile uint64 *tf)
     return 0;
 }
 
-int proc_exec(volatile uint64 *tf, uint64 path_uva)
+#define EXEC_MAX_ARGS 8
+static char argbuf[EXEC_MAX_ARGS][256];
+static char envbuf[EXEC_MAX_ARGS][256];
+
+static int copy_str_u64(char *dst, uint64 uva, int max)
+{
+    int i;
+
+    for (i = 0; i < max - 1; i++) {
+        dst[i] = (char)la_get_user(uva + i, 1);
+        if (!dst[i])
+            return 0;
+    }
+    dst[max - 1] = 0;
+    return 0;
+}
+
+/* 在新地址空间里构造 argc/argv/envp/auxv 初始栈，返回最终 sp */
+static uint64 build_user_stack(uint64 root, uint64 entry, uint64 phdr_va,
+                               int phnum, int phent, char (*args)[256],
+                               int argc, char (*envs)[256], int envc)
+{
+    uint64 top = (USER_STACK_TOP - 16) & ~15ULL;
+    uint64 argp[EXEC_MAX_ARGS], envp[EXEC_MAX_ARGS];
+    uint64 rnd_va;
+    int i;
+
+    la_pgd_root = root;
+
+    /* 16 字节 AT_RANDOM 数据 */
+    top -= 16;
+    rnd_va = top;
+    for (i = 0; i < 16; i++)
+        la_put_user(top + i, (uint64)(0x5a + i), 1);
+
+    /* 字符串（从高地址往下放） */
+    for (i = envc - 1; i >= 0; i--) {
+        int n = (int)strlen(envs[i]) + 1;
+
+        top -= (uint64)n;
+        {
+            int k;
+
+            for (k = 0; k < n; k++)
+                la_put_user(top + k, (uint64)(unsigned char)envs[i][k], 1);
+        }
+        envp[i] = top;
+    }
+    for (i = argc - 1; i >= 0; i--) {
+        int n = (int)strlen(args[i]) + 1;
+
+        top -= (uint64)n;
+        {
+            int k;
+
+            for (k = 0; k < n; k++)
+                la_put_user(top + k, (uint64)(unsigned char)args[i][k], 1);
+        }
+        argp[i] = top;
+    }
+
+    top &= ~15ULL;
+
+    /* auxv: PAGESZ, RANDOM, UID/EUID/GID/EGID, CLKTCK, ENTRY, PHDR, NULL */
+    {
+        uint64 aux[32];
+        int na = 0;
+
+        aux[na++] = 6;  aux[na++] = 4096;          /* AT_PAGESZ */
+        aux[na++] = 25; aux[na++] = rnd_va;        /* AT_RANDOM */
+        aux[na++] = 11; aux[na++] = 0;             /* AT_UID */
+        aux[na++] = 12; aux[na++] = 0;             /* AT_EUID */
+        aux[na++] = 13; aux[na++] = 0;             /* AT_GID */
+        aux[na++] = 14; aux[na++] = 0;             /* AT_EGID */
+        aux[na++] = 17; aux[na++] = 100;           /* AT_CLKTCK */
+        aux[na++] = 9;  aux[na++] = entry;         /* AT_ENTRY */
+        if (phdr_va) {
+            aux[na++] = 3; aux[na++] = phdr_va;    /* AT_PHDR */
+            aux[na++] = 4; aux[na++] = (uint64)phent;
+            aux[na++] = 5; aux[na++] = (uint64)phnum;
+        }
+        aux[na++] = 0; aux[na++] = 0;              /* AT_NULL */
+        top -= (uint64)na * 8;
+        for (i = 0; i < na; i++)
+            la_put_user(top + (uint64)i * 8, aux[i], 8);
+    }
+
+    /* envp 指针 + NULL */
+    top -= (uint64)(envc + 1) * 8;
+    for (i = 0; i < envc; i++)
+        la_put_user(top + (uint64)i * 8, envp[i], 8);
+    la_put_user(top + (uint64)envc * 8, 0, 8);
+
+    /* argv 指针 + NULL */
+    top -= (uint64)(argc + 1) * 8;
+    for (i = 0; i < argc; i++)
+        la_put_user(top + (uint64)i * 8, argp[i], 8);
+    la_put_user(top + (uint64)argc * 8, 0, 8);
+
+    /* argc */
+    top -= 8;
+    la_put_user(top, (uint64)argc, 8);
+
+    /* 保持 16 字节对齐 */
+    if (top & 15)
+        top -= 8;
+    return top;
+}
+
+int proc_exec(volatile uint64 *tf, uint64 path_uva, uint64 argv_uva,
+              uint64 envp_uva)
 {
     char path[128];
-    uint64 root, entry;
-    int i;
+    uint64 root, entry, phdr_va = 0;
+    int phnum = 0, phent = 0;
+    int argc = 0, envc = 0, i;
 
     for (i = 0; i < 127; i++) {
         path[i] = (char)la_get_user(path_uva + i, 1);
@@ -129,20 +248,51 @@ int proc_exec(volatile uint64 *tf, uint64 path_uva)
     }
     path[127] = 0;
 
-    if (la_load_elf_ext4(path, &root, &entry) != 0)
+    /* argv/envp 必须在切换地址空间之前从旧空间拷出来 */
+    if (argv_uva) {
+        for (i = 0; i < EXEC_MAX_ARGS; i++) {
+            uint64 p = la_get_user(argv_uva + (uint64)i * 8, 8);
+
+            if (!p)
+                break;
+            copy_str_u64(argbuf[i], p, 256);
+            argc++;
+        }
+    }
+    if (envp_uva) {
+        for (i = 0; i < EXEC_MAX_ARGS; i++) {
+            uint64 p = la_get_user(envp_uva + (uint64)i * 8, 8);
+
+            if (!p)
+                break;
+            copy_str_u64(envbuf[i], p, 256);
+            envc++;
+        }
+    }
+    if (argc == 0) {
+        copy_str_u64(argbuf[0], path_uva, 256);
+        argc = 1;
+    }
+
+    if (la_load_elf_ext4(path, &root, &entry, &phdr_va, &phnum, &phent) != 0)
         return -1;
 
     procs[current].root = root;
-    la_pgd_root = root;
-    csr_write(CSR_PGDL, root);
-    csr_write(CSR_PGDH, 0);
-    __asm__ volatile("invtlb 0, $zero, $zero" ::: "memory");
+    {
+        uint64 sp = build_user_stack(root, entry, phdr_va, phnum, phent,
+                                     argbuf, argc, envbuf, envc);
 
-    for (i = 0; i < TF_BYTES / 8; i++)
-        tf[i] = 0;
-    tf[TF_ERA] = entry;
-    tf[TF_PRMD] = 0x17;               /* PLV3 | IE | PG */
-    tf[TF_SP] = USER_STACK_TOP - 16;
+        csr_write(CSR_PGDL, root);
+        csr_write(CSR_PGDH, 0);
+        __asm__ volatile("invtlb 0, $zero, $zero" ::: "memory");
+
+        for (i = 0; i < TF_BYTES / 8; i++)
+            tf[i] = 0;
+        tf[TF_ERA] = entry;
+        tf[TF_PRMD] = 0x17;           /* PLV3 | IE | PG */
+        tf[TF_SP] = sp;
+    }
+    fs_la_on_exec();
     return 0;
 }
 
@@ -151,6 +301,7 @@ void proc_exit(volatile uint64 *tf, int status)
     int pp;
 
     (void)tf;
+    fs_la_on_exit();
     procs[current].state = P_ZOMBIE;
     procs[current].status = status & 0xff;
 

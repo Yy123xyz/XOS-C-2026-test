@@ -35,6 +35,22 @@ void _start(void)
         (void)st;
         sc(64, 1, (long)msg, sizeof(msg) - 1, 0);
     }
+
+    /* 测 openat/read：读磁盘上的 /hello.txt */
+    {
+        char buf[64];
+        long fd = sc(56, -100, (long)"/hello.txt", 0, 0);
+        char pre[] = "file: ";
+
+        if (fd >= 0) {
+            long n = sc(63, fd, (long)buf, sizeof(buf) - 1, 0);
+
+            sc(64, 1, (long)pre, sizeof(pre) - 1, 0);
+            if (n > 0)
+                sc(64, 1, (long)buf, n, 0);
+            sc(57, fd, 0, 0, 0);
+        }
+    }
     sc(93, 0, 0, 0, 0);
     for (;;)
         ;

@@ -8,7 +8,7 @@ LD  = $(TOOLPREFIX)ld
 OBJCOPY = $(TOOLPREFIX)objcopy
 
 BUILDDIR = out
-C_SRCS  = src/main.c src/trap.c src/pmm.c src/vm.c src/virtio_pci.c src/ext4.c src/string.c src/proc.c
+C_SRCS  = src/main.c src/trap.c src/pmm.c src/vm.c src/virtio_pci.c src/ext4.c src/string.c src/proc.c src/fs_la.c
 AS_SRCS = boot.S trap.S
 OBJS = $(addprefix $(BUILDDIR)/, $(addsuffix .o, $(basename $(C_SRCS) $(AS_SRCS))))
 USER_ELFS = user/hello user/ptest

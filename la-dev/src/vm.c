@@ -316,11 +316,12 @@ void la_run_user(const void *img, uint64 size)
 }
 
 /* 从 ext4 直接加载 ELF，返回 root 和 entry（不进入用户态） */
-int la_load_elf_ext4(const char *path, uint64 *out_root, uint64 *out_entry)
+int la_load_elf_ext4(const char *path, uint64 *out_root, uint64 *out_entry,
+                     uint64 *out_phdr, int *out_phnum, int *out_phent)
 {
     uint32 ino;
     uint8 type;
-    uint64 size, entry, root, v;
+    uint64 size, entry, root, v, phdr_va = 0;
     int n, i;
 
     if (!ext4_present() || ext4_lookup(path, &ino, &type, &size) != 0)
@@ -343,6 +344,8 @@ int la_load_elf_ext4(const char *path, uint64 *out_root, uint64 *out_entry)
     for (i = 0; i < exec_ehdr.phnum; i++) {
         struct elf_phdr *ph = &exec_phdrs[i];
 
+        if (ph->type == 1 && phdr_va == 0)
+            phdr_va = ph->vaddr - ph->offset + exec_ehdr.phoff;
         if (ph->type != 1 || ph->memsz == 0)
             continue;
         for (v = ph->vaddr & ~(PAGE_SIZE - 1);
@@ -371,6 +374,12 @@ int la_load_elf_ext4(const char *path, uint64 *out_root, uint64 *out_entry)
     la_map_kernel_bits(root);
     *out_root = root;
     *out_entry = entry;
+    if (out_phdr)
+        *out_phdr = phdr_va;
+    if (out_phnum)
+        *out_phnum = exec_ehdr.phnum;
+    if (out_phent)
+        *out_phent = exec_ehdr.phentsize;
     return 0;
 }
 
@@ -399,7 +408,7 @@ int la_exec_ext4(const char *path)
 {
     uint64 root, entry;
 
-    if (la_load_elf_ext4(path, &root, &entry) != 0)
+    if (la_load_elf_ext4(path, &root, &entry, 0, 0, 0) != 0)
         return -1;
     la_pgd_root = root;
     uart_puts("[exec] ");

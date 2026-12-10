@@ -13,6 +13,7 @@
 _trap_entry:
     csrwr $tp, 0x32            /* tp = &tf (SAVE2), SAVE2 = 被打断的 tp */
     st.d $t0, $tp, 96          /* 先保存原 t0，再用它记录 tp */
+    st.d $t1, $tp, 104         /* t1 马上会被 csrxchg 当 mask 用，先存 */
     csrrd $t0, 0x32
     st.d $t0, $tp, 16          /* tf[2] = 被打断的 tp */
 
@@ -31,7 +32,6 @@ _trap_entry:
     st.d $a5, $tp, 72
     st.d $a6, $tp, 80
     st.d $a7, $tp, 88
-    st.d $t1, $tp, 104
     st.d $t2, $tp, 112
     st.d $t3, $tp, 120
     st.d $t4, $tp, 128
