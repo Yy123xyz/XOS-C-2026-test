@@ -113,6 +113,15 @@ long fs_la_fstat(int fd, uint64 st_uva);
 long fs_la_statat(int dirfd, uint64 path_uva, uint64 st_uva, int flags);
 long fs_la_getdents64(int fd, uint64 buf_uva, uint64 len);
 long fs_la_access(uint64 path_uva, int mode);
+long fs_la_pipe2(uint64 fds_uva, int flags);
+long fs_la_dup(int fd);
+long fs_la_dup2(int oldfd, int newfd);
+long fs_la_fcntl(int fd, int cmd, int arg);
+long fs_la_chdir(uint64 path_uva);
+long fs_la_getcwd(uint64 buf_uva, uint64 len);
+long fs_la_mkdirat(uint64 path_uva);
+long fs_la_unlinkat(uint64 path_uva, int flags);
+#define LA_BLOCK 0x5a5a
 #define PMM_START_ADDR     0x400000UL
 #define TRAP_ENTRY_ADDR    0x201000UL
 #define TLBR_ENTRY_ADDR    0x202000UL
@@ -191,6 +200,8 @@ int proc_exec(volatile uint64 *tf, uint64 path_uva, uint64 argv_uva,
 void proc_exit(volatile uint64 *tf, int status);
 int proc_wait(volatile uint64 *tf, int pid, uint64 status_uptr);
 void proc_schedule(void);
+void proc_block_current(void);
+void proc_wake_blocked(void);
 void la_enter_user(uint64 root, uint64 entry, uint64 sp);
 uint64 proc_boot_stack(uint64 root, uint64 entry, uint64 phdr_va,
                        int phnum, int phent, uint64 at_base,

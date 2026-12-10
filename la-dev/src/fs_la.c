@@ -2,26 +2,49 @@
 #include "ext4.h"
 #include "string.h"
 
-enum { LA_FD_FREE, LA_FD_CONSOLE, LA_FD_EXT4 };
+enum { LA_FD_FREE, LA_FD_CONSOLE, LA_FD_EXT4, LA_FD_PIPE_R, LA_FD_PIPE_W,
+       LA_FD_MEM };
+
+#define LA_MAX_PIPES 64
+#define PIPE_SIZE    4096
+#define MEM_MAX      64
+#define MEM_FILE_CAP (64 * 1024)
 
 struct la_fd {
     int used;
     int kind;
-    uint32 ino;
+    uint32 ino;        /* EXT4 inode 或 MEM 下标 */
     uint64 off;
     uint64 size;
     int isdir;
     int flags;
 };
 
+struct pipe_s {
+    int used;
+    int readers, writers;
+    int rpos, wpos, count;
+    unsigned char buf[PIPE_SIZE];
+};
+
+struct mem_node {
+    int used;
+    int isdir;
+    char path[128];
+    uint64 pa;         /* 文件数据物理地址（连续 16 页） */
+    uint32 size;
+};
+
 static struct la_fd fdtab[LA_MAX_PROCS][LA_MAX_FDS];
+static struct pipe_s pipes[LA_MAX_PIPES];
+static struct mem_node mems[MEM_MAX];
+static char cwd[LA_MAX_PROCS][128];
 static uint64 brk_cur[LA_MAX_PROCS];
 static uint64 mmap_top[LA_MAX_PROCS];
 
-#define BRK_BASE   0x140000000UL       /* 5GB，避开代码/栈 */
-#define MMAP_BASE  0x200000000UL       /* 8GB */
+#define BRK_BASE   0x140000000UL
+#define MMAP_BASE  0x200000000UL
 
-/* 与 asm-generic kstat 对齐 */
 struct kstat_la {
     uint64 st_dev;
     uint64 st_ino;
@@ -45,9 +68,35 @@ struct kstat_la {
     uint32 __unused5;
 };
 
+static int strchr2(const char *p)
+{
+    while (*p) {
+        if (*p == '/')
+            return 1;
+        p++;
+    }
+    return 0;
+}
+
+static void str_copy(char *dst, const char *src, int max)
+{
+    int i;
+
+    for (i = 0; i < max - 1 && src[i]; i++)
+        dst[i] = src[i];
+    dst[i] = 0;
+}
+
+static void close_fd_entry(volatile struct la_fd *f, int fd);
+
 static volatile struct la_fd *cur_fds(void)
 {
     return fdtab[proc_index()];
+}
+
+static char *cur_cwd(void)
+{
+    return cwd[proc_index()];
 }
 
 void fs_la_set_brk(uint64 v)
@@ -63,16 +112,30 @@ void fs_la_init(void)
         fdtab[0][i].used = 1;
         fdtab[0][i].kind = LA_FD_CONSOLE;
     }
+    str_copy(cwd[0], "/", 128);
 }
 
 void fs_la_after_fork(int parent, int child)
 {
     int i;
 
-    for (i = 0; i < LA_MAX_FDS; i++)
+    for (i = 0; i < LA_MAX_FDS; i++) {
         fdtab[child][i] = fdtab[parent][i];
+        if (fdtab[child][i].used &&
+            fdtab[child][i].kind >= LA_FD_PIPE_R) {
+            int pi = fdtab[child][i].ino;
+
+            if (pi < LA_MAX_PIPES) {
+                if (fdtab[child][i].kind == LA_FD_PIPE_R)
+                    pipes[pi].readers++;
+                if (fdtab[child][i].kind == LA_FD_PIPE_W)
+                    pipes[pi].writers++;
+            }
+        }
+    }
     brk_cur[child] = brk_cur[parent];
     mmap_top[child] = mmap_top[parent];
+    str_copy(cwd[child], cwd[parent], 128);
 }
 
 void fs_la_on_exec(void)
@@ -81,19 +144,44 @@ void fs_la_on_exec(void)
     int pi = proc_index();
 
     for (i = 3; i < LA_MAX_FDS; i++)
-        fdtab[pi][i].used = 0;
+        if (fdtab[pi][i].used)
+            close_fd_entry(&fdtab[pi][0], i);
 }
 
 void fs_la_on_exit(void)
 {
+    volatile struct la_fd *f = cur_fds();
     int i;
-    int pi = proc_index();
 
-    for (i = 0; i < LA_MAX_FDS; i++)
-        fdtab[pi][i].used = 0;
+    for (i = 0; i < LA_MAX_FDS; i++) {
+        if (f[i].used && f[i].kind >= LA_FD_PIPE_R) {
+            int pi = f[i].ino;
+
+            if (pi < LA_MAX_PIPES) {
+                if (f[i].kind == LA_FD_PIPE_R && pipes[pi].readers > 0)
+                    pipes[pi].readers--;
+                if (f[i].kind == LA_FD_PIPE_W && pipes[pi].writers > 0)
+                    pipes[pi].writers--;
+                if (!pipes[pi].readers && !pipes[pi].writers)
+                    pipes[pi].used = 0;
+            }
+        }
+        f[i].used = 0;
+    }
 }
 
-/* 把 "a/../b"、"./x" 这类路径规范化成绝对形式 */
+static void copy_raw(char *dst, uint64 uva, int max)
+{
+    int i;
+
+    for (i = 0; i < max - 1; i++) {
+        dst[i] = (char)la_get_user(uva + i, 1);
+        if (!dst[i])
+            return;
+    }
+    dst[max - 1] = 0;
+}
+
 static void normalize_path(const char *src, char *dst, int max)
 {
     char comps[16][64];
@@ -141,17 +229,130 @@ static void normalize_path(const char *src, char *dst, int max)
     }
 }
 
-static void copy_path(char *dst, uint64 uva, int max)
+/* 相对路径按进程 cwd 解析 */
+static void resolve_path(char *dst, int max, const char *raw)
+{
+    char joined[256];
+    int n = 0;
+    const char *c;
+
+    if (raw[0] == '/') {
+        normalize_path(raw, dst, max);
+        return;
+    }
+    c = cur_cwd();
+    while (*c && n < 200)
+        joined[n++] = *c++;
+    joined[n++] = '/';
+    c = raw;
+    while (*c && n < 250)
+        joined[n++] = *c++;
+    joined[n] = 0;
+    normalize_path(joined, dst, max);
+}
+
+static int is_bin_applet(const char *path)
+{
+    const char *rest = 0;
+
+    if (strncmp(path, "/bin/", 5) == 0)
+        rest = path + 5;
+    else if (strncmp(path, "/sbin/", 6) == 0)
+        rest = path + 6;
+    else if (strncmp(path, "/usr/bin/", 9) == 0)
+        rest = path + 9;
+    else if (strncmp(path, "/usr/sbin/", 10) == 0)
+        rest = path + 10;
+    if (!rest || !*rest)
+        return 0;
+    while (*rest) {
+        if (*rest == '/')
+            return 0;
+        rest++;
+    }
+    return 1;
+}
+
+/* ---------- 内存 overlay ---------- */
+
+static struct mem_node *mem_find(const char *path)
 {
     int i;
 
-    for (i = 0; i < max - 1; i++) {
-        dst[i] = (char)la_get_user(uva + i, 1);
-        if (!dst[i])
-            return;
-    }
-    dst[max - 1] = 0;
+    for (i = 0; i < MEM_MAX; i++)
+        if (mems[i].used && strcmp(mems[i].path, path) == 0)
+            return &mems[i];
+    return 0;
 }
+
+static struct mem_node *mem_create(const char *path, int isdir)
+{
+    int i;
+
+    for (i = 0; i < MEM_MAX; i++) {
+        if (!mems[i].used) {
+            int k;
+
+            mems[i].used = 1;
+            mems[i].isdir = isdir;
+            mems[i].size = 0;
+            mems[i].pa = 0;
+            for (k = 0; k < 127 && path[k]; k++)
+                mems[i].path[k] = path[k];
+            mems[i].path[k] = 0;
+            return &mems[i];
+        }
+    }
+    return 0;
+}
+
+static uint64 mem_alloc_data(void)
+{
+    uint64 base = pmm_alloc_page();
+    uint64 i;
+
+    for (i = 1; i < MEM_FILE_CAP / PAGE_SIZE; i++) {
+        uint64 p = pmm_alloc_page();
+        unsigned char *q = (unsigned char *)p;
+        uint64 k;
+
+        for (k = 0; k < PAGE_SIZE; k++)
+            q[k] = 0;
+        (void)p;
+    }
+    {
+        unsigned char *q = (unsigned char *)base;
+        uint64 k;
+
+        for (k = 0; k < PAGE_SIZE; k++)
+            q[k] = 0;
+    }
+    return base;
+}
+
+static int mem_parent_is(const struct mem_node *m, const char *dir)
+{
+    const char *slash = 0;
+    int len = (int)strlen(dir);
+
+    if (strcmp(dir, "/") == 0) {
+        /* 根目录的直接孩子：路径里只有一个 '/' */
+        const char *p = m->path + 1;
+
+        while (*p) {
+            if (*p == '/')
+                return 0;
+            p++;
+        }
+        return 1;
+    }
+    if (strncmp(m->path, dir, (size_t)len) != 0 || m->path[len] != '/')
+        return 0;
+    slash = m->path + len + 1;
+    return strchr2(slash) == 0;
+}
+
+/* ---------- 文件描述符 ---------- */
 
 static int alloc_fd(void)
 {
@@ -166,9 +367,27 @@ static int alloc_fd(void)
     return -1;
 }
 
+static void close_fd_entry(volatile struct la_fd *f, int fd)
+{
+    if (f[fd].used && f[fd].kind >= LA_FD_PIPE_R) {
+        int pi = f[fd].ino;
+
+        if (pi < LA_MAX_PIPES) {
+            if (f[fd].kind == LA_FD_PIPE_R && pipes[pi].readers > 0)
+                pipes[pi].readers--;
+            if (f[fd].kind == LA_FD_PIPE_W && pipes[pi].writers > 0)
+                pipes[pi].writers--;
+            if (!pipes[pi].readers && !pipes[pi].writers)
+                pipes[pi].used = 0;
+        }
+    }
+    f[fd].used = 0;
+}
+
 long fs_la_openat(int dirfd, uint64 path_uva, int flags, int mode)
 {
-    char path[160];
+    char raw[160], path[160];
+    struct mem_node *m;
     uint32 ino;
     uint8 type;
     uint64 size;
@@ -176,29 +395,56 @@ long fs_la_openat(int dirfd, uint64 path_uva, int flags, int mode)
 
     (void)dirfd;
     (void)mode;
-    {
-        char raw[160];
+    copy_raw(raw, path_uva, sizeof(raw));
+    resolve_path(path, sizeof(path), raw);
 
-        copy_path(raw, path_uva, sizeof(raw));
-        normalize_path(raw, path, sizeof(path));
+    m = mem_find(path);
+    if (!m) {
+        if (ext4_present() && ext4_lookup(path, &ino, &type, &size) == 0) {
+            fd = alloc_fd();
+            if (fd < 0)
+                return -24;
+            {
+                volatile struct la_fd *f = cur_fds();
+
+                f[fd].kind = LA_FD_EXT4;
+                f[fd].ino = ino;
+                f[fd].off = 0;
+                f[fd].size = size;
+                f[fd].isdir = (type == EXT4_FT_DIR);
+                f[fd].flags = flags;
+            }
+            return fd;
+        }
+        if (!(flags & 0x40))             /* O_CREAT */
+            return -2;
+        m = mem_create(path, 0);
+        if (!m)
+            return -28;
+    } else if ((flags & 0x40) && (flags & 0x80)) {   /* O_CREAT|O_EXCL */
+        return -17;
     }
-
-    /* 标准输入输出：0/1/2 已初始化，其它路径按 ext4 解析 */
-    if (!ext4_present() || ext4_lookup(path, &ino, &type, &size) != 0)
-        return -2;                     /* ENOENT */
+    if (m->isdir && (flags & 3) != 0)
+        return -21;
+    if ((flags & 0x10000) && !m->isdir)  /* O_DIRECTORY */
+        return -20;
 
     fd = alloc_fd();
     if (fd < 0)
-        return -24;                    /* EMFILE */
+        return -24;
     {
         volatile struct la_fd *f = cur_fds();
 
-        f[fd].kind = LA_FD_EXT4;
-        f[fd].ino = ino;
+        f[fd].kind = LA_FD_MEM;
+        f[fd].ino = (uint32)(m - mems);
         f[fd].off = 0;
-        f[fd].size = size;
-        f[fd].isdir = (type == EXT4_FT_DIR);
+        f[fd].size = m->size;
+        f[fd].isdir = m->isdir;
         f[fd].flags = flags;
+        if ((flags & 0x200) && !m->isdir)   /* O_TRUNC */
+            m->size = 0;
+        if (flags & 0x400)                   /* O_APPEND */
+            f[fd].off = m->size;
     }
     return fd;
 }
@@ -209,12 +455,11 @@ long fs_la_close(int fd)
 
     if (fd < 0 || fd >= LA_MAX_FDS)
         return -9;
-    if (fd <= 2) {                     /* 关闭标准流后保留占位 */
+    if (fd <= 2)
         return 0;
-    }
     if (!f[fd].used)
         return -9;
-    f[fd].used = 0;
+    close_fd_entry(f, fd);
     return 0;
 }
 
@@ -222,38 +467,132 @@ long fs_la_read(int fd, uint64 buf_uva, uint64 len)
 {
     volatile struct la_fd *f = cur_fds();
     static unsigned char bounce[4096] __attribute__((aligned(16)));
-    uint64 n, i;
+    uint64 i;
 
-    if (fd == 0)
-        return 0;                      /* stdin：EOF */
     if (fd < 0 || fd >= LA_MAX_FDS || !f[fd].used)
         return -9;
-    if (f[fd].kind != LA_FD_EXT4)
-        return -9;
-    if (f[fd].isdir)
-        return -21;
-    if (len > sizeof(bounce))
-        len = sizeof(bounce);
+    if (f[fd].kind == LA_FD_CONSOLE)
+        return 0;                      /* 控制台 stdin：EOF */
 
-    /* ext4_read 的内部缓冲只有 4KB，按块读 */
-    n = (uint64)ext4_read(f[fd].ino, f[fd].off, bounce, (uint32)len);
-    if ((int)n < 0)
-        return -5;
-    for (i = 0; i < n; i++)
-        la_put_user(buf_uva + i, bounce[i], 1);
-    f[fd].off += n;
-    return (long)n;
+    if (f[fd].kind == LA_FD_PIPE_R) {
+        struct pipe_s *pp = &pipes[f[fd].ino];
+
+        if (pp->count == 0) {
+            if (pp->writers == 0)
+                return 0;
+            return LA_BLOCK;           /* 让 syscall 重新执行 */
+        }
+        if (len > (uint64)pp->count)
+            len = (uint64)pp->count;
+        for (i = 0; i < len; i++) {
+            unsigned char c = pp->buf[pp->rpos];
+
+            pp->rpos = (pp->rpos + 1) % PIPE_SIZE;
+            pp->count--;
+            la_put_user(buf_uva + i, c, 1);
+        }
+        proc_wake_blocked();
+        return (long)len;
+    }
+
+    if (f[fd].kind == LA_FD_EXT4) {
+        uint64 n;
+
+        if (f[fd].isdir)
+            return -21;
+        if (len > sizeof(bounce))
+            len = sizeof(bounce);
+        n = (uint64)ext4_read(f[fd].ino, f[fd].off, bounce, (uint32)len);
+        if ((int)n < 0)
+            return -5;
+        for (i = 0; i < n; i++)
+            la_put_user(buf_uva + i, bounce[i], 1);
+        f[fd].off += n;
+        return (long)n;
+    }
+
+    if (f[fd].kind == LA_FD_MEM) {
+        struct mem_node *m = &mems[f[fd].ino];
+        uint64 n = m->size > f[fd].off ? m->size - f[fd].off : 0;
+
+        if (n > len)
+            n = len;
+        for (i = 0; i < n; i++) {
+            uint64 pa = m->pa + f[fd].off + i;
+
+            la_put_user(buf_uva + i, *(unsigned char *)pa, 1);
+        }
+        f[fd].off += n;
+        return (long)n;
+    }
+    return -9;
 }
 
 long fs_la_write(int fd, uint64 buf_uva, uint64 len)
 {
+    volatile struct la_fd *f = cur_fds();
     uint64 i;
 
-    if (fd != 1 && fd != 2)
-        return -9;                     /* 只支持控制台输出 */
-    for (i = 0; i < len; i++)
-        uart_putc((char)la_get_user(buf_uva + i, 1));
-    return (long)len;
+    if (fd < 0 || fd >= LA_MAX_FDS || !f[fd].used)
+        return -9;
+
+    if (f[fd].kind == LA_FD_CONSOLE) {
+        for (i = 0; i < len; i++)
+            uart_putc((char)la_get_user(buf_uva + i, 1));
+        return (long)len;
+    }
+
+    if (f[fd].kind == LA_FD_PIPE_W) {
+        struct pipe_s *pp = &pipes[f[fd].ino];
+        uint64 done = 0;
+
+        while (done < len) {
+            int space = PIPE_SIZE - pp->count;
+
+            if (pp->readers == 0)
+                return done ? (long)done : -32;
+            if (space <= 0) {
+                if (done == 0)
+                    return LA_BLOCK;
+                break;
+            }
+            if ((uint64)space > len - done)
+                space = (int)(len - done);
+            for (i = 0; i < (uint64)space; i++) {
+                unsigned char c = (unsigned char)la_get_user(buf_uva + done + i, 1);
+
+                pp->buf[pp->wpos] = c;
+                pp->wpos = (pp->wpos + 1) % PIPE_SIZE;
+                pp->count++;
+            }
+            done += (uint64)space;
+        }
+        proc_wake_blocked();
+        return (long)done;
+    }
+
+    if (f[fd].kind == LA_FD_MEM) {
+        struct mem_node *m = &mems[f[fd].ino];
+        uint64 off = f[fd].off;
+
+        if (m->isdir)
+            return -21;
+        if (off + len > MEM_FILE_CAP)
+            len = MEM_FILE_CAP > off ? MEM_FILE_CAP - off : 0;
+        if (len == 0)
+            return -28;
+        if (!m->pa)
+            m->pa = mem_alloc_data();
+        for (i = 0; i < len; i++)
+            *(unsigned char *)(m->pa + off + i) =
+                (unsigned char)la_get_user(buf_uva + i, 1);
+        f[fd].off = off + len;
+        if (f[fd].off > m->size)
+            m->size = (uint32)f[fd].off;
+        f[fd].size = m->size;
+        return (long)len;
+    }
+    return -9;
 }
 
 long fs_la_lseek(int fd, int64 off, int whence)
@@ -284,8 +623,6 @@ static void fill_stat(struct kstat_la *st, uint32 ino, int isdir, uint64 size)
     st->st_ino = ino;
     st->st_mode = isdir ? 0040755 : 0100644;
     st->st_nlink = isdir ? 2 : 1;
-    st->st_uid = 0;
-    st->st_gid = 0;
     st->st_size = (int64)size;
     st->st_blksize = 4096;
     st->st_blocks = (int64)((size + 511) / 512);
@@ -307,50 +644,37 @@ long fs_la_fstat(int fd, uint64 st_uva)
 
     if (fd < 0 || fd >= LA_MAX_FDS || !f[fd].used)
         return -9;
-    if (f[fd].kind != LA_FD_EXT4) {
+    if (f[fd].kind == LA_FD_EXT4 || f[fd].kind == LA_FD_MEM) {
+        fill_stat(&st, f[fd].ino, f[fd].isdir, f[fd].size);
+        if (f[fd].kind == LA_FD_MEM && !f[fd].isdir)
+            st.st_mode = 0100644;
+    } else if (f[fd].kind == LA_FD_PIPE_R || f[fd].kind == LA_FD_PIPE_W) {
         memset(&st, 0, sizeof(st));
-        st.st_mode = 0020620;          /* 字符设备 */
+        st.st_mode = 0010600;          /* FIFO */
+        st.st_nlink = 1;
+        st.st_blksize = PIPE_SIZE;
+    } else {
+        memset(&st, 0, sizeof(st));
+        st.st_mode = 0020620;
         st.st_nlink = 1;
         st.st_blksize = 4096;
-    } else {
-        fill_stat(&st, f[fd].ino, f[fd].isdir, f[fd].size);
     }
     put_stat(st_uva, &st);
     return 0;
 }
 
-static int is_bin_applet(const char *path)
-{
-    const char *rest = 0;
-
-    if (strncmp(path, "/bin/", 5) == 0)
-        rest = path + 5;
-    else if (strncmp(path, "/sbin/", 6) == 0)
-        rest = path + 6;
-    else if (strncmp(path, "/usr/bin/", 9) == 0)
-        rest = path + 9;
-    else if (strncmp(path, "/usr/sbin/", 10) == 0)
-        rest = path + 10;
-    if (!rest || !*rest)
-        return 0;
-    while (*rest) {
-        if (*rest == '/')
-            return 0;                  /* 只能有一层名字 */
-        rest++;
-    }
-    return 1;
-}
-
 long fs_la_access(uint64 path_uva, int mode)
 {
-    char path[160], raw[160];
+    char raw[160], path[160];
     uint32 ino;
     uint8 type;
     uint64 size;
 
     (void)mode;
-    copy_path(raw, path_uva, sizeof(raw));
-    normalize_path(raw, path, sizeof(path));
+    copy_raw(raw, path_uva, sizeof(raw));
+    resolve_path(path, sizeof(path), raw);
+    if (mem_find(path))
+        return 0;
     if (ext4_present() && ext4_lookup(path, &ino, &type, &size) == 0)
         return 0;
     if (is_bin_applet(path))
@@ -360,7 +684,8 @@ long fs_la_access(uint64 path_uva, int mode)
 
 long fs_la_statat(int dirfd, uint64 path_uva, uint64 st_uva, int flags)
 {
-    char path[160];
+    char raw[160], path[160];
+    struct mem_node *m;
     uint32 ino;
     uint8 type;
     uint64 size;
@@ -368,11 +693,14 @@ long fs_la_statat(int dirfd, uint64 path_uva, uint64 st_uva, int flags)
 
     (void)dirfd;
     (void)flags;
-    {
-        char raw[160];
+    copy_raw(raw, path_uva, sizeof(raw));
+    resolve_path(path, sizeof(path), raw);
 
-        copy_path(raw, path_uva, sizeof(raw));
-        normalize_path(raw, path, sizeof(path));
+    m = mem_find(path);
+    if (m) {
+        fill_stat(&st, (uint32)(m - mems) + 1000, m->isdir, m->size);
+        put_stat(st_uva, &st);
+        return 0;
     }
     if (!ext4_present() || ext4_lookup(path, &ino, &type, &size) != 0) {
         if (is_bin_applet(path)) {
@@ -389,20 +717,19 @@ long fs_la_statat(int dirfd, uint64 path_uva, uint64 st_uva, int flags)
 }
 
 struct dent_ctx {
-    uint64 buf;
+    unsigned char *buf;
     int cap;
     int used;
     int skip;
     int index;
 };
 
-static int dent_cb(const char *name, uint32 ino, uint8 type, void *arg)
+static int dent_add(struct dent_ctx *c, const char *name, uint32 ino, int isdir)
 {
-    struct dent_ctx *c = (struct dent_ctx *)arg;
     int nlen = (int)strlen(name);
     int reclen = (8 + 8 + 2 + 1 + nlen + 1 + 7) & ~7;
-    int pos, i;
-    uint8 *p;
+    int i;
+    unsigned char *p;
 
     c->index++;
     if (c->skip > 0) {
@@ -410,16 +737,14 @@ static int dent_cb(const char *name, uint32 ino, uint8 type, void *arg)
         return 0;
     }
     if (c->used + reclen > c->cap)
-        return 1;                      /* 缓冲满 */
-
-    p = (uint8 *)c->buf + c->used;
-    /* struct linux_dirent64 */
+        return 1;
+    p = c->buf + c->used;
     *(uint64 *)(p + 0) = ino;
     *(uint64 *)(p + 8) = (uint64)(c->index + 1);
     *(uint16 *)(p + 16) = (uint16)reclen;
-    p[18] = (type == EXT4_FT_DIR) ? 4 : 8;
+    p[18] = isdir ? 4 : 8;
     for (i = 0; i < nlen; i++)
-        p[19 + i] = (uint8)name[i];
+        p[19 + i] = (unsigned char)name[i];
     p[19 + nlen] = 0;
     for (i = 19 + nlen + 1; i < reclen; i++)
         p[i] = 0;
@@ -427,32 +752,253 @@ static int dent_cb(const char *name, uint32 ino, uint8 type, void *arg)
     return 0;
 }
 
+static int ext4_dent_cb(const char *name, uint32 ino, uint8 type, void *arg)
+{
+    return dent_add((struct dent_ctx *)arg, name, ino,
+                    type == EXT4_FT_DIR);
+}
+
 long fs_la_getdents64(int fd, uint64 buf_uva, uint64 len)
 {
     volatile struct la_fd *f = cur_fds();
     static unsigned char bounce[4096] __attribute__((aligned(16)));
     struct dent_ctx c;
+    char dir[160];
     uint64 i;
 
     if (fd < 0 || fd >= LA_MAX_FDS || !f[fd].used)
         return -9;
-    if (f[fd].kind != LA_FD_EXT4 || !f[fd].isdir)
+    if (!f[fd].isdir)
         return -20;
-
     if (len > sizeof(bounce))
         len = sizeof(bounce);
-    c.buf = (uint64)bounce;
+
+    if (f[fd].kind == LA_FD_MEM) {
+        struct mem_node *m = &mems[f[fd].ino];
+
+        for (i = 0; i < 127 && m->path[i]; i++)
+            dir[i] = m->path[i];
+        dir[i] = 0;
+    } else {
+        dir[0] = '/';
+        dir[1] = 0;
+    }
+
+    c.buf = bounce;
     c.cap = (int)len;
     c.used = 0;
     c.skip = (int)f[fd].off;
     c.index = 0;
-    ext4_iterate_dir(f[fd].ino, dent_cb, &c);
-    f[fd].off += (uint64)(c.index - c.skip);
+    for (i = 0; i < MEM_MAX; i++) {
+        if (mems[i].used && mem_parent_is(&mems[i], dir)) {
+            const char *base = mems[i].path;
+            const char *p = mems[i].path;
 
+            while (*p) {
+                if (*p == '/')
+                    base = p + 1;
+                p++;
+            }
+            if (dent_add(&c, base, (uint32)i + 1000, mems[i].isdir))
+                goto out;
+        }
+    }
+    if (f[fd].kind == LA_FD_EXT4)
+        ext4_iterate_dir(f[fd].ino, ext4_dent_cb, &c);
+    else if (dir[0] == '/' && dir[1] == 0) {
+        /* 根目录同时列出 ext4 根 */
+        uint32 ino;
+        uint8 type;
+        uint64 size;
+
+        if (ext4_present() &&
+            ext4_lookup("/", &ino, &type, &size) == 0)
+            ext4_iterate_dir(ino, ext4_dent_cb, &c);
+    }
+
+out:
+    f[fd].off += (uint64)(c.index - c.skip);
     for (i = 0; i < (uint64)c.used; i++)
         la_put_user(buf_uva + i, bounce[i], 1);
     return c.used;
 }
+
+/* ---------- 管道 / dup / fcntl / cwd ---------- */
+
+long fs_la_pipe2(uint64 fds_uva, int flags)
+{
+    volatile struct la_fd *f = cur_fds();
+    int pi, rf, wf;
+
+    (void)flags;
+    for (pi = 0; pi < LA_MAX_PIPES; pi++)
+        if (!pipes[pi].used)
+            break;
+    if (pi == LA_MAX_PIPES)
+        return -24;
+
+    rf = alloc_fd();
+    if (rf < 0)
+        return -24;
+    wf = alloc_fd();
+    if (wf < 0) {
+        f[rf].used = 0;
+        return -24;
+    }
+    pipes[pi].used = 1;
+    pipes[pi].readers = 1;
+    pipes[pi].writers = 1;
+    pipes[pi].rpos = pipes[pi].wpos = pipes[pi].count = 0;
+    f[rf].kind = LA_FD_PIPE_R;
+    f[rf].ino = (uint32)pi;
+    f[wf].kind = LA_FD_PIPE_W;
+    f[wf].ino = (uint32)pi;
+    la_put_user(fds_uva, (uint64)rf, 4);
+    la_put_user(fds_uva + 4, (uint64)wf, 4);
+    return 0;
+}
+
+long fs_la_dup(int fd)
+{
+    volatile struct la_fd *f = cur_fds();
+    int nfd;
+
+    if (fd < 0 || fd >= LA_MAX_FDS || !f[fd].used)
+        return -9;
+    nfd = alloc_fd();
+    if (nfd < 0)
+        return -24;
+    f[nfd] = f[fd];
+    if (f[fd].kind == LA_FD_PIPE_R && pipes[f[fd].ino].used)
+        pipes[f[fd].ino].readers++;
+    if (f[fd].kind == LA_FD_PIPE_W && pipes[f[fd].ino].used)
+        pipes[f[fd].ino].writers++;
+    return nfd;
+}
+
+long fs_la_dup2(int oldfd, int newfd)
+{
+    volatile struct la_fd *f = cur_fds();
+
+    if (oldfd < 0 || oldfd >= LA_MAX_FDS || !f[oldfd].used)
+        return -9;
+    if (newfd < 0 || newfd >= LA_MAX_FDS)
+        return -9;
+    if (oldfd == newfd)
+        return newfd;
+    if (f[newfd].used)
+        close_fd_entry(f, newfd);
+    f[newfd] = f[oldfd];
+    if (f[oldfd].kind == LA_FD_PIPE_R && pipes[f[oldfd].ino].used)
+        pipes[f[oldfd].ino].readers++;
+    if (f[oldfd].kind == LA_FD_PIPE_W && pipes[f[oldfd].ino].used)
+        pipes[f[oldfd].ino].writers++;
+    return newfd;
+}
+
+long fs_la_fcntl(int fd, int cmd, int arg)
+{
+    volatile struct la_fd *f = cur_fds();
+
+    if (fd < 0 || fd >= LA_MAX_FDS || !f[fd].used)
+        return -9;
+    switch (cmd) {
+    case 0:                            /* F_DUPFD */
+    case 1030:                         /* F_DUPFD_CLOEXEC */
+    {
+        int nfd = fs_la_dup(fd);
+
+        if (nfd < 0)
+            return nfd;
+        if (nfd < arg) {
+            int r = (int)fs_la_dup2(nfd, arg);
+
+            fs_la_close(nfd);
+            return r < 0 ? r : arg;
+        }
+        return nfd;
+    }
+    case 1:                            /* F_GETFD */
+        return 0;
+    case 2:                            /* F_SETFD */
+        return 0;
+    case 3:                            /* F_GETFL */
+        return f[fd].flags & 0x403;
+    case 4:                            /* F_SETFL */
+        f[fd].flags = (f[fd].flags & ~0x403) | (arg & 0x403);
+        return 0;
+    default:
+        return -22;
+    }
+}
+
+long fs_la_chdir(uint64 path_uva)
+{
+    char raw[160], path[160];
+    struct mem_node *m;
+    uint32 ino;
+    uint8 type;
+    uint64 size;
+
+    copy_raw(raw, path_uva, sizeof(raw));
+    resolve_path(path, sizeof(path), raw);
+    m = mem_find(path);
+    if (m && !m->isdir)
+        return -20;
+    if (!m) {
+        if (!ext4_present() || ext4_lookup(path, &ino, &type, &size) != 0 ||
+            type != EXT4_FT_DIR)
+            return -2;
+    }
+    str_copy(cur_cwd(), path, 128);
+    return 0;
+}
+
+long fs_la_getcwd(uint64 buf_uva, uint64 len)
+{
+    const char *c = cur_cwd();
+    uint64 n = (uint64)strlen(c) + 1;
+    uint64 i;
+
+    if (len < n)
+        return -34;
+    for (i = 0; i < n; i++)
+        la_put_user(buf_uva + i, (unsigned char)c[i], 1);
+    return (long)n;
+}
+
+long fs_la_mkdirat(uint64 path_uva)
+{
+    char raw[160], path[160];
+
+    copy_raw(raw, path_uva, sizeof(raw));
+    resolve_path(path, sizeof(path), raw);
+    if (mem_find(path))
+        return -17;
+    if (!mem_create(path, 1))
+        return -28;
+    return 0;
+}
+
+long fs_la_unlinkat(uint64 path_uva, int flags)
+{
+    char raw[160], path[160];
+    struct mem_node *m;
+
+    copy_raw(raw, path_uva, sizeof(raw));
+    resolve_path(path, sizeof(path), raw);
+    m = mem_find(path);
+    if (!m)
+        return -30;                    /* ext4 只读 */
+    if (flags & 0x200) {               /* AT_REMOVEDIR */
+        if (!m->isdir)
+            return -20;
+    }
+    m->used = 0;
+    return 0;
+}
+
+/* ---------- brk / mmap ---------- */
 
 static void map_anon_pages(uint64 va, uint64 len)
 {
@@ -465,11 +1011,8 @@ static void map_anon_pages(uint64 va, uint64 len)
 
         for (i = 0; i < PAGE_SIZE; i++)
             p[i] = 0;
-        /* ld.so 会先 mmap 再 mprotect 成可执行；我们的 mprotect 是
-         * 空实现，所以匿名页统一映射成可执行。 */
         la_map_page(la_pgd_root, v, pa, 3, 1);
     }
-    /* 新映射可能补上之前 refill 里填成 invalid 的奇偶页，必须刷 TLB */
     __asm__ volatile("invtlb 0, $zero, $zero" ::: "memory");
 }
 
@@ -496,39 +1039,54 @@ uint64 fs_la_mmap(uint64 addr, uint64 len, uint64 prot, uint64 flags,
     (void)prot;
     if (mmap_top[pi] == 0)
         mmap_top[pi] = MMAP_BASE;
-    if (addr && (addr & (PAGE_SIZE - 1)) == 0)
-        va = addr;
-    else if (flags & 0x10) {           /* MAP_FIXED */
+    if (addr && (flags & 0x10))
         va = addr & ~(PAGE_SIZE - 1);
-    } else {
+    else if (addr)
+        va = addr & ~(PAGE_SIZE - 1);
+    else {
         va = mmap_top[pi];
         mmap_top[pi] += (len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
     }
 
     map_anon_pages(va, len);
 
-    /* 文件映射：把文件内容读进匿名页（够 cat/ld.so 只读用） */
-    if (fd >= 0 && fd < LA_MAX_FDS && flags & 0x2) {   /* MAP_PRIVATE */
+    if (fd >= 0 && fd < LA_MAX_FDS && (flags & 0x2)) {
         volatile struct la_fd *f = cur_fds();
-        static unsigned char tmp[4096] __attribute__((aligned(16)));
-        uint64 done = 0;
+        static unsigned char tmp[4096];
 
-        while (done < len && f[fd].used && f[fd].kind == LA_FD_EXT4) {
-            uint64 chunk = len - done;
-            uint64 i;
+        if (f[fd].used && f[fd].kind == LA_FD_EXT4) {
+            uint64 done = 0;
 
-            if (chunk > sizeof(tmp))
-                chunk = sizeof(tmp);
-            if ((int64)ext4_read(f[fd].ino, off + done, tmp,
-                                 (uint32)chunk) < 0)
-                break;
-            for (i = 0; i < chunk; i++) {
-                uint64 pa = la_va_to_pa(va + done + i);
+            while (done < len && (off + done) < f[fd].size) {
+                uint64 chunk = len - done;
+                uint64 i;
 
-                if (pa)
-                    *(unsigned char *)pa = tmp[i];
+                if (chunk > sizeof(tmp))
+                    chunk = sizeof(tmp);
+                if ((int64)ext4_read(f[fd].ino, off + done, tmp,
+                                     (uint32)chunk) < 0)
+                    break;
+                for (i = 0; i < chunk; i++) {
+                    uint64 pa = la_va_to_pa(va + done + i);
+
+                    if (pa)
+                        *(unsigned char *)pa = tmp[i];
+                }
+                done += chunk;
             }
-            done += chunk;
+        } else if (f[fd].used && f[fd].kind == LA_FD_MEM) {
+            struct mem_node *m = &mems[f[fd].ino];
+            uint64 done = 0;
+
+            if (m->pa) {
+                while (done < len && off + done < m->size) {
+                    uint64 pa = la_va_to_pa(va + done);
+
+                    if (pa)
+                        *(unsigned char *)pa = *(unsigned char *)(m->pa + off + done);
+                    done++;
+                }
+            }
         }
     }
     return va;

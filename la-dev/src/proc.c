@@ -15,6 +15,7 @@ struct proc {
     int status;
     uint64 root;
     uint64 wait_uptr;
+    int block_wait;                    /* 1=阻塞在 wait4，别被管道唤醒 */
 };
 
 static struct proc procs[MAX_PROCS];
@@ -69,6 +70,21 @@ static void switch_to(int i)
     csr_write(CSR_PGDH, 0);
     csr_write(CSR_SAVE1, (uint64)tf_slot(i));
     __asm__ volatile("invtlb 0, $zero, $zero" ::: "memory");
+}
+
+void proc_block_current(void)
+{
+    procs[current].state = P_BLOCKED;
+    procs[current].block_wait = 0;
+}
+
+void proc_wake_blocked(void)
+{
+    int i;
+
+    for (i = 0; i < MAX_PROCS; i++)
+        if (procs[i].state == P_BLOCKED && !procs[i].block_wait)
+            procs[i].state = P_READY;
 }
 
 void proc_schedule(void)
@@ -364,6 +380,7 @@ void proc_exit(volatile uint64 *tf, int status)
             la_put_user(procs[pp].wait_uptr,
                         (uint64)(procs[current].status << 8), 4);
         procs[pp].wait_uptr = 0;
+        procs[pp].block_wait = 0;
         procs[pp].state = P_READY;
         procs[current].state = P_FREE;
     }
@@ -399,6 +416,7 @@ int proc_wait(volatile uint64 *tf, int pid, uint64 uptr)
         return -10;                    /* ECHILD */
     procs[current].state = P_BLOCKED;
     procs[current].wait_uptr = uptr;
+    procs[current].block_wait = 1;
     return 0x7fff;                     /* WAIT_BLOCK */
 }
 

@@ -17,7 +17,7 @@ static inline long sc(long n, long a, long b, long c, long d)
 void _start(void)
 {
     static char *argv[] = { "/bin/busybox", "sh", "-c",
-                            "echo sh-ok; cat /hello.txt; ls /", 0 };
+    "echo hi | cat; echo file > /tmp/x; cat /tmp/x; mkdir /d; cd /d; pwd", 0 };
     static char *envp[] = { "PATH=/bin", 0 };
     char msg[] = "init: exec busybox failed\n";
 

@@ -3,7 +3,13 @@
 
 static unsigned long long ticks;
 
+#define SYS_getcwd           17
+#define SYS_dup              23
+#define SYS_dup3             24
+#define SYS_fcntl            25
 #define SYS_ioctl            29
+#define SYS_chdir            49
+#define SYS_pipe2            59
 #define SYS_mkdirat          34
 #define SYS_unlinkat         35
 #define SYS_mount            40
@@ -132,15 +138,44 @@ static void do_syscall(volatile uint64 *tf)
     switch (nr) {
     case SYS_write:
         ret = fs_la_write((int)a0, a1, a2);
+        if (ret == LA_BLOCK) {
+            proc_block_current();
+            proc_schedule();
+            return;                    /* ERA 不动，稍后重试整个 write */
+        }
         break;
     case SYS_read:
         ret = fs_la_read((int)a0, a1, a2);
+        if (ret == LA_BLOCK) {
+            proc_block_current();
+            proc_schedule();
+            return;
+        }
         break;
     case SYS_openat:
         ret = fs_la_openat((int)a0, a1, (int)a2, (int)a3);
         break;
     case SYS_close:
         ret = fs_la_close((int)a0);
+        break;
+    case SYS_pipe2:
+        ret = fs_la_pipe2(a0, (int)a1);
+        break;
+    case SYS_dup:
+        ret = fs_la_dup((int)a0);
+        break;
+    case SYS_dup3:
+    case 1042:                          /* dup2 在 generic ABI 上不单独存在 */
+        ret = fs_la_dup2((int)a0, (int)a1);
+        break;
+    case SYS_fcntl:
+        ret = fs_la_fcntl((int)a0, (int)a1, (int)a2);
+        break;
+    case SYS_chdir:
+        ret = fs_la_chdir(a0);
+        break;
+    case SYS_getcwd:
+        ret = fs_la_getcwd(a0, a1);
         break;
     case SYS_lseek:
         ret = fs_la_lseek((int)a0, (long long)a1, (int)a2);
@@ -308,8 +343,10 @@ static void do_syscall(volatile uint64 *tf)
         ret = -2;
         break;
     case SYS_mkdirat:
+        ret = fs_la_mkdirat(a1);
+        break;
     case SYS_unlinkat:
-        ret = -30;                     /* EROFS */
+        ret = fs_la_unlinkat(a1, (int)a2);
         break;
     default:
         ret = -38;                     /* ENOSYS */
