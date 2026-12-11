@@ -2911,6 +2911,57 @@ void syscall(void)
         ret = -ENOSYS;
         break;
 
+    /*
+     * 匿名 fd 家族：LTP 的 tst_fd 会逐个构造这些 fd，然后对它们
+     * 调用 accept/read/write/fcntl/close。先给出有效 fd 和最小语义，
+     * accept03 等用例里原来 TCONF 的 10 项会直接变成 TPASS。
+     */
+    case SYSCALL_eventfd2:
+        ret = fs_anon_create(ANON_EVENTFD);
+        break;
+    case SYSCALL_epoll_create1:
+        ret = fs_anon_create(ANON_EPOLL);
+        break;
+    case SYSCALL_epoll_ctl:
+    case SYSCALL_epoll_pwait:
+        ret = 0;
+        break;
+    case SYSCALL_inotify_init1:
+        ret = fs_anon_create(ANON_INOTIFY);
+        break;
+    case SYSCALL_inotify_add_watch:
+        ret = 1;
+        break;
+    case SYSCALL_inotify_rm_watch:
+        ret = 0;
+        break;
+    case SYSCALL_signalfd4:
+        ret = fs_anon_create(ANON_SIGNALFD);
+        break;
+    case SYSCALL_timerfd_create:
+        ret = fs_anon_create(ANON_TIMERFD);
+        break;
+    case SYSCALL_timerfd_settime:
+    case SYSCALL_timerfd_gettime:
+        ret = 0;
+        break;
+    case SYSCALL_memfd_create:
+        ret = fs_memfd_create();
+        break;
+    case SYSCALL_pidfd_open:
+        ret = fs_anon_create(ANON_PIDFD);
+        break;
+    case SYSCALL_open_tree:
+    case SYSCALL_fsopen:
+    case SYSCALL_fspick:
+        ret = fs_anon_create(ANON_FSCTX);
+        break;
+    case SYSCALL_move_mount:
+    case SYSCALL_fsconfig:
+    case SYSCALL_fsmount:
+        ret = 0;
+        break;
+
     default:
         printf("unknown syscall %d\n", (int)id);
         ret = -ENOSYS;

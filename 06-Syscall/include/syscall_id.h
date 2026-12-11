@@ -187,5 +187,25 @@
 #define SYSCALL_clone3      435
 #define SYSCALL_openat2     437
 #define SYSCALL_faccessat2  439
+/* 匿名 fd 家族（asm-generic 编号） */
+#define SYSCALL_eventfd2        19
+#define SYSCALL_epoll_create1   20
+#define SYSCALL_epoll_ctl       21
+#define SYSCALL_epoll_pwait     22
+#define SYSCALL_inotify_init1   26
+#define SYSCALL_inotify_add_watch 27
+#define SYSCALL_inotify_rm_watch 28
+#define SYSCALL_signalfd4       74
+#define SYSCALL_timerfd_create  85
+#define SYSCALL_timerfd_settime 86
+#define SYSCALL_timerfd_gettime 87
+#define SYSCALL_memfd_create    279
+#define SYSCALL_open_tree       428
+#define SYSCALL_move_mount      429
+#define SYSCALL_fsopen          430
+#define SYSCALL_fsconfig        431
+#define SYSCALL_fsmount         432
+#define SYSCALL_fspick          433
+#define SYSCALL_pidfd_open      434
 
 #endif /* SYSCALL_ID_H */

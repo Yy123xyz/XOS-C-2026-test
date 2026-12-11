@@ -63,6 +63,16 @@
 #define FD_KIND_CONSOLE 4   /* dup(1)/dup(2) 出来的串口 fd */
 #define FD_KIND_CLOSED  5   /* 0/1/2 被显式 close 后，允许重新分配 */
 #define FD_KIND_SOCKET  6   /* 最小 socket 占位（LTP 的大量用例只检查错误路径） */
+#define FD_KIND_ANON    7   /* eventfd/epoll/timerfd/... 匿名 fd */
+
+/* FD_KIND_ANON 的子类型 */
+#define ANON_EPOLL      1
+#define ANON_EVENTFD    2
+#define ANON_SIGNALFD   3
+#define ANON_TIMERFD    4
+#define ANON_PIDFD      5
+#define ANON_INOTIFY    6
+#define ANON_FSCTX      7
 
 typedef struct {
     int used;
@@ -80,6 +90,8 @@ typedef struct {
     int sock_type;
     int sock_listening;
     int sock_bound;
+    int anon_type;          /* FD_KIND_ANON：子类型 */
+    uint64 anon_counter;    /* eventfd 计数器 */
 } fs_fd;
 
 /* 和 Linux getdents64 一致的目录项布局 */
@@ -165,6 +177,10 @@ void fs_init(void);
 /* 系统调用实现，供 syscall.c 调用 */
 int fs_openat(int dirfd, const char *path, int flags, int mode);
 int fs_close(int fd);
+/* 匿名 fd：eventfd/epoll/timerfd/signalfd/inotify/pidfd/fsctx */
+int fs_anon_create(int type);
+/* memfd_create：一个不挂在目录里的内存文件节点 */
+int fs_memfd_create(void);
 /* fcntl(F_GETFL/F_SETFL)：只暴露 access mode + append/nonblock */
 int fs_getfl(int fd);
 int fs_setfl(int fd, int flags);

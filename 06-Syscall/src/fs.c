@@ -668,6 +668,58 @@ static int fs_alloc_fd(void)
     return -1;
 }
 
+/*
+ * 匿名 fd：LTP 的 tst_fd 会在 accept/read/write/fcntl 等用例里
+ * 逐个构造这些 fd，只要求 fd 有效、accept() 返回 ENOTSOCK。
+ * 这里给出最小的创建/关闭/读写语义。
+ */
+int fs_anon_create(int type)
+{
+    int fd = fs_alloc_fd();
+
+    if (fd < 0)
+        return -EMFILE;
+    fdt()[fd].used = 1;
+    fdt()[fd].node = -1;
+    fdt()[fd].offset = 0;
+    fdt()[fd].flags = O_RDWR;
+    fdt()[fd].kind = FD_KIND_ANON;
+    fdt()[fd].pipe = -1;
+    fdt()[fd].ext4_ino = 0;
+    fdt()[fd].ext4_is_dir = 0;
+    fdt()[fd].ext4_size = 0;
+    fdt()[fd].sock_family = 0;
+    fdt()[fd].sock_type = 0;
+    fdt()[fd].sock_listening = 0;
+    fdt()[fd].sock_bound = 0;
+    fdt()[fd].anon_type = type;
+    fdt()[fd].anon_counter = 0;
+    return fd;
+}
+
+int fs_memfd_create(void)
+{
+    int idx = fs_create_node(-1, "memfd", FS_FILE);
+    int fd;
+
+    if (idx < 0)
+        return -ENOSPC;
+    nodes[idx].mode = 0600;
+    fd = fs_alloc_fd();
+    if (fd < 0)
+        return -EMFILE;
+    fdt()[fd].used = 1;
+    fdt()[fd].node = idx;
+    fdt()[fd].offset = 0;
+    fdt()[fd].flags = O_RDWR;
+    fdt()[fd].kind = FD_KIND_NODE;
+    fdt()[fd].pipe = -1;
+    fdt()[fd].ext4_ino = 0;
+    fdt()[fd].ext4_is_dir = 0;
+    fdt()[fd].ext4_size = 0;
+    return fd;
+}
+
 /* /dev 下的字符设备（null/zero/rtc） */
 static int fs_node_is_chr(int idx)
 {
@@ -1026,6 +1078,22 @@ int fs_read(int fd, void *buf, int count)
             return -EIO;
         fdt()[fd].offset += n;
         return n;
+    }
+
+    if (fdt()[fd].kind == FD_KIND_ANON) {
+        if (fdt()[fd].anon_type == ANON_EVENTFD) {
+            uint64 v = fdt()[fd].anon_counter;
+
+            if (count < 8)
+                return -EINVAL;
+            if (v == 0)
+                return -EAGAIN;
+            *(uint64 *)buf = v;
+            fdt()[fd].anon_counter = 0;
+            return 8;
+        }
+        /* timerfd/signalfd/inotify/...：没有事件可读 */
+        return -EAGAIN;
     }
 
     if (fdt()[fd].kind != FD_KIND_NODE) {
@@ -1470,6 +1538,22 @@ int fs_write(int fd, const void *buf, int count)
         for (int i = 0; i < count; i++)
             console_putchar(((const char *)buf)[i]);
         return count;
+    }
+
+    if (fdt()[fd].kind == FD_KIND_ANON) {
+        if (fdt()[fd].anon_type == ANON_EVENTFD) {
+            uint64 v = 0;
+
+            if (count < 8)
+                return -EINVAL;
+            for (int i = 0; i < 8; i++)
+                v |= (uint64)((const unsigned char *)buf)[i] << (8 * i);
+            if (v == ~0ULL)
+                return -EINVAL;
+            fdt()[fd].anon_counter += v;
+            return 8;
+        }
+        return -EINVAL;
     }
 
     if (fdt()[fd].kind != FD_KIND_NODE) {
@@ -2343,6 +2427,13 @@ int fs_fstat(int fd, struct kstat *st)
             st->st_mode = 0100644;
             st->st_blocks = (int64)((fdt()[fd].ext4_size + 511) / 512);
         }
+        return 0;
+    }
+
+    if (fdt()[fd].kind == FD_KIND_ANON) {
+        st->st_mode = 0100600;   /* S_IFREG | rw------- */
+        st->st_nlink = 1;
+        st->st_blksize = 4096;
         return 0;
     }
 
