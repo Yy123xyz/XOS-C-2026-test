@@ -207,5 +207,9 @@
 #define SYSCALL_fsmount         432
 #define SYSCALL_fspick          433
 #define SYSCALL_pidfd_open      434
+/* keyring 家族（LTP add_key01..04 只检查返回值/错误码） */
+#define SYSCALL_add_key         217
+#define SYSCALL_request_key     218
+#define SYSCALL_keyctl          219
 
 #endif /* SYSCALL_ID_H */

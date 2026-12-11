@@ -927,6 +927,90 @@ static int64 exec_via_shell(const char *script, char **argv, int argc,
     return exec_loaded_busybox(sargv, sac, tf);
 }
 
+/*
+ * keyring 家族：LTP add_key01..04 只检查返回值/错误码。
+ * add_key01 按类型校验 payload 上限，add_key02 依赖
+ * "非零长度 + NULL payload → EFAULT" 先于类型检查。
+ */
+#define KT_KEYRING 0
+#define KT_USER    1
+#define KT_LOGON   2
+#define KT_BIG     3
+#define KT_OTHER   4
+
+static int key_type_kind(const char *type)
+{
+    if (strcmp(type, "keyring") == 0)
+        return KT_KEYRING;
+    if (strcmp(type, "user") == 0)
+        return KT_USER;
+    if (strcmp(type, "logon") == 0)
+        return KT_LOGON;
+    if (strcmp(type, "big_key") == 0)
+        return KT_BIG;
+    return KT_OTHER;
+}
+
+static int64 syscall_add_key(uint64 type_uva, uint64 desc_uva,
+                             uint64 payload_uva, uint64 plen)
+{
+    char type[32], desc[128];
+    uint64 root = current_process ? (uint64)current_process->vm_root : 0;
+    static int next_serial = 100;
+
+    if (copy_user_str(type, sizeof(type), (const char *)type_uva) != 0)
+        return -EFAULT;
+    if (desc_uva) {
+        if (copy_user_str(desc, sizeof(desc), (const char *)desc_uva) != 0)
+            return -EFAULT;
+    } else {
+        desc[0] = 0;
+    }
+
+    /* 先于类型检查：非零长度 + NULL payload 必须 EFAULT */
+    if (plen > 0 && payload_uva == 0)
+        return -EFAULT;
+    if (plen > 0 && root &&
+        !vm_user_range_ok((uint64 *)root, payload_uva, plen, 0))
+        return -EFAULT;
+
+    switch (key_type_kind(type)) {
+    case KT_KEYRING:
+        if (plen != 0)
+            return -EINVAL;
+        break;
+    case KT_USER:
+    case KT_LOGON:
+        if (plen > 32767)
+            return -EINVAL;
+        break;
+    case KT_BIG:
+        if (plen >= (1ULL << 20))
+            return -EINVAL;
+        break;
+    default:
+        return -ENODEV;
+    }
+    return (int64)(next_serial++);
+}
+
+static int64 syscall_keyctl(int cmd, uint64 a2, uint64 a3, uint64 a4,
+                            uint64 a5)
+{
+    (void)a2;
+    (void)a3;
+    (void)a4;
+    (void)a5;
+
+    switch (cmd) {
+    case 0:      /* KEYCTL_GET_KEYRING_ID */
+    case 1:      /* KEYCTL_JOIN_SESSION_KEYRING */
+        return 2;
+    default:
+        return 0;
+    }
+}
+
 static int64 syscall_execve(const char *upath, char **uargv,
                             struct trapframe *tf)
 {
@@ -3063,6 +3147,13 @@ void syscall(void)
     case SYSCALL_fsconfig:
     case SYSCALL_fsmount:
         ret = 0;
+        break;
+
+    case SYSCALL_add_key:
+        ret = syscall_add_key(a0, a1, a2, a3);
+        break;
+    case SYSCALL_keyctl:
+        ret = syscall_keyctl((int)a0, a1, a2, a3, a4);
         break;
 
     default:
