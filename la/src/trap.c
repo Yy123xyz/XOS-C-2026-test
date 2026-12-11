@@ -3,6 +3,16 @@
 
 static unsigned long long ticks;
 
+/*
+ * 用户态看门狗：runner 在每组开始前设置（单位秒），定时器中断里检查。
+ * 单核 LA 没有信号/抢占，一个卡死的测例（比如 lmbench 等 SIGALRM）
+ * 会让整轮 QEMU 挂到评测机超时，所有组都判 0。超时后直接 poweroff，
+ * 评测机仍能收到已经打印出来的组标记和测例输出。
+ */
+static uint64 wd_group_deadline;
+static uint64 wd_global_deadline;
+#define SYS_xos_watchdog     1023
+
 #define SYS_poll             7
 #define SYS_ppoll            73
 #define SYS_getcwd           17
@@ -477,6 +487,16 @@ static void do_syscall(volatile uint64 *tf)
         ret = 0;
         break;
     }
+    case SYS_xos_watchdog: {
+        uint64 dl = a0 ? rdtime() + (uint64)a0 * 100000000UL : 0;
+
+        if (a1 && (int)a1 == 1)
+            wd_global_deadline = dl;
+        else
+            wd_group_deadline = dl;
+        ret = 0;
+        break;
+    }
     case SYS_prlimit64: {
         uint64 cur = 1024, max = 1024;
 
@@ -553,6 +573,15 @@ void la_trap_c(void)
 
             __asm__ volatile("csrwr %0, 0x44" : "+r"(one));
             ticks++;
+
+            if ((wd_global_deadline && rdtime() >= wd_global_deadline) ||
+                (wd_group_deadline && rdtime() >= wd_group_deadline)) {
+                uart_puts((wd_global_deadline &&
+                           rdtime() >= wd_global_deadline)
+                              ? "[watchdog] global timeout, poweroff\n"
+                              : "[watchdog] group timeout, poweroff\n");
+                la_poweroff();
+            }
         }
         return;
     }

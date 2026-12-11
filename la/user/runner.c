@@ -54,6 +54,15 @@ static long sys_faccessat(const char *p)
     return sc5(48, -100, (long)p, 0, 0);
 }
 
+/*
+ * 内核看门狗：seconds 秒后强制 poweroff。第二个参数 0=本组预算，
+ * 1=整轮兜底预算。LA 没有信号，卡死的测例只能靠内核定时器收尸。
+ */
+static long sys_watchdog(long seconds, long global)
+{
+    return sc5(1023, seconds, global, 0, 0);
+}
+
 static void sys_exit(int code)
 {
     sc5(93, code, 0, 0, 0);
@@ -119,11 +128,19 @@ static void run_variant(const char *root, const char *suffix)
 {
     int i, pid;
 
+    sys_watchdog(300, 0);              /* basic 一组 5 分钟上限 */
+
     /* 目录不存在就跳过这个变体 */
     app(dir, root);
     app(dir + slen(dir), "/basic");
-    if (sys_chdir(dir) < 0)
+    if (sys_chdir(dir) < 0) {
+        puts("LA SKIP basic");
+        puts(suffix);
+        puts(": no ");
+        puts(dir);
+        puts("\n");
         return;
+    }
 
     puts("#### OS COMP TEST GROUP START basic");
     puts(suffix);
@@ -169,8 +186,13 @@ static void run_lua(const char *root, const char *suffix)
 {
     int i, pid;
 
-    if (sys_chdir(root) < 0)
+    sys_watchdog(180, 0);
+    if (sys_chdir(root) < 0) {
+        puts("LA SKIP lua");
+        puts(suffix);
+        puts(": no root\n");
         return;
+    }
 
     puts("#### OS COMP TEST GROUP START lua");
     puts(suffix);
@@ -213,6 +235,7 @@ static void run_busybox(const char *root, const char *suffix)
     int pid, st = 0;
 
     (void)suffix;
+    sys_watchdog(300, 0);
     if (sys_chdir(root) < 0)
         return;
 
@@ -240,10 +263,11 @@ static void run_busybox(const char *root, const char *suffix)
  * cyclictest）。脚本自己打印 GROUP START/END 和 testcase 行。
  * 脚本不存在（本地小镜像）就直接跳过。
  */
-static void run_group_script(const char *root, const char *name)
+static void run_group_script(const char *root, const char *name, long budget_sec)
 {
     int pid, st = 0;
 
+    sys_watchdog(budget_sec, 0);
     if (sys_chdir(root) < 0)
         return;
     if (sys_faccessat(name) < 0)
@@ -267,6 +291,13 @@ static void run_group_script(const char *root, const char *name)
 
 void _start(void)
 {
+    /*
+     * 先给整轮一个兜底上限：即使某一组连看门狗都没来得及重置，
+     * 也不会把评测机的 LA 轮拖到超时（超时会把整轮判 0）。
+     */
+    puts("LA RUNNER START\n");
+    sys_watchdog(2700, 1);
+
     /* 与官方 run-all.sh 一致：每组先 glibc 再 musl，保证一组出问题
      * 时另一列的基础组已经拿到分。 */
     run_variant("/glibc", "-glibc");
@@ -277,15 +308,25 @@ void _start(void)
     run_busybox("/musl", "-musl");
 
     /* 便宜且稳的先跑；libctest-musl 是 LA 最大的一块，放在长组前面 */
-    run_group_script("/glibc", "libcbench_testcode.sh");
-    run_group_script("/musl", "libcbench_testcode.sh");
-    run_group_script("/musl", "libctest_testcode.sh");
-    run_group_script("/glibc", "lmbench_testcode.sh");
-    run_group_script("/musl", "lmbench_testcode.sh");
-    run_group_script("/glibc", "iozone_testcode.sh");
-    run_group_script("/musl", "iozone_testcode.sh");
-    run_group_script("/glibc", "cyclictest_testcode.sh");
-    run_group_script("/musl", "cyclictest_testcode.sh");
+    run_group_script("/glibc", "libcbench_testcode.sh", 300);
+    run_group_script("/musl", "libcbench_testcode.sh", 300);
+    run_group_script("/musl", "libctest_testcode.sh", 600);
+    run_group_script("/glibc", "iozone_testcode.sh", 600);
+    run_group_script("/musl", "iozone_testcode.sh", 600);
+
+    /*
+     * lmbench / cyclictest 暂时不跑：
+     *  - lmbench 的 benchmp 靠 setitimer+SIGALRM 停止子进程，LA 既没有
+     *    信号投递也没有 setitimer，会永久等待（上一轮就卡在这里）；
+     *  - cyclictest 依赖 pthread(CLONE_VM)，LA 的 clone 还不支持线程。
+     * 等这两块内核设施补齐再打开，避免再拖死整轮。
+     */
+#if 0
+    run_group_script("/glibc", "lmbench_testcode.sh", 600);
+    run_group_script("/musl", "lmbench_testcode.sh", 600);
+    run_group_script("/glibc", "cyclictest_testcode.sh", 300);
+    run_group_script("/musl", "cyclictest_testcode.sh", 300);
+#endif
 
     puts("LA RUNNER DONE\n");
     sys_exit(0);

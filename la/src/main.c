@@ -70,9 +70,20 @@ void la_main(void)
         }
     }
 
-    /* 先把定时器停掉，隔离用户态问题 */
-    csr_write(CSR_ECFG, 0);
-    csr_write(CSR_TCFG, 0);
+    /*
+     * 进入用户态前重新打开 100Hz 定时器：内核里的看门狗靠它计时。
+     * 官方 sdcard-la.img 里没有 /bin/init（只有 /glibc、/musl），
+     * 上一轮就是卡在 lmbench 的 lat_syscall 上把整个 LA 轮跑废的，
+     * 有定时器才能在超时后主动 poweroff，让已输出的组保住分数。
+     */
+    csr_write(CSR_TCFG, (TIMER_HZ / 100) | TCFG_PERIODIC | TCFG_EN);
+    csr_write(CSR_ECFG, ECFG_TIMER);
+
+    /*
+     * 优先跑内置 runner：它按固定顺序产出各组标记，basic/lua/busybox
+     * 先落地。加载失败（理论上不会）才退回磁盘上的 /bin/init。
+     */
+    la_run_user((const void *)USERBIN_ADDR, USERBIN_MAX);
 
     if (ext4_present()) {
         uint64 root, entry, phdr_va = 0, sp, brk_end = 0;
@@ -92,7 +103,6 @@ void la_main(void)
             la_enter_user(root, entry, sp);
         }
     }
-    la_run_user((const void *)USERBIN_ADDR, USERBIN_MAX);
 
     for (;;)
         __asm__ volatile("idle 0");
