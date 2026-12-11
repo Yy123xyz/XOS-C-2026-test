@@ -2519,6 +2519,29 @@ void syscall(void)
     }
 
     case SYSCALL_prctl:
+    {
+        int op = (int)a0;
+        int cap = (int)a1;
+
+        /* 23 = PR_CAPBSET_READ，24 = PR_CAPBSET_DROP（LTP cap 系列） */
+        if (op == 24) {
+            if (!current_process || cap < 0 || cap >= 64)
+                ret = -EINVAL;
+            else if (!(current_process->cap_eff & (1ULL << 8)))
+                ret = -EPERM;       /* CAP_SETPCAP */
+            else {
+                current_process->cap_bound &= ~(1ULL << cap);
+                ret = 0;
+            }
+        } else if (op == 23) {
+            ret = (current_process && cap >= 0 && cap < 64 &&
+                   (current_process->cap_bound & (1ULL << cap))) ? 1 : 0;
+        } else {
+            ret = 0;
+        }
+        break;
+    }
+
     case SYSCALL_personality:
     case SYSCALL_sync:
     case SYSCALL_fsync:
@@ -3054,10 +3077,10 @@ void syscall(void)
      * 返回“无任何 capability”的空集合。
      */
     case SYSCALL_capget:
-    case SYSCALL_capset:
     {
         uint32 *hdr = (uint32 *)a0;
         uint32 *data = (uint32 *)a1;
+        int words, pid;
 
         /*
          * LTP 的 guarded buffer 会把 data 放在页尾：只检查首字节
@@ -3067,24 +3090,119 @@ void syscall(void)
          */
         if (!user_range_ok(a0, 8, 1) || !user_range_ok(a1, 4, 1)) {
             ret = -EFAULT;
-        } else if (hdr[0] != 0x19980330 && hdr[0] != 0x20071026 &&
-                   hdr[0] != 0x20080522) {
+            break;
+        }
+        if (hdr[0] != 0x19980330 && hdr[0] != 0x20071026 &&
+            hdr[0] != 0x20080522) {
             hdr[0] = 0x20080522;
             ret = -EINVAL;
-        } else {
-            int pid = (int)hdr[1];
-            int n = (hdr[0] == 0x20080522) ? 6 : 3;
-
-            if (!user_range_ok(a1, (uint64)n * 4, 1)) {
-                ret = -EFAULT;
-            } else if (pid != 0 && pid != current_pid) {
-                ret = -ESRCH;
-            } else {
-                for (int i = 0; i < n; i++)
-                    data[i] = 0;
-                ret = 0;
-            }
+            break;
         }
+        words = (hdr[0] == 0x19980330) ? 1 : 2;
+        if (!user_range_ok(a1, (uint64)words * 12, 1)) {
+            ret = -EFAULT;
+            break;
+        }
+        pid = (int)hdr[1];
+        if (pid < 0) {
+            ret = -EINVAL;
+            break;
+        }
+        {
+            pcb_t *t = (pid == 0 || pid == current_pid)
+                           ? current_process : find_proc_by_pid(pid);
+
+            if (!t) {
+                ret = -ESRCH;
+                break;
+            }
+            data[0] = (uint32)t->cap_eff;
+            data[1] = (uint32)t->cap_perm;
+            data[2] = (uint32)t->cap_inh;
+            if (words == 2) {
+                data[3] = (uint32)(t->cap_eff >> 32);
+                data[4] = (uint32)(t->cap_perm >> 32);
+                data[5] = (uint32)(t->cap_inh >> 32);
+            }
+            ret = 0;
+        }
+        break;
+    }
+
+    case SYSCALL_capset:
+    {
+        uint32 *hdr = (uint32 *)a0;
+        uint32 *data = (uint32 *)a1;
+        uint64 ne, np, ni, old_e, old_p, old_i, bound, allow_p, allow_i;
+        int words, pid;
+
+        if (!user_range_ok(a0, 8, 1) || !user_range_ok(a1, 4, 1)) {
+            ret = -EFAULT;
+            break;
+        }
+        if (hdr[0] != 0x19980330 && hdr[0] != 0x20071026 &&
+            hdr[0] != 0x20080522) {
+            hdr[0] = 0x20080522;
+            ret = -EINVAL;
+            break;
+        }
+        words = (hdr[0] == 0x19980330) ? 1 : 2;
+        if (!user_range_ok(a1, (uint64)words * 12, 1)) {
+            ret = -EFAULT;
+            break;
+        }
+        pid = (int)hdr[1];
+        if (pid < 0) {
+            ret = -EINVAL;
+            break;
+        }
+        /* 不能修改其它进程的 capability（capset04 期望 EPERM） */
+        if (pid != 0 && pid != current_pid) {
+            ret = find_proc_by_pid(pid) ? -EPERM : -ESRCH;
+            break;
+        }
+        if (!current_process) {
+            ret = -EPERM;
+            break;
+        }
+
+        ne = (uint64)data[0];
+        np = (uint64)data[1];
+        ni = (uint64)data[2];
+        if (words == 2) {
+            ne |= (uint64)data[3] << 32;
+            np |= (uint64)data[4] << 32;
+            ni |= (uint64)data[5] << 32;
+        }
+        old_e = current_process->cap_eff;
+        old_p = current_process->cap_perm;
+        old_i = current_process->cap_inh;
+        bound = current_process->cap_bound;
+
+        /* pE ⊆ pP */
+        if (ne & ~np) {
+            ret = -EPERM;
+            break;
+        }
+        allow_p = old_p;
+        allow_i = old_i;
+        if (old_e & (1ULL << 8)) {      /* CAP_SETPCAP */
+            allow_p |= bound;
+            allow_i |= bound;
+        }
+        if (np & ~allow_p) {
+            ret = -EPERM;
+            break;
+        }
+        if (ni & ~allow_i) {
+            ret = -EPERM;
+            break;
+        }
+
+        current_process->cap_eff = ne;
+        current_process->cap_perm = np;
+        current_process->cap_inh = ni;
+        ret = 0;
         break;
     }
 

@@ -933,6 +933,9 @@ void create_idle_process(void) {
     idle_pcb->stack_size = stack_size;
     idle_pcb->vm_root = 0;   /* idle 使用 boot 页表 */
     idle_pcb->umask = 022;
+    /* root 初始 capability 全满；后续 create_process 从这里继承 */
+    idle_pcb->cap_eff = idle_pcb->cap_perm = idle_pcb->cap_inh =
+        idle_pcb->cap_bound = ~0ULL;
     current_process = idle_pcb;
     current_pid = 0;
 }
@@ -965,12 +968,18 @@ static void cred_init(pcb_t *p, pcb_t *parent)
         p->ngroups = parent->ngroups;
         memcpy(p->groups, parent->groups, sizeof(p->groups));
         p->umask = parent->umask;
+        p->cap_eff = parent->cap_eff;
+        p->cap_perm = parent->cap_perm;
+        p->cap_inh = parent->cap_inh;
+        p->cap_bound = parent->cap_bound;
     } else {
         p->uid = p->euid = p->suid = 0;
         p->gid = p->egid = p->sgid = 0;
         p->fsuid = p->fsgid = 0;
         p->ngroups = 0;
         p->umask = 022;
+        /* root 初始拥有全部 capability（bounding 也一样） */
+        p->cap_eff = p->cap_perm = p->cap_inh = p->cap_bound = ~0ULL;
     }
     p->start_ticks = r_time();
 }

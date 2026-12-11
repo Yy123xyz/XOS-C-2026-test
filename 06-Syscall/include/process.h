@@ -148,6 +148,9 @@ typedef struct pcb_s {
     int    ngroups;
     uint16 umask;                /* 文件创建掩码，默认 022 */
 
+    /* POSIX capabilities（LTP capget/capset 系列） */
+    uint64 cap_eff, cap_perm, cap_inh, cap_bound;
+
     /* 进程创建时的 ticks；runner 的 LTP 卡死看门狗用它判断年龄 */
     uint64 start_ticks;
 } pcb_t;
