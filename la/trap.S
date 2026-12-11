@@ -138,6 +138,24 @@ _trap_entry:
 _tlbr_entry:
     csrwr $tp, 0x33
 
+    /*
+     * TLBR 入口必须立刻切到 DA（DA=1, PG=0）：
+     * 页表、内核代码/栈都在物理地址上，而 invltlb 之后 TLB 是空的。
+     * 如果像以前那样在 PG=1 下先访问 0x21c000 的 trap 栈、再在 C 里
+     * 遍历页表，任何一次 TLB miss 都会嵌套进 TLBR 入口；嵌套时
+     * SAVE3 的交换协议被破坏，最终落到通用异常入口
+     * （日志里 estat=0x70000、era 还是用户 PC）。
+     * 用 SAVE0 暂存用户 t0（通用入口用 SAVE2，调度器用 SAVE1）。
+     */
+    csrwr $t0, 0x30           /* SAVE0 = 用户 t0 */
+    li.d $t0, 0x18
+    csrxchg $zero, $t0, 0x0   /* 清 DA|PG */
+    li.d $t0, 0x8
+    csrxchg $t0, $t0, 0x0     /* DA=1, PG=0 */
+
+    csrrd $t0, 0x30           /* 取回用户 t0 */
+    st.d $t0, $tp, 80
+
     st.d $ra, $tp, 0
     st.d $sp, $tp, 8
     st.d $a0, $tp, 16
@@ -148,7 +166,6 @@ _tlbr_entry:
     st.d $a5, $tp, 56
     st.d $a6, $tp, 64
     st.d $a7, $tp, 72
-    st.d $t0, $tp, 80
     st.d $t1, $tp, 88
     st.d $t2, $tp, 96
     st.d $t3, $tp, 104
@@ -162,6 +179,8 @@ _tlbr_entry:
     move $sp, $t0
     bl la_tlb_refill_c
 
+    /* 恢复阶段继续留在 DA 模式（物理地址访问 trap 栈），
+     * 最后一步再切回 PG=1，避免恢复过程中缺 TLB。 */
     ld.d $sp, $tp, 8
     ld.d $ra, $tp, 0
     ld.d $a0, $tp, 16
@@ -181,6 +200,18 @@ _tlbr_entry:
     ld.d $t6, $tp, 128
     ld.d $t7, $tp, 136
     ld.d $t8, $tp, 144
+
+    /*
+     * 所有 GPR 已按物理地址恢复完毕，最后再切回分页模式：
+     * 用 t1 当临时寄存器，先把用户 t1 存进 SAVE0（CSR，不访存），
+     * 切换后再取回；此后到 ertn 之间不再访问内存。
+     */
+    csrwr $t1, 0x30
+    li.d $t1, 0x18
+    csrxchg $zero, $t1, 0x0
+    li.d $t1, 0x10
+    csrxchg $t1, $t1, 0x0
+    csrrd $t1, 0x30
 
     csrwr $tp, 0x33
     ertn

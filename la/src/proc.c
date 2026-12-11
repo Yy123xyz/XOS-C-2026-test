@@ -70,6 +70,7 @@ static void switch_to(int i)
     csr_write(CSR_PGDH, 0);
     csr_write(CSR_SAVE1, (uint64)tf_slot(i));
     __asm__ volatile("invtlb 0, $zero, $zero" ::: "memory");
+    la_tlb_prefill_kernel();
 }
 
 void proc_block_current(void)
@@ -351,6 +352,7 @@ int proc_exec(volatile uint64 *tf, uint64 path_uva, uint64 argv_uva,
         csr_write(CSR_PGDL, root);
         csr_write(CSR_PGDH, 0);
         __asm__ volatile("invtlb 0, $zero, $zero" ::: "memory");
+        la_tlb_prefill_kernel();
 
         for (i = 0; i < TF_BYTES / 8; i++)
             tf[i] = 0;
@@ -368,6 +370,11 @@ void proc_exit(volatile uint64 *tf, int status)
 
     (void)tf;
     fs_la_on_exit();
+
+    /* 1 号进程（init / 内置 runner）退出 = 全部测试跑完，关机 */
+    if (procs[current].pid == 1)
+        la_poweroff();
+
     procs[current].state = P_ZOMBIE;
     procs[current].status = status & 0xff;
 

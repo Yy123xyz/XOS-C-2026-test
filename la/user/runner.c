@@ -1,0 +1,208 @@
+/*
+ * LA 上的最小测试驱动：不依赖 busybox，直接按官方 run-all.sh 的
+ * 顺序 fork/exec 每个 basic 测例。官方 basic 测试是 freestanding
+ * 静态 ELF（VA 0/0x1000），只需要 clone/execve/wait4/chdir/write。
+ *
+ * 输出格式与官方脚本保持一致：
+ *   #### OS COMP TEST GROUP START basic-glibc ####
+ *   Testing brk :
+ *   ...
+ */
+typedef unsigned long u64;
+
+static inline long sc5(long n, long a, long b, long c, long d)
+{
+    register long a0 __asm__("a0") = a;
+    register long a1 __asm__("a1") = b;
+    register long a2 __asm__("a2") = c;
+    register long a3 __asm__("a3") = d;
+    register long a7 __asm__("a7") = n;
+
+    __asm__ volatile("syscall 0"
+                     : "+r"(a0) : "r"(a1), "r"(a2), "r"(a3), "r"(a7)
+                     : "memory");
+    return a0;
+}
+
+static long sys_write(int fd, const void *buf, u64 len)
+{
+    return sc5(64, fd, (long)buf, (long)len, 0);
+}
+
+static long sys_chdir(const char *p)
+{
+    return sc5(49, (long)p, 0, 0, 0);
+}
+
+static long sys_clone(void)
+{
+    return sc5(220, 17 /* SIGCHLD */, 0, 0, 0);
+}
+
+static long sys_execve(const char *p, char **argv, char **envp)
+{
+    return sc5(221, (long)p, (long)argv, (long)envp, 0);
+}
+
+static long sys_wait4(long pid, int *status)
+{
+    return sc5(260, pid, (long)status, 0, 0);
+}
+
+static void sys_exit(int code)
+{
+    sc5(93, code, 0, 0, 0);
+    for (;;)
+        ;
+}
+
+static int slen(const char *s)
+{
+    int n = 0;
+    while (s[n])
+        n++;
+    return n;
+}
+
+static void puts(const char *s)
+{
+    sys_write(1, s, (u64)slen(s));
+}
+
+static void put_uint(unsigned long v)
+{
+    char b[24];
+    int n = 0;
+
+    if (v == 0) {
+        sys_write(1, "0", 1);
+        return;
+    }
+    while (v && n < 23) {
+        b[n++] = '0' + (v % 10);
+        v /= 10;
+    }
+    while (n > 0) {
+        n--;
+        sys_write(1, &b[n], 1);
+    }
+}
+
+static char *app(char *d, const char *s)
+{
+    while (*s)
+        *d++ = *s++;
+    *d = 0;
+    return d;
+}
+
+static const char *tests[] = {
+    "brk", "chdir", "clone", "close", "dup2", "dup", "execve", "exit",
+    "fork", "fstat", "getcwd", "getdents", "getpid", "getppid",
+    "gettimeofday", "mkdir_", "mmap", "mount", "munmap", "openat",
+    "open", "pipe", "read", "sleep", "times", "umount", "uname",
+    "unlink", "wait", "waitpid", "write", "yield",
+};
+
+static char path[160];
+static char dir[80];
+static char argv0[160];
+static char *argv[4];
+static char *envp[2] = { "PATH=/bin", 0 };
+
+static void run_variant(const char *root, const char *suffix)
+{
+    int i, pid;
+
+    /* 目录不存在就跳过这个变体 */
+    app(dir, root);
+    app(dir + slen(dir), "/basic");
+    if (sys_chdir(dir) < 0)
+        return;
+
+    puts("#### OS COMP TEST GROUP START basic");
+    puts(suffix);
+    puts(" ####\n");
+
+    for (i = 0; i < (int)(sizeof(tests) / sizeof(tests[0])); i++) {
+        app(path, root);
+        app(path + slen(path), "/basic/");
+        app(path + slen(path), tests[i]);
+
+        puts("Testing ");
+        puts(tests[i]);
+        puts(" :\n");
+
+        pid = (int)sys_clone();
+        if (pid == 0) {
+            app(argv0, path);
+            argv[0] = argv0;
+            argv[1] = 0;
+            sys_execve(path, argv, envp);
+            puts("runner: exec failed: ");
+            puts(path);
+            puts("\n");
+            sys_exit(127);
+        }
+        if (pid > 0) {
+            int st = 0;
+            sys_wait4(pid, &st);
+        }
+    }
+
+    puts("#### OS COMP TEST GROUP END basic");
+    puts(suffix);
+    puts(" ####\n");
+}
+
+static const char *lua_tests[] = {
+    "date.lua", "file_io.lua", "max_min.lua", "random.lua", "remove.lua",
+    "round_num.lua", "sin30.lua", "sort.lua", "strings.lua",
+};
+
+static void run_lua(const char *root, const char *suffix)
+{
+    int i, pid;
+
+    if (sys_chdir(root) < 0)
+        return;
+
+    puts("#### OS COMP TEST GROUP START lua");
+    puts(suffix);
+    puts(" ####\n");
+
+    for (i = 0; i < (int)(sizeof(lua_tests) / sizeof(lua_tests[0])); i++) {
+        int st = 0;
+
+        pid = (int)sys_clone();
+        if (pid == 0) {
+            app(path, root);
+            app(path + slen(path), "/lua");
+            app(argv0, "lua");
+            argv[0] = argv0;
+            argv[1] = (char *)lua_tests[i];
+            argv[2] = 0;
+            sys_execve(path, argv, envp);
+            sys_exit(127);
+        }
+        if (pid > 0)
+            sys_wait4(pid, &st);
+        puts("testcase lua ");
+        puts(lua_tests[i]);
+        puts(((st >> 8) == 0) ? " success\n" : " fail\n");
+    }
+
+    puts("#### OS COMP TEST GROUP END lua");
+    puts(suffix);
+    puts(" ####\n");
+}
+
+void _start(void)
+{
+    run_variant("/glibc", "-glibc");
+    run_lua("/glibc", "-glibc");
+    run_variant("/musl", "-musl");
+    run_lua("/musl", "-musl");
+    puts("LA RUNNER DONE\n");
+    sys_exit(0);
+}

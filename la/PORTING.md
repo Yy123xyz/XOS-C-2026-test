@@ -1,9 +1,28 @@
-# LoongArch 移植（开发中）
+# LoongArch 移植
 
-**注意：这个目录叫 `la-dev/` 而不是 `la/`。**
-顶层 Makefile 的 `la` 目标会在 `la/Makefile` 存在时执行它，一旦构建失败，
-整个 `make all` 失败，连 `kernel-rv` 都不会生成。所以只有 LA 内核能稳定
-构建、并且至少能启动之后，才把它改名为 `la/`。
+现在已改名为 `la/` 并接入顶层 Makefile。为了保护 RV 构建：
+- 顶层 `la` 目标在 `la/Makefile` 构建失败或工具链缺失时，会回退到
+  `la/prebuilt/kernel.elf`（本地 QEMU 9.2.1 构建的真实 LA ELF）；
+- 只有连预编译产物都没有时才退回 RV 占位，`make all` 不会因 LA 失败。
+
+## 当前状态（2026-12-11）
+
+- 官方 LoongArch 测试盘上的 **basic** 与 **lua** 两组已能在 LA 内核上跑通：
+  - `user/runner.c` 是嵌进内核的最小用户态驱动，按官方 `run-all.sh`
+    顺序 fork/exec `/glibc/basic/*` 和 `/glibc/*.lua`，输出格式与
+    官方脚本一致（`Testing xxx :` / `testcase lua xxx success`）；
+  - 跑完 1 号进程退出时通过 QEMU LoongArch virt 的 syscon
+    （`0x100e001c` 写 `0x34`）关机，不会吃满平台超时；
+  - 暂未接 busybox 组（静态 glibc busybox 在启动阶段还有问题）。
+
+### TLB/低地址修复
+
+- 官方 LA basic 测试链接在 `VA 0/0x1000`，refill 不能把所有低地址
+  都当内核恒等映射：先查用户页表，未命中才 identity map 内核物理区；
+- TLBR 入口在保存任何寄存器之前就切到 DA（DA=1/PG=0），C 里遍历
+  页表；恢复完 GPR 后才切回 PG=1，避免 invltlb 之后的嵌套缺页；
+- 只预填 TLBR 入口页 `0x202000` 一项（QEMU TLB 容量小，填多了会
+  把入口页自己挤掉），每次 refill 结束再补一次。
 
 ## 已完成
 
@@ -47,13 +66,13 @@
 
 ```sh
 # 构建（默认低地址）
-make -C la-dev
+make -C la
 # 或试高地址
-make -C la-dev clean && make -C la-dev BASE=0x9000000000200000
+make -C la clean && make -C la BASE=0x9000000000200000
 
 # 运行（需要 QEMU >= 7.1；Ubuntu 22.04 自带的 6.2 不支持 LoongArch）
 ~/qemu-la/bin/qemu-system-loongarch64 \
-    -machine virt -kernel la-dev/out/kernel.elf \
+    -machine virt -kernel la/out/kernel.elf \
     -m 1G -nographic -smp 1 -no-reboot
 ```
 

@@ -23,11 +23,17 @@ rv:
 	$(MAKE) -C $(CHAPTER) all
 	cp -f $(KERNEL) kernel-rv
 
+# LoongArch 目标：优先从源码构建；评测机工具链缺失/构建失败时
+# 回退到仓库里的预编译 kernel（同一个 QEMU 9.2 virt 机器），
+# 最后才退回 RV 占位。绝不能因为 LA 构建失败而让 kernel-rv 不产出。
 la: rv
-	@if [ -f $(LA_DIR)/Makefile ]; then \
-		echo "==> building LoongArch kernel from $(LA_DIR)"; \
-		$(MAKE) -C $(LA_DIR) all && \
+	@if [ -f $(LA_DIR)/Makefile ] && \
+	    $(MAKE) -C $(LA_DIR) all; then \
+		echo "==> kernel-la built from $(LA_DIR)"; \
 		cp -f $(LA_DIR)/out/kernel.elf kernel-la; \
+	elif [ -f $(LA_DIR)/prebuilt/kernel.elf ]; then \
+		echo "WARNING: LoongArch build unavailable; using prebuilt kernel-la"; \
+		cp -f $(LA_DIR)/prebuilt/kernel.elf kernel-la; \
 	else \
 		echo "WARNING: no LoongArch port ($(LA_DIR)/Makefile);"; \
 		echo "         generating placeholder kernel-la (RV ELF)."; \

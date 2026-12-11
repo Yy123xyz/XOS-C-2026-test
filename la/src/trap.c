@@ -65,27 +65,47 @@ void la_tlb_refill_c(void)
     unsigned long long pair = badv & ~0x1fffULL;
     unsigned long long pe, po;
 
-    if (badv < 0x0f000000UL ||
-        (badv >= 0x18000000UL && badv < 0x19000000UL) ||
-        (badv >= 0x20000000UL && badv < 0x28000000UL) ||
-        (badv >= 0x40000000UL && badv < 0x80000000UL)) {
-        /*
-         * 内核物理/PCI 地址恒等映射成 PLV0。用户地址都 >= 0x120000000
-         * （栈在 0x30000000），不会落进这些范围。
-         */
+    /*
+     * 先查用户页表：官方 LA 的 basic 测例链接在 VA 0/0x1000（低于
+     * 0x0f000000），不能简单按地址区间把它们当内核恒等映射，否则
+     * 取指会落到物理 0x1000 而不是测例的代码页。
+     * 用户页表里没有的低地址才是内核自身的物理地址（内核代码、
+     * PMM 页表、trap 栈），按恒等映射填。
+     */
+    pe = la_pte_lookup(la_pgd_root, pair);
+    po = la_pte_lookup(la_pgd_root, pair + PAGE_SIZE);
+
+    if ((!pe || !po) &&
+        (badv < 0x0f000000UL ||
+         (badv >= 0x18000000UL && badv < 0x19000000UL) ||
+         (badv >= 0x20000000UL && badv < 0x28000000UL) ||
+         (badv >= 0x40000000UL && badv < 0x80000000UL))) {
         unsigned long long flags = PTE_V | PTE_D | PTE_MAT;
 
-        pe = pair | flags;
-        po = (pair + PAGE_SIZE) | flags;
-    } else {
-        pe = la_pte_lookup(la_pgd_root, pair);
-        po = la_pte_lookup(la_pgd_root, pair + PAGE_SIZE);
+        if (!pe)
+            pe = pair | flags;
+        if (!po)
+            po = (pair + PAGE_SIZE) | flags;
     }
 
     csr_write(CSR_TLBREHI, pair | 12);
     csr_write(CSR_TLBRELO0, pe);
     csr_write(CSR_TLBRELO1, po);
     __asm__ volatile("tlbfill");
+
+    /*
+     * QEMU 的 TLB 容量有限，用户页 refill 多了可能把 TLBR 入口页
+     * 挤掉；入口页一旦不在 TLB 里，下一次缺页就无法进入 handler。
+     * 每次 refill 结束时把它重新填一遍（只占 1 项）。
+     */
+    {
+        unsigned long long flags = PTE_V | PTE_D | PTE_MAT;
+
+        csr_write(CSR_TLBREHI, 0x202000 | 12);
+        csr_write(CSR_TLBRELO0, 0x202000 | flags);
+        csr_write(CSR_TLBRELO1, 0x203000 | flags);
+        __asm__ volatile("tlbfill");
+    }
 }
 
 static void put64(uint64 uva, uint64 v)

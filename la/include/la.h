@@ -181,6 +181,7 @@ uint64 la_map_page(uint64 root, uint64 va, uint64 pa, uint64 plv, int exec);
 uint64 la_pte_lookup(uint64 root, uint64 va);
 uint64 la_va_to_pa(uint64 va);
 void la_run_user(const void *img, uint64 size);
+void la_poweroff(void);
 int la_exec_ext4(const char *path);
 int la_load_elf_ext4(const char *path, uint64 *out_root, uint64 *out_entry,
                      uint64 *out_phdr, int *out_phnum, int *out_phent,
@@ -203,6 +204,8 @@ void proc_schedule(void);
 void proc_block_current(void);
 void proc_wake_blocked(void);
 void la_enter_user(uint64 root, uint64 entry, uint64 sp);
+/* invltlb 之后重新填内核恒等映射的 TLB 项，避免 TLBR 入口嵌套缺页 */
+void la_tlb_prefill_kernel(void);
 uint64 proc_boot_stack(uint64 root, uint64 entry, uint64 phdr_va,
                        int phnum, int phent, uint64 at_base,
                        uint64 at_entry, const char *path);

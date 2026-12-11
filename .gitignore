@@ -11,3 +11,6 @@
 
 # 本地评测日志（tools/local_eval.sh 生成）
 /tools/results/
+
+# LA 用户态构建产物
+/la/user/runner

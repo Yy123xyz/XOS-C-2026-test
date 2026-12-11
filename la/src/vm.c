@@ -264,6 +264,36 @@ uint64 la_get_user(uint64 uva, int len)
     return v;
 }
 
+/*
+ * invltlb 之后 TLB 是空的。第一次用户态取指会触发 TLBR，而 TLBR
+ * 入口自身要先保存寄存器到 0x21c000 的 trap 栈、再调用 C；这些访问
+ * 仍处于 PG=1，若内核代码/栈没有 TLB 项就会再次 TLBR，嵌套后落到
+ * 通用异常入口（日志里的 estat=0x70000 就是这个）。
+ * 在每次 invltlb 之后把内核恒等映射的 TLB 项预先填好。
+ */
+static void tlb_fill_pair(uint64 va, uint64 pa)
+{
+    uint64 flags = PTE_V | PTE_D | PTE_MAT;
+
+    csr_write(CSR_TLBREHI, (va & ~0x1fffULL) | 12);
+    csr_write(CSR_TLBRELO0, (pa & ~0x1fffULL) | flags);
+    /* LO1 是 8KB 对里的奇数页：保留 bit12，不能再用 ~0x1fff 清掉 */
+    csr_write(CSR_TLBRELO1, ((pa & ~0x1fffULL) + PAGE_SIZE) | flags);
+    __asm__ volatile("tlbfill" ::: "memory");
+}
+
+void la_tlb_prefill_kernel(void)
+{
+    /*
+     * 只预填 TLBR 入口页（0x202000）：
+     * 入口的第一条取指发生在 DA 切换之前，必须有 TLB 项；
+     * 之后的保存/调用 C/恢复全部在 DA 模式（物理地址）下完成，
+     * 不再需要任何内核 TLB 项。填多了反而可能把这一项挤出
+     * QEMU 的小容量 TLB（之前填 256 项就出现了这个问题）。
+     */
+    tlb_fill_pair(0x202000, 0x202000);
+}
+
 static void la_launch(uint64 root, uint64 entry, uint64 sp)
 {
     /*
@@ -279,6 +309,7 @@ static void la_launch(uint64 root, uint64 entry, uint64 sp)
     csr_write(CSR_PGDH, 0);
     csr_write(CSR_ASID, 0);
     csr_write(CSR_EUEN, 1);              /* FPE */
+    la_tlb_prefill_kernel();
 
     /* ertn 后：PLV3、开中断、开分页 */
     csr_write(CSR_PRMD, PRMD_PLV3 | CRMD_IE | PRMD_PG);
@@ -302,6 +333,18 @@ static void la_launch(uint64 root, uint64 entry, uint64 sp)
         ;
 }
 
+/*
+ * QEMU LoongArch virt 的 syscon（DT 里 /poweroff，regmap ged@100e001c）：
+ * 向 0x100e001c 写 0x34 关机。不关机的话评测机 LA 那轮只能等满
+ * qemu.timeout，日志虽然能收，但整个评测会多耗两小时。
+ */
+void la_poweroff(void)
+{
+    *(volatile unsigned char *)(0x100e001cUL) = 0x34;
+    for (;;)
+        __asm__ volatile("idle 0");
+}
+
 void la_run_user(const void *img, uint64 size)
 {
     uint64 root, entry, brk;
@@ -311,6 +354,9 @@ void la_run_user(const void *img, uint64 size)
         return;
     }
     la_pgd_root = root;
+    /* 没有磁盘/init 时的嵌入式入口也必须初始化进程表，
+     * 否则 clone/fork 里 procs[0].root 是 0，复制页表会踩空。 */
+    proc_init(root, entry);
     la_launch(root, entry, USER_STACK_TOP - 16);
 }
 

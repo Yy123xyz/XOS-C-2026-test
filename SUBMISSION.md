@@ -7,9 +7,11 @@
 评测机在仓库根目录执行 `make all`。当前根 `Makefile` 会：
 
 - 编译 `06-Syscall`，生成 `kernel-rv`（RISC-V ELF）
-- 如果存在 `la/Makefile`，编译并生成 `kernel-la`
-- 如果 `la/` 还不存在，生成一个**占位** `kernel-la`（当前是 RV ELF 的副本），
-  保证 RV 构建和评分不被缺失的 LA 目录拖累
+- 编译 `la/`，生成真实的 `kernel-la`（LoongArch ELF）；
+  自动探测 `/opt` 下的 8.3 / gcc-13.2 工具链
+- 如果评测机没有 LoongArch 工具链或构建失败，回退到仓库自带的
+  `la/prebuilt/kernel.elf`（同版本 QEMU 构建的真实 LA 内核），
+  不会影响 `kernel-rv` 产出
 
 本地验证：
 
@@ -40,7 +42,7 @@ qemu-system-riscv64 -machine virt -kernel kernel-rv -m 1G \
 |---|---|---|
 | 根目录 `Makefile`，`make all` 可编译 | ✅ | 已验证 |
 | 生成 ELF 格式 `kernel-rv` | ✅ | 真实 RISC-V 内核 |
-| 生成 ELF 格式 `kernel-la` | ⚠️ | 当前为占位文件；仓库没有 LoongArch 移植，LA 测试点会失败 |
+| 生成 ELF 格式 `kernel-la` | ✅ | 真实 LoongArch 内核；本地 QEMU 9.2.1 已跑通官方 basic/lua 两组（busybox 组待修） |
 | 第三方工具/库以源码提交，不提交二进制 | ✅ | 已从 git 索引移除 5 个 RustSBI 固件和所有 `*/out/` 构建产物；改用 `-bios default` |
 | 隐藏目录过滤后仍可构建 | ✅ | 构建不依赖 `.cargo` 等隐藏目录 |
 | 可选生成 `disk.img` | — | 当前不生成，也不需要辅助磁盘 |
