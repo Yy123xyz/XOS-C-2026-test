@@ -1522,6 +1522,218 @@ static int user_ptr_ok(uint64 p)
     return vm_user_page_mapped(current_process->vm_root, p);
 }
 
+/* [p, p+len) 全部落在已映射且权限允许的用户页上 */
+static int user_range_ok(uint64 p, uint64 len, int write)
+{
+    if (p == 0)
+        return 0;
+    if (!current_process || !current_process->vm_root)
+        return 1;
+    return vm_user_range_ok(current_process->vm_root, p, len, write);
+}
+
+/*
+ * 用户路径字符串是否可安全解引用：逐页确认可读，并在前 32KB
+ * 内找到 NUL。LTP 经常传 (char *)-1 / PROT_NONE 指针检查 EFAULT，
+ * 不做这一步会在 S-mode 直接缺页。
+ */
+static int user_str_ok(uint64 p)
+{
+    uint64 root, page;
+
+    if (p == 0)
+        return 0;
+    if (!current_process || !current_process->vm_root)
+        return 1;
+
+    root = (uint64)current_process->vm_root;
+    page = p & ~(uint64)(PGSIZE - 1);
+    for (int i = 0; i < 8; i++, page += PGSIZE) {
+        const char *s;
+
+        if (!vm_user_range_ok((uint64 *)root, page, PGSIZE, 0))
+            return 0;
+        s = (const char *)(uintptr)page;
+        for (int j = 0; j < PGSIZE; j++)
+            if (s[j] == 0)
+                return 1;
+    }
+    return 0;
+}
+
+/* ---------- 凭据（setuid 族）的最小 Linux 语义 ---------- */
+
+#define CRED_NONE ((uint32)-1)
+
+static int uid_value_allowed(pcb_t *p, uint32 v)
+{
+    return v == p->uid || v == p->euid || v == p->suid;
+}
+
+static int gid_value_allowed(pcb_t *p, uint32 v)
+{
+    return v == p->gid || v == p->egid || v == p->sgid;
+}
+
+static int sys_setuid(uint32 uid)
+{
+    pcb_t *p = current_process;
+
+    if (!p)
+        return -EPERM;
+    if (p->euid == 0) {
+        p->uid = p->euid = p->suid = uid;
+        p->fsuid = uid;
+        return 0;
+    }
+    if (uid == p->uid || uid == p->suid) {
+        p->euid = uid;
+        p->fsuid = uid;
+        return 0;
+    }
+    return -EPERM;
+}
+
+static int sys_setgid(uint32 gid)
+{
+    pcb_t *p = current_process;
+
+    if (!p)
+        return -EPERM;
+    if (p->euid == 0) {
+        p->gid = p->egid = p->sgid = gid;
+        p->fsgid = gid;
+        return 0;
+    }
+    if (gid == p->gid || gid == p->sgid) {
+        p->egid = gid;
+        p->fsgid = gid;
+        return 0;
+    }
+    return -EPERM;
+}
+
+static int sys_setresuid(uint32 r, uint32 e, uint32 s)
+{
+    pcb_t *p = current_process;
+
+    if (!p)
+        return -EPERM;
+    if (p->euid != 0) {
+        if (r != CRED_NONE && !uid_value_allowed(p, r))
+            return -EPERM;
+        if (e != CRED_NONE && !uid_value_allowed(p, e))
+            return -EPERM;
+        if (s != CRED_NONE && !uid_value_allowed(p, s))
+            return -EPERM;
+    }
+    if (r != CRED_NONE)
+        p->uid = r;
+    if (e != CRED_NONE)
+        p->euid = e;
+    if (s != CRED_NONE)
+        p->suid = s;
+    p->fsuid = p->euid;
+    return 0;
+}
+
+static int sys_setresgid(uint32 r, uint32 e, uint32 s)
+{
+    pcb_t *p = current_process;
+
+    if (!p)
+        return -EPERM;
+    if (p->euid != 0) {
+        if (r != CRED_NONE && !gid_value_allowed(p, r))
+            return -EPERM;
+        if (e != CRED_NONE && !gid_value_allowed(p, e))
+            return -EPERM;
+        if (s != CRED_NONE && !gid_value_allowed(p, s))
+            return -EPERM;
+    }
+    if (r != CRED_NONE)
+        p->gid = r;
+    if (e != CRED_NONE)
+        p->egid = e;
+    if (s != CRED_NONE)
+        p->sgid = s;
+    p->fsgid = p->egid;
+    return 0;
+}
+
+static int sys_setreuid(uint32 r, uint32 e)
+{
+    pcb_t *p = current_process;
+
+    if (!p)
+        return -EPERM;
+    if (p->euid != 0) {
+        if (r != CRED_NONE && r != p->uid && r != p->euid)
+            return -EPERM;
+        if (e != CRED_NONE && !uid_value_allowed(p, e))
+            return -EPERM;
+    }
+    if (r != CRED_NONE)
+        p->uid = r;
+    if (e != CRED_NONE) {
+        p->euid = e;
+        p->suid = e;
+        p->fsuid = e;
+    }
+    return 0;
+}
+
+static int sys_setregid(uint32 r, uint32 e)
+{
+    pcb_t *p = current_process;
+
+    if (!p)
+        return -EPERM;
+    if (p->euid != 0) {
+        if (r != CRED_NONE && r != p->gid && r != p->egid)
+            return -EPERM;
+        if (e != CRED_NONE && !gid_value_allowed(p, e))
+            return -EPERM;
+    }
+    if (r != CRED_NONE)
+        p->gid = r;
+    if (e != CRED_NONE) {
+        p->egid = e;
+        p->sgid = e;
+        p->fsgid = e;
+    }
+    return 0;
+}
+
+/* setfsuid/setfsgid 无论成功失败都返回旧的 fs id（Linux 历史语义） */
+static uint32 sys_setfsuid(uint32 uid)
+{
+    pcb_t *p = current_process;
+    uint32 old;
+
+    if (!p)
+        return 0;
+    old = p->fsuid;
+    if (p->euid == 0 || uid == p->uid || uid == p->euid ||
+        uid == p->suid || uid == p->fsuid)
+        p->fsuid = uid;
+    return old;
+}
+
+static uint32 sys_setfsgid(uint32 gid)
+{
+    pcb_t *p = current_process;
+    uint32 old;
+
+    if (!p)
+        return 0;
+    old = p->fsgid;
+    if (p->euid == 0 || gid == p->gid || gid == p->egid ||
+        gid == p->sgid || gid == p->fsgid)
+        p->fsgid = gid;
+    return old;
+}
+
 static void touch_user_args(int64 id, uint64 a0, uint64 a1,
                             uint64 a2, uint64 a3, uint64 a4)
 {
@@ -1740,7 +1952,10 @@ void syscall(void)
 
     /* 56：openat(dirfd, path, flags, mode) */
     case SYSCALL_open:
-        ret = fs_openat((int)a0, (const char *)a1, (int)a2, (int)a3);
+        if (!user_str_ok(a1))
+            ret = -EFAULT;
+        else
+            ret = fs_openat((int)a0, (const char *)a1, (int)a2, (int)a3);
         break;
 
     /* 57：close(fd) */
@@ -1805,7 +2020,10 @@ void syscall(void)
     /* 48/439：faccessat / faccessat2 */
     case SYSCALL_faccessat:
     case SYSCALL_faccessat2:
-        ret = fs_faccessat((int)a0, (const char *)a1, (int)a2);
+        if (!user_str_ok(a1))
+            ret = -EFAULT;
+        else
+            ret = fs_faccessat((int)a0, (const char *)a1, (int)a2, (int)a3);
         break;
 
     /* 17：getcwd(buf, size) */
@@ -1815,24 +2033,33 @@ void syscall(void)
 
     /* 49：chdir(path) */
     case SYSCALL_chdir:
-        ret = fs_chdir((const char *)a0);
+        ret = user_str_ok(a0) ? fs_chdir((const char *)a0) : -EFAULT;
         break;
 
     /* 34：mkdirat(dirfd, path, mode) */
     case SYSCALL_mkdirat:
-        ret = fs_mkdirat((int)a0, (const char *)a1, (int)a2);
+        if (!user_str_ok(a1))
+            ret = -EFAULT;
+        else
+            ret = fs_mkdirat((int)a0, (const char *)a1, (int)a2);
         break;
 
     /* 35：unlinkat(dirfd, path, flags) */
     case SYSCALL_unlinkat:
-        ret = fs_unlinkat((int)a0, (const char *)a1, (int)a2);
+        if (!user_str_ok(a1))
+            ret = -EFAULT;
+        else
+            ret = fs_unlinkat((int)a0, (const char *)a1, (int)a2);
         break;
 
     /* 38/276：renameat / renameat2（内存 FS 内改名） */
     case SYSCALL_renameat:
     case SYSCALL_renameat2:
-        ret = fs_renameat((int)a0, (const char *)a1,
-                          (int)a2, (const char *)a3);
+        if (!user_str_ok(a1) || !user_str_ok(a3))
+            ret = -EFAULT;
+        else
+            ret = fs_renameat((int)a0, (const char *)a1,
+                              (int)a2, (const char *)a3);
         break;
 
     /* 36/37：linkat / symlinkat：没有符号链接和硬链接 */
@@ -1870,11 +2097,26 @@ void syscall(void)
         ret = syscall_statfs((struct statfs_k *)a1);
         break;
 
-    /* 权限类：内核没有权限模型，统一成功 */
+    /* 权限类：chmod/chown 落到内存 FS 节点（LTP access/touch 依赖） */
     case SYSCALL_fchmod:
+        ret = fs_fchmod((int)a0, (int)a1);
+        break;
     case SYSCALL_fchmodat:
+        if (!user_str_ok(a1))
+            ret = -EFAULT;
+        else
+            ret = fs_fchmodat((int)a0, (const char *)a1, (int)a2);
+        break;
     case SYSCALL_fchown:
+        ret = fs_fchown((int)a0, (int)a1, (int)a2);
+        break;
     case SYSCALL_fchownat:
+        if (!user_str_ok(a1))
+            ret = -EFAULT;
+        else
+            ret = fs_fchownat((int)a0, (const char *)a1,
+                              (int)a2, (int)a3, (int)a4);
+        break;
     case SYSCALL_fallocate:
     case SYSCALL_chroot:
         ret = 0;
@@ -1927,8 +2169,11 @@ void syscall(void)
 
     /* 79：newfstatat(dirfd, path, stat, flags) */
     case SYSCALL_newfstatat:
-        ret = syscall_newfstatat((int)a0, (const char *)a1,
-                                 (struct kstat *)a2, (int)a3);
+        if (!(a3 & 0x1000) && !user_str_ok(a1))   /* AT_EMPTY_PATH 允许 path==NULL */
+            ret = -EFAULT;
+        else
+            ret = syscall_newfstatat((int)a0, (const char *)a1,
+                                     (struct kstat *)a2, (int)a3);
         break;
 
     /* 78：readlinkat —— 没有符号链接 */
@@ -1953,28 +2198,96 @@ void syscall(void)
         break;
 
     case SYSCALL_getuid:
+        ret = current_process ? (int64)current_process->uid : 0;
+        break;
     case SYSCALL_geteuid:
+        ret = current_process ? (int64)current_process->euid : 0;
+        break;
     case SYSCALL_getgid:
+        ret = current_process ? (int64)current_process->gid : 0;
+        break;
     case SYSCALL_getegid:
-        ret = 0;
+        ret = current_process ? (int64)current_process->egid : 0;
         break;
 
-    /* 没有权限模型：设置类调用直接成功 */
     case SYSCALL_setuid:
+        ret = sys_setuid((uint32)a0);
+        break;
     case SYSCALL_setgid:
+        ret = sys_setgid((uint32)a0);
+        break;
     case SYSCALL_setreuid:
+        ret = sys_setreuid((uint32)a0, (uint32)a1);
+        break;
     case SYSCALL_setresuid:
-    case SYSCALL_getresuid:
+        ret = sys_setresuid((uint32)a0, (uint32)a1, (uint32)a2);
+        break;
     case SYSCALL_setresgid:
+        ret = sys_setresgid((uint32)a0, (uint32)a1, (uint32)a2);
+        break;
+    case SYSCALL_setregid:
+        ret = sys_setregid((uint32)a0, (uint32)a1);
+        break;
+    case SYSCALL_getresuid:
+        if (!user_range_ok(a0, 12, 1) || !user_range_ok(a1, 12, 1) ||
+            !user_range_ok(a2, 12, 1)) {
+            ret = -EFAULT;
+        } else {
+            if (current_process) {
+                *(uint32 *)a0 = current_process->uid;
+                *(uint32 *)a1 = current_process->euid;
+                *(uint32 *)a2 = current_process->suid;
+            }
+            ret = 0;
+        }
+        break;
     case SYSCALL_getresgid:
+        if (!user_range_ok(a0, 12, 1) || !user_range_ok(a1, 12, 1) ||
+            !user_range_ok(a2, 12, 1)) {
+            ret = -EFAULT;
+        } else {
+            if (current_process) {
+                *(uint32 *)a0 = current_process->gid;
+                *(uint32 *)a1 = current_process->egid;
+                *(uint32 *)a2 = current_process->sgid;
+            }
+            ret = 0;
+        }
+        break;
     case SYSCALL_setfsuid:
+        ret = (int64)sys_setfsuid((uint32)a0);
+        break;
     case SYSCALL_setfsgid:
+        ret = (int64)sys_setfsgid((uint32)a0);
+        break;
     case SYSCALL_setgroups:
-        ret = 0;
+        if (!current_process || current_process->euid != 0) {
+            ret = -EPERM;
+        } else if ((int)a0 < 0 || (int)a0 > 32 ||
+                   ((int)a0 > 0 && !user_range_ok(a1, (uint64)a0 * 4, 0))) {
+            ret = -EINVAL;
+        } else {
+            current_process->ngroups = (int)a0;
+            for (int i = 0; i < (int)a0; i++)
+                current_process->groups[i] = ((const uint32 *)a1)[i];
+            ret = 0;
+        }
         break;
 
     case SYSCALL_getgroups:
-        ret = 0;
+        if ((int)a0 < 0) {
+            ret = -EINVAL;
+        } else if (a0 == 0) {
+            ret = current_process ? current_process->ngroups : 0;
+        } else if (!current_process || (int)a0 < current_process->ngroups) {
+            ret = -EINVAL;
+        } else if (!user_range_ok(a1, (uint64)current_process->ngroups * 4, 1)) {
+            ret = -EFAULT;
+        } else {
+            for (int i = 0; i < current_process->ngroups; i++)
+                ((uint32 *)a1)[i] = current_process->groups[i];
+            ret = current_process->ngroups;
+        }
         break;
 
     /* 进程组 / 会话 */
@@ -2007,8 +2320,14 @@ void syscall(void)
         break;
 
     case SYSCALL_umask:
-        ret = 022;
+    {
+        uint16 old = current_process ? current_process->umask : 022;
+
+        if (current_process)
+            current_process->umask = (uint16)((uint32)a0 & 0777);
+        ret = (int64)old;
         break;
+    }
 
     case SYSCALL_prctl:
     case SYSCALL_personality:
@@ -2309,7 +2628,9 @@ void syscall(void)
 
     /* 221：execve(path, argv, envp) */
     case SYSCALL_execve:
-        ret = syscall_execve((const char *)a0, (char **)a1, trapframe);
+        ret = user_str_ok(a0)
+                  ? syscall_execve((const char *)a0, (char **)a1, trapframe)
+                  : -EFAULT;
         break;
 
     /* 169：gettimeofday(tv, tz) */
@@ -2418,11 +2739,9 @@ void syscall(void)
 
     case SYSCALL_accept:
     case SYSCALL_accept4:
-        if ((a1 && !user_ptr_ok((uint64)a1)) ||
-            (a2 && !user_ptr_ok((uint64)a2)))
-            ret = -EFAULT;
-        else
-            ret = fs_socket_accept((int)a0, (void *)a1, (int *)a2);
+        /* 指针校验放在 fs_socket_accept 内部：Linux 先返回
+         * EINVAL/EOPNOTSUPP，再检查 addr（accept01 依赖顺序）。 */
+        ret = fs_socket_accept((int)a0, (void *)a1, (int *)a2);
         break;
 
     case SYSCALL_connect:
@@ -2515,7 +2834,7 @@ void syscall(void)
         uint64 txp = (id == SYSCALL_clock_adjtime) ? (uint64)a1
                                                    : (uint64)a0;
 
-        if (txp == 0 || !user_ptr_ok(txp)) {
+        if (!user_range_ok(txp, 208, 1)) {
             ret = -EFAULT;
         } else {
             int modes = *(int *)txp;
@@ -2523,6 +2842,15 @@ void syscall(void)
             if (modes != 0 && modes != 0x8001 && modes != 0xa001 &&
                 (modes & ~valid)) {
                 ret = -EINVAL;
+            } else if ((modes & 0x403f) &&
+                       (!current_process || current_process->euid != 0)) {
+                /* LTP adjtimex02：非 root 设置时间参数要 EPERM */
+                ret = -EPERM;
+            } else if (modes == 0x4000) {
+                /* ADJ_TICK：合法范围 900000/HZ .. 1100000/HZ（HZ=100） */
+                int64 tick = *(int64 *)(uintptr)(txp + 88);
+
+                ret = (tick < 9000 || tick > 11000) ? -EINVAL : 0;
             } else {
                 ret = 0;   /* TIME_OK */
             }
@@ -2542,8 +2870,13 @@ void syscall(void)
         uint32 *hdr = (uint32 *)a0;
         uint32 *data = (uint32 *)a1;
 
-        if (!hdr || !data || !user_ptr_ok((uint64)hdr) ||
-            !user_ptr_ok((uint64)data)) {
+        /*
+         * LTP 的 guarded buffer 会把 data 放在页尾：只检查首字节
+         * 会让 hdr[0]/data[0..5] 越界写进 PROT_NONE 守卫页，
+         * 触发 S-mode store page fault（日志里的 capget02/capset02
+         * TBROK）。按实际长度检查整个范围，返回 EFAULT。
+         */
+        if (!user_range_ok(a0, 8, 1) || !user_range_ok(a1, 4, 1)) {
             ret = -EFAULT;
         } else if (hdr[0] != 0x19980330 && hdr[0] != 0x20071026 &&
                    hdr[0] != 0x20080522) {
@@ -2551,12 +2884,13 @@ void syscall(void)
             ret = -EINVAL;
         } else {
             int pid = (int)hdr[1];
+            int n = (hdr[0] == 0x20080522) ? 6 : 3;
 
-            if (pid != 0 && pid != current_pid) {
+            if (!user_range_ok(a1, (uint64)n * 4, 1)) {
+                ret = -EFAULT;
+            } else if (pid != 0 && pid != current_pid) {
                 ret = -ESRCH;
             } else {
-                int n = (hdr[0] == 0x20080522) ? 6 : 3;
-
                 for (int i = 0; i < n; i++)
                     data[i] = 0;
                 ret = 0;

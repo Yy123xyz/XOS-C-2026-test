@@ -254,12 +254,33 @@ static void build_initial_stack(uint64 stk_pa, uint64 top_va,
 
     /* 默认环境变量：busybox 的 which / shell 会读取 PATH */
     {
-        static const char *kenvp[] = {
-            "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/",
+        /*
+         * LTP 的 shell 用例靠 `. tst_test.sh` / `. tst_net.sh` 找库，
+         * 官方 ltp_testcode.sh 没有设置 PATH，库在 ltp/testcases/lib
+         * 和 testcases/bin（部分 *_lib.sh 也装在这里）。内核的 EXT4
+         * 层会把 /ltp/... 映射到当前变体根（glibc/ 或 musl/）。
+         * LTPROOT 同理：tst_test.sh 用它找 datafiles。
+         */
+        char path_env[192];
+        const char *pfx = "PATH=/bin:/sbin:/usr/bin:/usr/sbin:/"
+                          "ltp/testcases/lib:ltp/testcases/bin:"
+                          "/ltp/testcases/lib:/ltp/testcases/bin:/";
+        int pn = 0;
+
+        while (pfx[pn] && pn < (int)sizeof(path_env) - 1) {
+            path_env[pn] = pfx[pn];
+            pn++;
+        }
+        path_env[pn] = 0;
+
+        const char *kenvp[] = {
+            path_env,
             "HOME=/",
             "USER=root",
             "SHELL=/bin/sh",
             "TERM=linux",
+            "LTPROOT=/ltp",
+            "TMPDIR=/tmp",
             /*
              * lmbench 的自动校准在 TCG 下要几十秒/项（它要把
              * 内部计时循环放大到 1 秒）；ENOUGH 是 lmbench 官方

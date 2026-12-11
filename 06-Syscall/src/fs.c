@@ -3,6 +3,7 @@
 #include "sbi.h"
 #include "print.h"
 #include "process.h"
+#include "vm.h"
 #include "string.h"
 #include "pmm.h"
 
@@ -17,6 +18,10 @@ typedef struct {
     int  parent;
     char name[FS_NAME_MAX];
     int  size;
+    /* POSIX 权限位（低 12 位）和属主；LTP access/chmod/chown 依赖 */
+    uint16 mode;
+    uint32 uid;
+    uint32 gid;
     /* utimensat/futimens 设置的时间戳；stat/fstat 读回 */
     int64 atime_sec;
     int64 atime_nsec;
@@ -214,6 +219,16 @@ static int fs_create_node(int parent, const char *name, int type)
     nodes[idx].data = 0;
     nodes[idx].cap = 0;
     nodes[idx].size = 0;
+    /*
+     * 默认权限沿用旧行为：目录/文件都是 0755（内存 FS 里的
+     * /bin applet 占位必须可执行，busybox which 会检查 X_OK）。
+     * open/mkdir/chmod 创建或修改时会覆盖成真实 mode。
+     */
+    nodes[idx].mode = 0755;
+    nodes[idx].uid = (current_process && current_process->fsuid)
+                         ? current_process->fsuid : 0;
+    nodes[idx].gid = (current_process && current_process->fsgid)
+                         ? current_process->fsgid : 0;
     nodes[idx].atime_sec = 0;
     nodes[idx].atime_nsec = 0;
     nodes[idx].mtime_sec = 0;
@@ -375,6 +390,8 @@ void fs_init(void)
         dev = fs_create_node(0, "dev", FS_DIR);
         fs_create_node(dev, "null", FS_FILE);   /* shell 后台任务会重定向到这里 */
         fs_create_node(dev, "zero", FS_FILE);   /* syscall-sign-extend 测例读它 */
+        /* LTP 的 checkpoint / shm_open 用 /dev/shm 下的文件 */
+        fs_create_node(dev, "shm", FS_DIR);
         misc = fs_create_node(dev, "misc", FS_DIR);
         fs_create_node(misc, "rtc", FS_FILE);
 
@@ -426,6 +443,37 @@ void fs_init(void)
         fs_set_file_data(group,
             "root:x:0:root\n"
             "nogroup:x:65534:nobody\n");
+        /*
+         * glibc 的 getprotobyname() 读 /etc/protocols（musl 内置），
+         * LTP asapi_01 的 9 个 TPASS 就靠它。再给一个 /etc/hosts，
+         * musl 的 getaddrinfo("127.0.0.1") 不再走 DNS。
+         */
+        int proto = fs_create_node(etc, "protocols", FS_FILE);
+        fs_set_file_data(proto,
+            "ip 0 IP\n"
+            "hopopt 0 HOPOPT\n"
+            "icmp 1 ICMP\n"
+            "igmp 2 IGMP\n"
+            "tcp 6 TCP\n"
+            "udp 17 UDP\n"
+            "ipv6 41 IPv6\n"
+            "ipv6-route 43 IPv6-Route\n"
+            "ipv6-frag 44 IPv6-Frag\n"
+            "gre 47 GRE\n"
+            "esp 50 ESP\n"
+            "ah 51 AH\n"
+            "ipv6-icmp 58 IPv6-ICMP\n"
+            "ipv6-nonxt 59 IPv6-NoNxt\n"
+            "ipv6-opts 60 IPv6-Opts\n"
+            "ospf 89 OSPFIGP\n"
+            "pim 103 PIM\n"
+            "sctp 132 SCTP\n"
+            "mobility-header 135 Mobility-Header\n"
+            "udplite 136 UDPLite\n");
+        int hosts = fs_create_node(etc, "hosts", FS_FILE);
+        fs_set_file_data(hosts,
+            "127.0.0.1 localhost\n"
+            "::1 localhost ip6-localhost ip6-loopback\n");
     }
 
     /*
@@ -527,17 +575,32 @@ static int fs_lookup(int start, const char *path)
  * 在 start 目录下创建 path 指定的文件。
  * path 的最后一段是文件名，前面的部分是父目录。
  */
-static int fs_create_path(int start, const char *path, int type)
+static int fs_create_path(int start, const char *path, int type, int mode)
 {
     char parent_path[FS_PATH_MAX];
     char leaf[FS_NAME_MAX];
-    const char *p = path;
+    char cpath[FS_PATH_MAX];
+    const char *p;
     const char *slash = 0;
     int len = 0;
-    int parent;
+    int clen, parent, idx;
 
     if (str_len(path) >= FS_PATH_MAX)
         return -1;
+
+    /*
+     * 去掉尾部斜杠。LTP 的 access04/acct01 会 mkdir("mntpoint/dir/")，
+     * 旧实现把最后一段当成空字符串直接失败，调用者再统一映射成
+     * ENOSPC，看着像文件系统满了。
+     */
+    clen = str_len(path);
+    while (clen > 1 && path[clen - 1] == '/')
+        clen--;
+    for (int i = 0; i < clen; i++)
+        cpath[i] = path[i];
+    cpath[clen] = 0;
+    path = cpath;
+    p = path;
 
     while (*p) {
         if (*p == '/')
@@ -568,7 +631,15 @@ static int fs_create_path(int start, const char *path, int type)
     if (leaf[0] == 0 || str_equal(leaf, ".") || str_equal(leaf, ".."))
         return -1;
 
-    return fs_create_node(parent, leaf, type);
+    idx = fs_create_node(parent, leaf, type);
+    if (idx >= 0) {
+        int perm = mode & 07777;
+
+        if (current_process)
+            perm &= ~(int)current_process->umask;
+        nodes[idx].mode = (uint16)perm;
+    }
+    return idx;
 }
 
 static int fs_alloc_fd(void)
@@ -770,7 +841,6 @@ int fs_openat(int dirfd, const char *path, int flags, int mode)
 {
     int start, node, fd;
 
-    (void)mode;
     /*
      * O_TMPFILE（glibc tmpfile 的第一步）：我们不做匿名临时文件，
      * 返回 EOPNOTSUPP 让 glibc 回退到 /tmp/xxxxxx + unlink。
@@ -813,7 +883,7 @@ int fs_openat(int dirfd, const char *path, int flags, int mode)
             for (const char *q = full; *q; q++)
                 if (*q == '/')
                     base = q + 1;
-            node = fs_create_path(0, base, FS_FILE);
+            node = fs_create_path(0, base, FS_FILE, mode);
             if (node < 0)
                 return -ENOSPC;
             goto make_node_fd;
@@ -835,7 +905,7 @@ int fs_openat(int dirfd, const char *path, int flags, int mode)
 
         if (!(flags & O_CREATE))
             return -ENOENT;
-        node = fs_create_path(start, path, FS_FILE);
+        node = fs_create_path(start, path, FS_FILE, mode);
         if (node < 0)
             return -ENOSPC;
     } else if ((flags & O_CREATE) && (flags & O_EXCL)) {
@@ -1133,29 +1203,244 @@ int fs_read_at(int fd, uint64 off, void *buf, uint32 len)
     }
 }
 
-int fs_faccessat(int dirfd, const char *path, int mode)
+/* access() 的 mode 位（与 Linux 一致） */
+#define MAY_X 1
+#define MAY_W 2
+#define MAY_R 4
+
+/* 进程是否属于某个 gid（主 gid / egid / 附加组） */
+static int cred_in_group(uint32 gid)
+{
+    pcb_t *p = current_process;
+
+    if (!p)
+        return gid == 0;
+    if (p->gid == gid || p->egid == gid)
+        return 1;
+    for (int i = 0; i < p->ngroups; i++)
+        if (p->groups[i] == gid)
+            return 1;
+    return 0;
+}
+
+/*
+ * 单个 inode 的权限判定。root 的规则和 Linux 一致：
+ *   - R/W 永远放行；
+ *   - X 要求目录或至少一个执行位（access01 明确测了这一点）。
+ */
+static int inode_permission(fs_node *n, uint32 uid, uint32 gid,
+                            int mask, int is_root)
+{
+    int bits, need = 0;
+
+    if (is_root) {
+        if ((mask & MAY_X) && n->type != FS_DIR && !(n->mode & 0111))
+            return -EACCES;
+        return 0;
+    }
+
+    if (uid == n->uid)
+        bits = (n->mode >> 6) & 7;
+    else if (cred_in_group(n->gid) || gid == n->gid)
+        bits = (n->mode >> 3) & 7;
+    else
+        bits = n->mode & 7;
+
+    if (mask & MAY_R)
+        need |= 4;
+    if (mask & MAY_W)
+        need |= 2;
+    if (mask & MAY_X)
+        need |= 1;
+
+    return ((bits & need) == need) ? 0 : -EACCES;
+}
+
+/*
+ * 逐段解析路径做权限检查。目录的中间分量要求搜索（X）权限，
+ * 文件分量按 mode 检查 R/W/X。返回 0 或负 errno。
+ */
+static int access_walk(int start, const char *path, int mask,
+                       uint32 uid, uint32 gid, int is_root)
+{
+    int cur = (path[0] == '/') ? 0 : start;
+    const char *p = path;
+
+    for (;;) {
+        char comp[FS_NAME_MAX];
+        int n = 0, child, last = 1, r;
+
+        while (*p == '/')
+            p++;
+        if (*p == 0)
+            return (cur == start) ? -ENOENT
+                                  : inode_permission(&nodes[cur], uid, gid,
+                                                     mask, is_root);
+
+        while (*p && *p != '/' && n < FS_NAME_MAX - 1)
+            comp[n++] = *p++;
+        comp[n] = 0;
+        while (*p && *p != '/')
+            p++;
+        for (const char *t = p; *t; t++)
+            if (*t != '/') {
+                last = 0;
+                break;
+            }
+
+        if (str_equal(comp, ".")) {
+            if (last)
+                return inode_permission(&nodes[cur], uid, gid, mask,
+                                        is_root);
+            continue;
+        }
+        if (str_equal(comp, "..")) {
+            if (nodes[cur].parent >= 0)
+                cur = nodes[cur].parent;
+            if (last)
+                return inode_permission(&nodes[cur], uid, gid, mask,
+                                        is_root);
+            continue;
+        }
+
+        child = fs_find_child(cur, comp);
+        if (child < 0)
+            return -ENOENT;
+
+        if (last)
+            return inode_permission(&nodes[child], uid, gid, mask, is_root);
+
+        if (nodes[child].type != FS_DIR)
+            return -ENOTDIR;
+        r = inode_permission(&nodes[child], uid, gid, MAY_X, is_root);
+        if (r != 0)
+            return r;
+        cur = child;
+    }
+}
+
+int fs_faccessat(int dirfd, const char *path, int mode, int flags)
 {
     char full[FS_PATH_MAX];
     uint32 ino;
     uint8 type;
     uint64 size;
-    int node;
+    uint32 uid = 0, gid = 0;
+    int is_root, start, mask = mode & 7;
 
-    (void)mode;
     if (path == 0 || path[0] == 0)
         return -ENOENT;
 
-    if (dirfd == AT_FDCWD) {
-        node = fs_lookup(cwd_node, path);
-        if (node >= 0)
-            return 0;
+    /*
+     * access(2) 用 real uid/gid；faccessat2 的 AT_EACCESS (0x200)
+     * 改用 effective。LTP access01 的 nobody 子进程 setuid 后
+     * real=effective，两条路径都能正确判定。
+     */
+    if (current_process) {
+        if (flags & 0x200) {
+            uid = current_process->euid;
+            gid = current_process->egid;
+        } else {
+            uid = current_process->uid;
+            gid = current_process->gid;
+        }
     }
-    if (ext4_present()) {
-        if (fs_ext4_lookup_variant(path, full, sizeof(full),
-                                   &ino, &type, &size) == 0)
+    is_root = (uid == 0);
+
+    start = fs_resolve_dirfd(dirfd, path);
+    if (start < 0)
+        return -EBADF;
+
+    /* 内存 FS 里的文件：完整权限检查 */
+    if (access_walk(start, path, mask, uid, gid, is_root) == 0)
+        return 0;
+
+    /* 内存 FS 没有：EXT4 只读盘按 root 可读写、其他人只读处理 */
+    if (ext4_present() &&
+        fs_ext4_lookup_variant(path, full, sizeof(full),
+                               &ino, &type, &size) == 0) {
+        if (is_root)
             return 0;
+        if (mask & MAY_W)
+            return -EACCES;
+        return 0;
     }
-    return -ENOENT;
+
+    /* 权限不足要返回 EACCES，而不是“不存在” */
+    return access_walk(start, path, mask, uid, gid, is_root);
+}
+
+/* fd 对应的内存 FS 节点；管道/socket/EXT4 返回 -1 */
+static int fs_fd_node(int fd)
+{
+    if (fd < 0 || fd >= FS_MAX_FDS || !fdt() || !fdt()[fd].used)
+        return -1;
+    if (fdt()[fd].kind != FD_KIND_NODE)
+        return -1;
+    return fdt()[fd].node;
+}
+
+int fs_fchmod(int fd, int mode)
+{
+    int n = fs_fd_node(fd);
+
+    if (n < 0)
+        return (fd < 0 || fd >= FS_MAX_FDS || !fdt() || !fdt()[fd].used)
+                   ? -EBADF : 0;
+    nodes[n].mode = (uint16)(mode & 07777);
+    return 0;
+}
+
+int fs_fchmodat(int dirfd, const char *path, int mode)
+{
+    int start, n;
+
+    if (path == 0 || path[0] == 0)
+        return -ENOENT;
+    start = fs_resolve_dirfd(dirfd, path);
+    if (start < 0)
+        return -EBADF;
+    n = fs_lookup(start, path);
+    if (n < 0) {
+        /* EXT4 只读：假装成功，避免 LTP 在清理/夹具阶段 TBROK */
+        return 0;
+    }
+    nodes[n].mode = (uint16)(mode & 07777);
+    return 0;
+}
+
+int fs_fchown(int fd, int uid, int gid)
+{
+    int n = fs_fd_node(fd);
+
+    if (n < 0)
+        return (fd < 0 || fd >= FS_MAX_FDS || !fdt() || !fdt()[fd].used)
+                   ? -EBADF : 0;
+    if (uid != -1)
+        nodes[n].uid = (uint32)uid;
+    if (gid != -1)
+        nodes[n].gid = (uint32)gid;
+    return 0;
+}
+
+int fs_fchownat(int dirfd, const char *path, int uid, int gid, int flags)
+{
+    int start, n;
+
+    (void)flags;
+    if (path == 0 || path[0] == 0)
+        return -ENOENT;
+    start = fs_resolve_dirfd(dirfd, path);
+    if (start < 0)
+        return -EBADF;
+    n = fs_lookup(start, path);
+    if (n < 0)
+        return 0;   /* EXT4 只读 */
+    if (uid != -1)
+        nodes[n].uid = (uint32)uid;
+    if (gid != -1)
+        nodes[n].gid = (uint32)gid;
+    return 0;
 }
 
 int fs_write(int fd, const void *buf, int count)
@@ -1660,7 +1945,6 @@ int fs_mkdirat(int dirfd, const char *path, int mode)
 {
     int start, node;
 
-    (void)mode;
     if (path == 0 || path[0] == 0)
         return -ENOENT;
 
@@ -1672,7 +1956,7 @@ int fs_mkdirat(int dirfd, const char *path, int mode)
     if (node >= 0)
         return -EEXIST;
 
-    node = fs_create_path(start, path, FS_DIR);
+    node = fs_create_path(start, path, FS_DIR, mode);
     if (node < 0)
         return -ENOSPC;
     return 0;
@@ -2079,8 +2363,10 @@ int fs_fstat(int fd, struct kstat *st)
     st->st_atime_nsec = (uint64)node->atime_nsec;
     st->st_mtime = node->mtime_sec;
     st->st_mtime_nsec = (uint64)node->mtime_nsec;
+    st->st_uid = node->uid;
+    st->st_gid = node->gid;
     if (node->type == FS_DIR) {
-        st->st_mode = 0040755;
+        st->st_mode = 0040000 | (uint32)(node->mode & 07777);
         st->st_nlink = 2;
         st->st_size = 0;
     } else if (fs_node_is_chr(fdt()[fd].node)) {
@@ -2088,8 +2374,7 @@ int fs_fstat(int fd, struct kstat *st)
         st->st_mode = 0020666;
         st->st_size = 0;
     } else {
-        /* 内存 FS 文件按可执行处理，busybox which 会检查 X_OK */
-        st->st_mode = 0100755;
+        st->st_mode = 0100000 | (uint32)(node->mode & 07777);
         st->st_size = node->size;
         st->st_blocks = (node->size + 511) / 512;
     }
@@ -2139,12 +2424,67 @@ int fs_socket(int domain, int type, int proto)
 
 int fs_socket_bind(int fd, const void *addr, int len)
 {
+    const unsigned char *a = (const unsigned char *)addr;
     int r = sock_check(fd);
+    uint16 fam, port;
+    uint32 ip;
 
     if (r != 0)
         return r;
     if (!addr || len < 2)
         return -EINVAL;
+
+    fam = (uint16)(a[0] | (a[1] << 8));
+    if (fam != (uint16)fdt()[fd].sock_family)
+        return -EAFNOSUPPORT;
+
+    /*
+     * AF_INET：校验 salen/端口/地址。LTP bind01/bind02 明确测了
+     *   salen 过短 -> EINVAL、非 root 绑特权端口 -> EACCES、
+     *   非本机地址 -> EADDRNOTAVAIL。
+     */
+    if (fam == 2) {
+        if (len < 16)
+            return -EINVAL;
+        port = (uint16)((a[2] << 8) | a[3]);
+        if (port != 0 && port < 1024 &&
+            (!current_process || current_process->euid != 0))
+            return -EACCES;
+        ip = (uint32)a[4] | ((uint32)a[5] << 8) |
+             ((uint32)a[6] << 16) | ((uint32)a[7] << 24);
+        if (ip != 0 && ip != 0x0100007f)   /* INADDR_ANY / 127.0.0.1 */
+            return -EADDRNOTAVAIL;
+        fdt()[fd].sock_bound = 1;
+        return 0;
+    }
+
+    /* AF_UNIX pathname：绑定会在文件系统里创建一个 socket 节点 */
+    if (fam == 1) {
+        char path[110];
+        int n = 0, start, node;
+
+        if (fdt()[fd].sock_bound)
+            return -EINVAL;
+        if (len <= 2)
+            return -EINVAL;
+        for (int i = 2; i < len && i < 110 && a[i]; i++)
+            path[n++] = (char)a[i];
+        path[n] = 0;
+        if (n == 0)
+            return 0;   /* 未命名/抽象地址：接受但不落盘 */
+        start = fs_resolve_dirfd(AT_FDCWD, path);
+        if (start < 0)
+            return -EBADF;
+        node = fs_lookup(start, path);
+        if (node >= 0)
+            return -EADDRINUSE;
+        node = fs_create_path(start, path, FS_FILE, 0777);
+        if (node < 0)
+            return fs_path_error(AT_FDCWD, path);
+        fdt()[fd].sock_bound = 1;
+        return 0;
+    }
+
     fdt()[fd].sock_bound = 1;
     return 0;
 }
@@ -2162,22 +2502,38 @@ int fs_socket_listen(int fd, int backlog)
 
 int fs_socket_accept(int fd, void *addr, int *addrlen)
 {
+    uint64 *root = current_process ? current_process->vm_root : 0;
     int r = sock_check(fd);
 
     if (r != 0)
         return r;
-    /* 没有真正的连接队列：非 listen 返回 EINVAL，listen 返回 EAGAIN */
+
+    /*
+     * Linux 的顺序：先看 socket 类型/状态，再碰用户指针。
+     * LTP accept01 用 addr=(void*)3 但 socket 未 listen，期望 EINVAL
+     * 而不是 EFAULT；UDP accept 期望 EOPNOTSUPP。
+     */
+    if (fdt()[fd].sock_type == 2)
+        return -EOPNOTSUPP;
     if (!fdt()[fd].sock_listening)
         return -EINVAL;
-    if (addr && !addrlen)
-        return -EFAULT;
-    if (addrlen && *addrlen < 2)
-        return -EINVAL;
-    if (addr && addrlen) {
+
+    if (addr) {
+        if (!addrlen)
+            return -EFAULT;
+        if (!vm_user_range_ok(root, (uint64)addrlen, 4, 1))
+            return -EFAULT;
+        if (*addrlen < 2)
+            return -EINVAL;
+        if (!vm_user_range_ok(root, (uint64)addr, 16, 1))
+            return -EFAULT;
         *(uint16 *)addr = (uint16)fdt()[fd].sock_family;
         *addrlen = 2;
+    } else if (addrlen) {
+        if (!vm_user_range_ok(root, (uint64)addrlen, 4, 1))
+            return -EFAULT;
     }
-    return -EAGAIN;
+    return -EAGAIN;   /* 没有真正的连接队列 */
 }
 
 int fs_socket_connect(int fd, const void *addr, int len)

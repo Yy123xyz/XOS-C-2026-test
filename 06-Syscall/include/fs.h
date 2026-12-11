@@ -9,7 +9,7 @@
  * 不涉及磁盘，也不涉及 VFS 层，所有文件都放在内核的静态数组里。
  */
 
-#define FS_MAX_NODES   1024        /* 最多多少个文件/目录（槽位可复用） */
+#define FS_MAX_NODES   2048        /* 最多多少个文件/目录（槽位可复用） */
 #define FS_NAME_MAX    32          /* 文件名最大长度 */
 #define FS_FILE_MAX    (8 * 1024 * 1024)  /* 单文件上限；iozone 要写 4MB */
 /*
@@ -114,6 +114,7 @@ struct linux_dirent64 {
 #define EOPNOTSUPP      95
 #define EAFNOSUPPORT    97
 #define EADDRINUSE      98
+#define EADDRNOTAVAIL   99
 #define ENETDOWN        100
 #define ENETUNREACH     101
 #define ENOBUFS         105
@@ -184,8 +185,13 @@ int fs_read_at(int fd, uint64 off, void *buf, uint32 len);
 /* 按绝对偏移写入，不改变 fd 的读写位置（pwrite64；iozone 需要） */
 int fs_write_at(int fd, uint64 off, const void *buf, uint32 len);
 
-/* faccessat：检查路径是否存在；成功 0，失败 -ENOENT */
-int fs_faccessat(int dirfd, const char *path, int mode);
+/* faccessat：按 mode 和进程凭据检查权限；成功 0，失败负 errno */
+int fs_faccessat(int dirfd, const char *path, int mode, int flags);
+/* chmod/chown（内存 FS；EXT4 只读盘忽略成功，方便 LTP 清理路径） */
+int fs_fchmod(int fd, int mode);
+int fs_fchmodat(int dirfd, const char *path, int mode);
+int fs_fchown(int fd, int uid, int gid);
+int fs_fchownat(int dirfd, const char *path, int uid, int gid, int flags);
 
 int fs_chdir(const char *path);
 int fs_getcwd(char *buf, int size);

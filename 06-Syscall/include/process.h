@@ -132,6 +132,21 @@ typedef struct pcb_s {
      */
     uint64 itimer_expire;
     uint64 itimer_interval;
+
+    /*
+     * 凭据模型（LTP access/setuid/chmod 系列需要）。
+     * 单用户内核默认全是 0（root），setuid()/setresuid() 只改本进程；
+     * fork 继承、exec 保留。fsuid/fsgid 是内核内部的文件访问身份。
+     */
+    uint32 uid, euid, suid;
+    uint32 gid, egid, sgid;
+    uint32 fsuid, fsgid;
+    uint32 groups[32];           /* 附加组（setgroups） */
+    int    ngroups;
+    uint16 umask;                /* 文件创建掩码，默认 022 */
+
+    /* 进程创建时的 ticks；runner 的 LTP 卡死看门狗用它判断年龄 */
+    uint64 start_ticks;
 } pcb_t;
 
 typedef uint64 (*proc_func_t)(void*);
@@ -183,6 +198,13 @@ pcb_t *find_proc_by_pid(int pid);
 void process_cleanup_except(int keep_pid);
 /* rt_sigtimedwait 用：该进程是否有已退出、待回收的子进程 */
 int has_zombie_child(int parent_pid);
+/*
+ * LTP 看门狗：官方 ltp_testcode.sh 会直接执行 testcases/bin 下的
+ * 每个文件，其中有些是永远等待信号的 helper（cgroup_fj_proc 等）。
+ * 若某个直接子进程存活超过 max_age_ticks，连同它的后代一起 SIGKILL，
+ * 让脚本继续跑下一个用例。返回杀掉的进程数。
+ */
+int process_kill_stale_children(int parent_pid, uint64 max_age_ticks);
 
 /* POSIX 定时器：到期把信号挂到目标线程，由 sigwait 消费 */
 void posix_timer_clear(pcb_t *p);

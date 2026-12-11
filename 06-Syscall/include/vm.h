@@ -86,6 +86,12 @@ void vm_free_user_page(uint64 pa);
 
 /* 查询用户 VA 所在页是否已映射（exit 清 clear_child_tid 前用） */
 int vm_user_page_mapped(uint64 *root, uint64 va);
+/*
+ * 检查 [va, va+len) 是否全部映射且具备读/写权限。
+ * LTP 会把参数指向 PROT_NONE 守卫页，内核直接解引用会触发
+ * S-mode 缺页把用例 TBROK；用它就能返回 EFAULT。
+ */
+int vm_user_range_ok(uint64 *root, uint64 va, uint64 len, int write);
 
 /* 用户页池统计 */
 uint64 vm_user_pool_size(void);

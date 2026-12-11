@@ -77,6 +77,7 @@
 #define SYSCALL_sched_get_priority_min 126
 #define SYSCALL_setuid      146
 #define SYSCALL_setgid      144
+#define SYSCALL_setregid    143
 #define SYSCALL_setreuid    145
 #define SYSCALL_setresuid   147
 #define SYSCALL_getresuid   148

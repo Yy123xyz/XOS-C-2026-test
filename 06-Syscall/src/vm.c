@@ -615,6 +615,31 @@ int vm_user_page_mapped(uint64 *root, uint64 va)
     return pte && (*pte & PTE_V) && (*pte & PTE_U);
 }
 
+int vm_user_range_ok(uint64 *root, uint64 va, uint64 len, int write)
+{
+    uint64 end, page;
+
+    if (!root || len == 0)
+        return 1;
+    end = va + len;
+    if (end < va)          /* 溢出 */
+        return 0;
+
+    for (page = va & ~(uint64)(PGSIZE - 1); page < end; page += PGSIZE) {
+        uint64 *pte = walk_in(root, page, 0);
+
+        if (!pte || !(*pte & PTE_V) || !(*pte & PTE_U))
+            return 0;
+        if (write) {
+            if (!(*pte & PTE_W))
+                return 0;
+        } else if (!(*pte & (PTE_R | PTE_X))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 uint64 vm_user_pool_size(void)
 {
     return USER_POOL_SIZE;

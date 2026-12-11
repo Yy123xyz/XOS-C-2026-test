@@ -23,6 +23,14 @@
 #define TIMEBASE_HZ 10000000ULL
 
 /* 不同组给不同的时间片：libc-test 测点最多、最值得多跑一会 */
+/*
+ * 正在跑的脚本的 per-test 看门狗（秒）；0 表示关闭。
+ * 只有 LTP 需要：它把 testcases/bin 里的 helper 也当成用例逐个执行，
+ * 其中 cgroup_fj_proc 等会永久等待信号。LTP 新框架自己带 30s alarm，
+ * 45s 的硬上限不会误杀正常用例。
+ */
+static int script_watchdog_sec;
+
 static uint64 script_limit_sec(const char *name)
 {
     if (strcmp(name, "libctest_testcode.sh") == 0)
@@ -306,12 +314,32 @@ static void child_redirect(pcb_t *child, const char *out, int append,
 static int wait_bounded(int pid, int *status, uint64 limit_sec)
 {
     uint64 deadline = r_time() + limit_sec * TIMEBASE_HZ;
+    uint64 next_watchdog = 0;
 
     for (;;) {
         int r = wait_process(pid, status, WNOHANG);
 
         if (r != 0)
             return r;
+
+        /*
+         * LTP：单个用例/helper 卡死时只杀这个子进程树，别让整个
+         * 2400s 脚本预算被一个 helper 吃掉（cgroup_fj_proc 等）。
+         * 其余组里合法的长命令（iozone 50-70s）不受影响。
+         */
+        if (script_watchdog_sec > 0) {
+            uint64 now = r_time();
+
+            if (now >= next_watchdog) {
+                int killed = process_kill_stale_children(
+                    pid, (uint64)script_watchdog_sec * TIMEBASE_HZ);
+
+                if (killed)
+                    next_watchdog = now + 1000 * 1000;  /* 10ms 粒度 */
+                else
+                    next_watchdog = now + TIMEBASE_HZ / 10; /* 100ms */
+            }
+        }
 
         if (r_time() >= deadline) {
             printf("runner: script timeout after %d s, killing pid %d\n",
@@ -638,6 +666,8 @@ static void run_script_item(int i)
     char bb[SCRIPT_NAME_MAX * 2];
     const char *name = script_names[i];
     const char *dir = script_dirs[i];
+
+    script_watchdog_sec = (strcmp(name, "ltp_testcode.sh") == 0) ? 45 : 0;
 
     /*
      * 评分表里 libctest 只有 musl 列（glibc 两列是 "-"），

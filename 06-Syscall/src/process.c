@@ -696,6 +696,58 @@ int send_signal(int pid, int sig)
     return 0;
 }
 
+/* q 是否是 pid 的后代（沿 parent_pid 链向上找） */
+static int pcb_descends_from(pcb_t *q, int pid)
+{
+    int guard = 0;
+
+    while (q && q->parent_pid > 0 && guard++ < MAX_PROCESSES) {
+        if (q->parent_pid == pid)
+            return 1;
+        q = find_proc_by_pid(q->parent_pid);
+    }
+    return 0;
+}
+
+/*
+ * LTP 看门狗。官方 ltp_testcode.sh 直接逐个执行 testcases/bin 下的
+ * 文件，其中混有 helper（cgroup_fj_proc 在 sigsuspend 上永久等待），
+ * 没有任何 per-test 超时。一旦某个 helper 卡住，脚本 2400s 都用不
+ * 到下一个用例。这里由 runner 周期性调用：某个直接子进程活得太久，
+ * 就把它和它的后代一起 SIGKILL，脚本的 "$file" 返回后继续。
+ */
+int process_kill_stale_children(int parent_pid, uint64 max_age_ticks)
+{
+    uint64 now = r_time();
+
+    for (int i = 1; i < MAX_PROCESSES; i++) {
+        pcb_t *p = &process_table[i];
+        int child_pid;
+
+        if (p->state == PROC_FREE || p->state == PROC_ZOMBIE)
+            continue;
+        if (p->pid == current_pid || p->parent_pid != parent_pid)
+            continue;
+        if (now < p->start_ticks + max_age_ticks)
+            continue;
+
+        child_pid = p->pid;
+        for (int j = 1; j < MAX_PROCESSES; j++) {
+            pcb_t *q = &process_table[j];
+
+            if (q->state == PROC_FREE || q->state == PROC_ZOMBIE)
+                continue;
+            if (q->pid == current_pid)
+                continue;
+            if (q == p || pcb_descends_from(q, child_pid))
+                send_signal(q->pid, SIGKILL);
+        }
+        printf("runner: ltp test pid %d stuck, killed\n", child_pid);
+        return 1;
+    }
+    return 0;
+}
+
 /*
  * POSIX 定时器（cyclictest 用）。
  *
@@ -880,6 +932,7 @@ void create_idle_process(void) {
     idle_pcb->stack_addr = stack_addr;
     idle_pcb->stack_size = stack_size;
     idle_pcb->vm_root = 0;   /* idle 使用 boot 页表 */
+    idle_pcb->umask = 022;
     current_process = idle_pcb;
     current_pid = 0;
 }
@@ -892,6 +945,34 @@ void init_process_management(void) {
         process_table[i].parent_pid = -1;
     }
     create_idle_process();
+}
+
+/*
+ * 新进程的凭据/umask 初始化：有父进程就继承（fork/clone），
+ * 否则是 root + 默认 umask 022。start_ticks 供 LTP 看门狗使用。
+ */
+static void cred_init(pcb_t *p, pcb_t *parent)
+{
+    if (parent) {
+        p->uid = parent->uid;
+        p->euid = parent->euid;
+        p->suid = parent->suid;
+        p->gid = parent->gid;
+        p->egid = parent->egid;
+        p->sgid = parent->sgid;
+        p->fsuid = parent->fsuid;
+        p->fsgid = parent->fsgid;
+        p->ngroups = parent->ngroups;
+        memcpy(p->groups, parent->groups, sizeof(p->groups));
+        p->umask = parent->umask;
+    } else {
+        p->uid = p->euid = p->suid = 0;
+        p->gid = p->egid = p->sgid = 0;
+        p->fsuid = p->fsgid = 0;
+        p->ngroups = 0;
+        p->umask = 022;
+    }
+    p->start_ticks = r_time();
 }
 
 int create_process(proc_func_t entry, void *arg) {
@@ -908,6 +989,7 @@ int create_process(proc_func_t entry, void *arg) {
     if (!stack_addr) return -1;
 
     memset(pcb, 0, sizeof(*pcb));
+    cred_init(pcb, current_process);
 
     // uint64 *stack = (uint64 *)(stack_addr + stack_size);
     // *(--stack) = (uint64)arg;  // 参数
@@ -1081,6 +1163,7 @@ int fork_process_ex(struct trapframe *parent_tf, int share_vm, uint64 child_sp)
     }
 
     memset(child, 0, sizeof(*child));
+    cred_init(child, parent);
 
     memcpy((void *)(uintptr)stack_addr,
            (void *)(uintptr)parent->stack_addr, stack_size);
