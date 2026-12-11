@@ -864,6 +864,69 @@ static void exec_wake_vfork_parent(void)
     }
 }
 
+static void kstr_copy(char *dst, const char *src, int max)
+{
+    int i = 0;
+
+    while (src[i] && i < max - 1) {
+        dst[i] = src[i];
+        i++;
+    }
+    dst[i] = 0;
+}
+
+/* 以测试根下的 busybox 执行给定 argv（argv[0] 决定 applet） */
+static int64 exec_loaded_busybox(char **argv, int argc, struct trapframe *tf)
+{
+    char bbpath[EXEC_ARG_LEN];
+    uint64 entry = 0, sp = 0;
+
+    argv[argc] = 0;
+    fs_resolve_ext4_path("/busybox", bbpath, sizeof(bbpath));
+    if (exec_load_image(bbpath, argv, argc, &entry, &sp) != 0)
+        return -ENOENT;
+
+    posix_timer_clear(current_process);
+    reset_user_fp(tf);
+    current_process->clear_child_tid = 0;
+    vm_switch(current_process);
+    sfence_vma();
+    tf->epc = entry;
+    tf->gpr.sp = sp;
+    tf->gpr.a0 = 0;
+    tf->gpr.a1 = 0;
+    exec_wake_vfork_parent();
+    return 0;
+}
+
+/*
+ * 无 shebang 的文本文件（官方 lmbench 的 hello 脚本
+ * "./lmbench_all hello $@"）按 POSIX shell 语义用 busybox sh 执行。
+ * 之前它被当成 busybox applet，满屏 "hello: applet not found"，
+ * lmbench 的 fork+execve / fork+sh 两项测出来是失败路径耗时。
+ */
+static int64 exec_via_shell(const char *script, char **argv, int argc,
+                            struct trapframe *tf)
+{
+    static char sbuf[EXEC_MAX_ARGS + 4][EXEC_ARG_LEN];
+    static char *sargv[EXEC_MAX_ARGS + 5];
+    int sac = 0;
+
+    kstr_copy(sbuf[sac], "sh", EXEC_ARG_LEN);
+    sargv[sac] = sbuf[sac];
+    sac++;
+    kstr_copy(sbuf[sac], script, EXEC_ARG_LEN);
+    sargv[sac] = sbuf[sac];
+    sac++;
+    for (int i = 1; i < argc && sac < EXEC_MAX_ARGS + 3; i++) {
+        kstr_copy(sbuf[sac], argv[i], EXEC_ARG_LEN);
+        sargv[sac] = sbuf[sac];
+        sac++;
+    }
+    sargv[sac] = 0;
+    return exec_loaded_busybox(sargv, sac, tf);
+}
+
 static int64 syscall_execve(const char *upath, char **uargv,
                             struct trapframe *tf)
 {
@@ -948,30 +1011,52 @@ static int64 syscall_execve(const char *upath, char **uargv,
          * 交给测试根下的 busybox，由 argv[0] 选 applet。
          * （lmbench 脚本用裸 cp/mkdir/rm，不这样会 ENOENT。）
          */
-        if (base[0] && (fs_mem_exists(path) ||
-                        strncmp(path, "/bin/", 5) == 0 ||
-                        strncmp(path, "/sbin/", 6) == 0 ||
-                        strncmp(path, "/usr/bin/", 9) == 0 ||
-                        strncmp(path, "/usr/sbin/", 10) == 0)) {
-            /* 调用者没给 argv 时，至少让 argv[0] 成为 applet 名 */
-            char bbpath[EXEC_ARG_LEN];
+        {
+            int bin_path = base[0] &&
+                (strncmp(path, "/bin/", 5) == 0 ||
+                 strncmp(path, "/sbin/", 6) == 0 ||
+                 strncmp(path, "/usr/bin/", 9) == 0 ||
+                 strncmp(path, "/usr/sbin/", 10) == 0);
 
-            if (argc == 0)
-                argv[argc++] = path;
-            argv[argc] = 0;
-            fs_resolve_ext4_path("/busybox", bbpath, sizeof(bbpath));
-            if (exec_load_image(bbpath, argv, argc, &entry, &sp) == 0) {
-                posix_timer_clear(current_process);
-                reset_user_fp(tf);
-                current_process->clear_child_tid = 0;
-                vm_switch(current_process);
-                sfence_vma();
-                tf->epc = entry;
-                tf->gpr.sp = sp;
-                tf->gpr.a0 = 0;
-                tf->gpr.a1 = 0;
-                exec_wake_vfork_parent();
-                return 0;
+            /*
+             * 内存覆盖层里的普通文件（busybox cp 出来的 /tmp/hello
+             * 等）是文本脚本，用 busybox sh 执行；零长文件保持
+             * ENOEXEC（execve03 的断言）。
+             */
+            if (!bin_path) {
+                int msize = 0;
+                int mr = fs_mem_script_size(path, &msize);
+
+                if (mr == 0) {
+                    if (msize <= 0)
+                        return -ENOEXEC;
+                    return exec_via_shell(path, argv, argc, tf);
+                }
+                if (mr != -ENOENT)
+                    return mr;
+            }
+
+            if (bin_path || fs_mem_exists(path)) {
+                /* 调用者没给 argv 时，至少让 argv[0] 成为 applet 名 */
+                char bbpath[EXEC_ARG_LEN];
+
+                if (argc == 0)
+                    argv[argc++] = path;
+                argv[argc] = 0;
+                fs_resolve_ext4_path("/busybox", bbpath, sizeof(bbpath));
+                if (exec_load_image(bbpath, argv, argc, &entry, &sp) == 0) {
+                    posix_timer_clear(current_process);
+                    reset_user_fp(tf);
+                    current_process->clear_child_tid = 0;
+                    vm_switch(current_process);
+                    sfence_vma();
+                    tf->epc = entry;
+                    tf->gpr.sp = sp;
+                    tf->gpr.a0 = 0;
+                    tf->gpr.a1 = 0;
+                    exec_wake_vfork_parent();
+                    return 0;
+                }
             }
         }
         return -ENOENT;
@@ -1085,8 +1170,16 @@ static int64 syscall_execve(const char *upath, char **uargv,
     }
 
     if (magic[0] != 0x7f || magic[1] != 'E' ||
-        magic[2] != 'L' || magic[3] != 'F')
+        magic[2] != 'L' || magic[3] != 'F') {
+        /*
+         * 无 shebang 的文本脚本（官方 lmbench 的 hello 内容是
+         * "./lmbench_all hello $@"）按 POSIX shell 语义执行。
+         * 零长文件/二进制仍返回 ENOEXEC。
+         */
+        if (magic[0] != 0 && fsize > 0)
+            return exec_via_shell(path, argv, argc, tf);
         return -ENOEXEC;
+    }
 
     argv[argc] = 0;
 

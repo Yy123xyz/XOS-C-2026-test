@@ -1349,6 +1349,30 @@ int fs_mem_exists(const char *path)
     return fs_lookup(cwd_node, path) >= 0;
 }
 
+/*
+ * execve 用：内存 FS 覆盖层里的普通文件（例如 lmbench 用
+ * busybox cp 复制到 /tmp 的 hello 脚本）。返回 0 并写出大小；
+ * 不是内存文件时返回负 errno。
+ */
+int fs_mem_script_size(const char *path, int *size)
+{
+    int n;
+
+    if (path == 0 || path[0] == 0)
+        return -ENOENT;
+    n = fs_lookup(cwd_node, path);
+    if (n < 0)
+        return n;
+    if (nodes[n].type != FS_FILE)
+        return -EACCES;
+    /* execve03：有内容但没有执行位 → EACCES */
+    if (!(nodes[n].mode & 0111))
+        return -EACCES;
+    if (size)
+        *size = nodes[n].size;
+    return 0;
+}
+
 /* ppoll/read 用：fd 当前是否可读（有数据或 EOF） */
 int fs_fd_readable(int fd)
 {

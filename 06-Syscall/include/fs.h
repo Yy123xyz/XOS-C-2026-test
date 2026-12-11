@@ -187,6 +187,8 @@ int fs_memfd_create(void);
 /* 符号链接：target 是内核串；readlinkat 不跟随最后一个链接 */
 int fs_symlinkat(int dirfd, const char *target, const char *linkpath);
 int fs_readlinkat(int dirfd, const char *path, char *buf, int bufsiz);
+/* execve：内存 FS 覆盖层里的普通文件大小（非标准 bin 目录） */
+int fs_mem_script_size(const char *path, int *size);
 /* fcntl(F_GETFL/F_SETFL)：只暴露 access mode + append/nonblock */
 int fs_getfl(int fd);
 int fs_setfl(int fd, int flags);
