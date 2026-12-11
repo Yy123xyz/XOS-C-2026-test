@@ -110,6 +110,8 @@ long fs_la_read(int fd, uint64 buf_uva, uint64 len);
 long fs_la_write(int fd, uint64 buf_uva, uint64 len);
 long fs_la_lseek(int fd, int64 off, int whence);
 long fs_la_fstat(int fd, uint64 st_uva);
+long fs_la_statx(int dirfd, uint64 path_uva, int flags, uint32 mask,
+                 uint64 stx_uva);
 long fs_la_statat(int dirfd, uint64 path_uva, uint64 st_uva, int flags);
 long fs_la_getdents64(int fd, uint64 buf_uva, uint64 len);
 long fs_la_access(uint64 path_uva, int mode);
@@ -121,6 +123,7 @@ long fs_la_chdir(uint64 path_uva);
 long fs_la_getcwd(uint64 buf_uva, uint64 len);
 long fs_la_mkdirat(uint64 path_uva);
 long fs_la_unlinkat(uint64 path_uva, int flags);
+long fs_la_rename(uint64 old_uva, uint64 new_uva);
 #define LA_BLOCK 0x5a5a
 #define PMM_START_ADDR     0x400000UL
 #define TRAP_ENTRY_ADDR    0x201000UL
@@ -182,6 +185,10 @@ uint64 la_pte_lookup(uint64 root, uint64 va);
 uint64 la_va_to_pa(uint64 va);
 void la_run_user(const void *img, uint64 size);
 void la_poweroff(void);
+/* 按当前 cwd 解析 execve 路径（busybox 的 ./busybox、./lua 等相对路径） */
+void fs_la_resolve(const char *in, char *out, int max);
+/* poll(2)：返回 revents（0=未就绪）；busybox ash 的 read 内建依赖它 */
+int fs_la_poll(int fd, int events);
 int la_exec_ext4(const char *path);
 int la_load_elf_ext4(const char *path, uint64 *out_root, uint64 *out_entry,
                      uint64 *out_phdr, int *out_phnum, int *out_phent,

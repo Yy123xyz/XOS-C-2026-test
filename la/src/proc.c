@@ -281,6 +281,7 @@ int proc_exec(volatile uint64 *tf, uint64 path_uva, uint64 argv_uva,
               uint64 envp_uva)
 {
     char path[128];
+    char rpath[160];
     uint64 root, entry, phdr_va = 0, brk_end = 0, at_base = 0, at_entry = 0;
     int phnum = 0, phent = 0;
     int argc = 0, envc = 0, i;
@@ -291,6 +292,10 @@ int proc_exec(volatile uint64 *tf, uint64 path_uva, uint64 argv_uva,
             break;
     }
     path[127] = 0;
+
+    /* execve 的路径可能是相对的（busybox 脚本里的 ./busybox、./lua），
+     * EXT4 加载器只认磁盘绝对路径，先按进程 cwd 解析。 */
+    fs_la_resolve(path, rpath, sizeof(rpath));
 
     /* argv/envp 必须在切换地址空间之前从旧空间拷出来 */
     if (argv_uva) {
@@ -318,7 +323,7 @@ int proc_exec(volatile uint64 *tf, uint64 path_uva, uint64 argv_uva,
         argc = 1;
     }
 
-    if (la_load_elf_ext4(path, &root, &entry, &phdr_va, &phnum, &phent,
+    if (la_load_elf_ext4(rpath, &root, &entry, &phdr_va, &phnum, &phent,
                          &brk_end, &at_base, &at_entry) != 0) {
         /* /bin/<applet> 不存在时回退到 busybox（argv[0] 仍是 applet 名） */
         const char *p = path + 1;
@@ -383,9 +388,20 @@ void proc_exit(volatile uint64 *tf, int status)
         volatile uint64 *ptf = tf_slot(pp);
 
         ptf[TF_A0] = (uint64)procs[current].pid;
-        if (procs[pp].wait_uptr)
+        if (procs[pp].wait_uptr) {
+            /*
+             * 此时 la_pgd_root 还是退出子进程的地址空间。wait4 的
+             * status 必须写进父进程的栈，否则只有子进程那份 fork
+             * 拷贝被改到，父进程读到的仍是栈上的旧值，waitpid 判定
+             * 失败。临时切到父进程的页表根再写。
+             */
+            uint64 save_root = la_pgd_root;
+
+            la_pgd_root = procs[pp].root;
             la_put_user(procs[pp].wait_uptr,
                         (uint64)(procs[current].status << 8), 4);
+            la_pgd_root = save_root;
+        }
         procs[pp].wait_uptr = 0;
         procs[pp].block_wait = 0;
         procs[pp].state = P_READY;

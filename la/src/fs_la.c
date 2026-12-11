@@ -104,6 +104,8 @@ void fs_la_set_brk(uint64 v)
     brk_cur[proc_index()] = v;
 }
 
+static void mem_bootstrap(void);
+
 void fs_la_init(void)
 {
     int i;
@@ -113,6 +115,7 @@ void fs_la_init(void)
         fdtab[0][i].kind = LA_FD_CONSOLE;
     }
     str_copy(cwd[0], "/", 128);
+    mem_bootstrap();
 }
 
 void fs_la_after_fork(int parent, int child)
@@ -251,6 +254,12 @@ static void resolve_path(char *dst, int max, const char *raw)
     normalize_path(joined, dst, max);
 }
 
+/* execve 用：把用户给的相对路径按当前 cwd 解析成 EXT4 绝对路径 */
+void fs_la_resolve(const char *in, char *out, int max)
+{
+    resolve_path(out, max, in);
+}
+
 static int is_bin_applet(const char *path)
 {
     const char *rest = 0;
@@ -328,6 +337,57 @@ static uint64 mem_alloc_data(void)
             q[k] = 0;
     }
     return base;
+}
+
+/* busybox 的 df/free/ps/hwclock 需要的最小 /proc、/dev 节点 */
+static void mem_mkfile(const char *path, const char *content)
+{
+    struct mem_node *m = mem_find(path);
+    int n = (int)strlen(content);
+    int i;
+
+    if (!m)
+        m = mem_create(path, 0);
+    if (!m)
+        return;
+    if (!m->pa)
+        m->pa = mem_alloc_data();
+    for (i = 0; i < n; i++)
+        *(unsigned char *)(m->pa + i) = (unsigned char)content[i];
+    m->size = (uint32)n;
+}
+
+static void mem_bootstrap(void)
+{
+    if (!mem_find("/proc"))
+        mem_create("/proc", 1);
+    if (!mem_find("/proc/self"))
+        mem_create("/proc/self", 1);
+    if (!mem_find("/dev"))
+        mem_create("/dev", 1);
+    if (!mem_find("/dev/misc"))
+        mem_create("/dev/misc", 1);
+
+    if (!mem_find("/proc/meminfo"))
+        mem_mkfile("/proc/meminfo",
+                   "MemTotal: 1048576 kB\n"
+                   "MemFree: 524288 kB\n"
+                   "MemAvailable: 524288 kB\n"
+                   "Buffers: 0 kB\n"
+                   "Cached: 0 kB\n"
+                   "SwapTotal: 0 kB\n"
+                   "SwapFree: 0 kB\n");
+    if (!mem_find("/proc/mounts"))
+        mem_mkfile("/proc/mounts",
+                   "/dev/root / ext4 rw,relatime 0 0\n");
+    if (!mem_find("/proc/self/mounts"))
+        mem_mkfile("/proc/self/mounts",
+                   "/dev/root / ext4 rw,relatime 0 0\n");
+    if (!mem_find("/proc/self/stat"))
+        mem_mkfile("/proc/self/stat",
+                   "1 (xos) S 0 1 1 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
+    if (!mem_find("/dev/misc/rtc"))
+        mem_mkfile("/dev/misc/rtc", "");
 }
 
 static int mem_parent_is(const struct mem_node *m, const char *dir)
@@ -461,6 +521,41 @@ long fs_la_close(int fd)
         return -9;
     close_fd_entry(f, fd);
     return 0;
+}
+
+/*
+ * poll(2) 的最小实现（busybox ash 的 read 内建在 read 之前先 poll）：
+ * 返回 revents，0 表示未就绪。调用方负责把值写回用户 pollfd。
+ */
+int fs_la_poll(int fd, int events)
+{
+    volatile struct la_fd *f = cur_fds();
+
+    (void)events;
+    if (fd < 0 || fd >= LA_MAX_FDS || !f[fd].used)
+        return 0x20;                          /* POLLNVAL */
+    if (f[fd].kind == LA_FD_CONSOLE)
+        return 0x1;                           /* POLLIN（控制台按可读） */
+    if (f[fd].kind == LA_FD_PIPE_R) {
+        struct pipe_s *pp = &pipes[f[fd].ino];
+
+        if (pp->count > 0)
+            return 0x1;
+        if (pp->writers == 0)
+            return 0x1 | 0x10;                /* POLLIN|POLLHUP */
+        return 0;
+    }
+    if (f[fd].kind == LA_FD_PIPE_W) {
+        struct pipe_s *pp = &pipes[f[fd].ino];
+
+        if (pp->readers == 0)
+            return 0x8;                       /* POLLERR */
+        if (pp->count < PIPE_SIZE)
+            return 0x4;                       /* POLLOUT */
+        return 0;
+    }
+    /* 普通文件/内存文件/socket：总是可读写 */
+    return 0x1 | 0x4;
 }
 
 long fs_la_read(int fd, uint64 buf_uva, uint64 len)
@@ -663,6 +758,105 @@ long fs_la_fstat(int fd, uint64 st_uva)
     return 0;
 }
 
+/* statx(2) 使用的 256 字节结构（linux/stat.h 布局） */
+struct statx_la {
+    uint32 stx_mask;
+    uint32 stx_blksize;
+    uint64 stx_attributes;
+    uint32 stx_nlink;
+    uint32 stx_uid;
+    uint32 stx_gid;
+    uint16 stx_mode;
+    uint16 __spare0;
+    uint64 stx_ino;
+    uint64 stx_size;
+    uint64 stx_blocks;
+    uint64 stx_attributes_mask;
+    uint64 atime_sec;
+    uint32 atime_nsec;
+    int32  atime_res;
+    uint64 btime_sec;
+    uint32 btime_nsec;
+    int32  btime_res;
+    uint64 ctime_sec;
+    uint32 ctime_nsec;
+    int32  ctime_res;
+    uint64 mtime_sec;
+    uint32 mtime_nsec;
+    int32  mtime_res;
+    uint32 rdev_major;
+    uint32 rdev_minor;
+    uint32 dev_major;
+    uint32 dev_minor;
+    uint64 mnt_id;
+    uint32 dio_mem_align;
+    uint32 dio_offset_align;
+    uint32 __spare3[24];
+};
+
+#define STATX_BASIC_STATS 0x000007ffU
+
+static long put_statx(uint64 uva, uint32 ino, int isdir, uint64 size)
+{
+    struct statx_la st;
+    unsigned char *p = (unsigned char *)&st;
+    uint64 i;
+
+    memset(&st, 0, sizeof(st));
+    st.stx_mask = STATX_BASIC_STATS;
+    st.stx_blksize = 4096;
+    st.stx_nlink = isdir ? 2 : 1;
+    st.stx_mode = (uint16)(isdir ? 0040755 : 0100644);
+    st.stx_ino = ino;
+    st.stx_size = size;
+    st.stx_blocks = (size + 511) / 512;
+    for (i = 0; i < sizeof(st); i++)
+        la_put_user(uva + i, p[i], 1);
+    return 0;
+}
+
+/*
+ * glibc 的 fstat() 在 LoongArch 上编译成 statx(fd, "", AT_EMPTY_PATH,
+ * STATX_BASIC_STATS, buf)。没有这个 syscall 时 test_fstat 直接拿到
+ * -ENOSYS（日志里的 "fstat ret: -38"），test_mmap 也会因为 st_size=0
+ * 而 mmap 失败。
+ */
+long fs_la_statx(int dirfd, uint64 path_uva, int flags, uint32 mask,
+                 uint64 stx_uva)
+{
+    char raw[160], path[160];
+    struct mem_node *m;
+    uint32 ino;
+    uint8 type;
+    uint64 size;
+
+    (void)mask;
+    copy_raw(raw, path_uva, sizeof(raw));
+
+    /* AT_EMPTY_PATH：直接 stat fd 指向的对象 */
+    if ((flags & 0x1000) && raw[0] == 0) {
+        volatile struct la_fd *f = cur_fds();
+
+        if (dirfd < 0 || dirfd >= LA_MAX_FDS || !f[dirfd].used)
+            return -9;
+        if (f[dirfd].kind == LA_FD_CONSOLE)
+            return put_statx(stx_uva, 0, 0, 0);
+        return put_statx(stx_uva, f[dirfd].ino, f[dirfd].isdir,
+                         f[dirfd].size);
+    }
+
+    resolve_path(path, sizeof(path), raw);
+    m = mem_find(path);
+    if (m)
+        return put_statx(stx_uva, (uint32)(m - mems) + 1000, m->isdir,
+                         m->size);
+    if (ext4_present() && ext4_lookup(path, &ino, &type, &size) == 0)
+        return put_statx(stx_uva, ino, type == EXT4_FT_DIR, size);
+    if (is_bin_applet(path))
+        return put_statx(stx_uva, 4242, 0, 0);
+    return -2;
+}
+
 long fs_la_access(uint64 path_uva, int mode)
 {
     char raw[160], path[160];
@@ -754,6 +948,15 @@ static int dent_add(struct dent_ctx *c, const char *name, uint32 ino, int isdir)
 
 static int ext4_dent_cb(const char *name, uint32 ino, uint8 type, void *arg)
 {
+    /*
+     * 磁盘目录里的 "." / ".." 不能传给用户态。busybox find 会把它
+     * 当成普通子目录递归进去（./dir/. -> ./dir/./. -> ...），永远
+     * 走不到底，fd 很快耗尽，最后刷满 "Too many open files"。
+     * RV 侧的 ext4_dents_cb 同样会过滤这两项。
+     */
+    if (name[0] == '.' &&
+        (name[1] == 0 || (name[1] == '.' && name[2] == 0)))
+        return 0;
     return dent_add((struct dent_ctx *)arg, name, ino,
                     type == EXT4_FT_DIR);
 }
@@ -789,18 +992,27 @@ long fs_la_getdents64(int fd, uint64 buf_uva, uint64 len)
     c.used = 0;
     c.skip = (int)f[fd].off;
     c.index = 0;
-    for (i = 0; i < MEM_MAX; i++) {
-        if (mems[i].used && mem_parent_is(&mems[i], dir)) {
-            const char *base = mems[i].path;
-            const char *p = mems[i].path;
+    /*
+     * 内存 overlay 的节点只属于内存目录。以前对 ext4 目录也把根
+     * 下的 mem 节点混进每一条目录项里，busybox 的 ls/du/find 在
+     * /glibc 下看到 ./proc、./dev 却打不开（实际路径在 /），全部
+     * 报错并以非 0 退出。
+     */
+    if (f[fd].kind == LA_FD_MEM) {
+        for (i = 0; i < MEM_MAX; i++) {
+            if (mems[i].used && mem_parent_is(&mems[i], dir)) {
+                const char *base = mems[i].path;
+                const char *p = mems[i].path;
 
-            while (*p) {
-                if (*p == '/')
-                    base = p + 1;
-                p++;
+                while (*p) {
+                    if (*p == '/')
+                        base = p + 1;
+                    p++;
+                }
+                if (dent_add(&c, base, (uint32)i + 1000,
+                             mems[i].isdir))
+                    goto out;
             }
-            if (dent_add(&c, base, (uint32)i + 1000, mems[i].isdir))
-                goto out;
         }
     }
     if (f[fd].kind == LA_FD_EXT4)
@@ -998,6 +1210,60 @@ long fs_la_unlinkat(uint64 path_uva, int flags)
     return 0;
 }
 
+/* renameat/renameat2：目前只支持内存 overlay 里的节点 */
+long fs_la_rename(uint64 old_uva, uint64 new_uva)
+{
+    char oraw[160], nraw[160], op[160], np[160];
+    struct mem_node *m, *n;
+    uint64 olen, nlen;
+    int i;
+
+    copy_raw(oraw, old_uva, sizeof(oraw));
+    copy_raw(nraw, new_uva, sizeof(nraw));
+    resolve_path(op, sizeof(op), oraw);
+    resolve_path(np, sizeof(np), nraw);
+
+    m = mem_find(op);
+    if (!m) {
+        uint32 ino;
+        uint8 type;
+        uint64 size;
+
+        if (ext4_present() &&
+            ext4_lookup(op, &ino, &type, &size) == 0)
+            return -30;                /* ext4 只读 */
+        return -2;
+    }
+
+    n = mem_find(np);
+    if (n && n != m) {
+        if (n->isdir)
+            return -21;                /* EISDIR */
+        n->used = 0;                   /* 覆盖已有文件 */
+    }
+
+    olen = (uint64)strlen(op);
+    nlen = (uint64)strlen(np);
+    for (i = 0; i < MEM_MAX; i++) {
+        if (!mems[i].used || &mems[i] == m)
+            continue;
+        if (strncmp(mems[i].path, op, (size_t)olen) == 0 &&
+            mems[i].path[olen] == '/') {
+            char tmp[128];
+            uint64 k = 0, j;
+
+            for (j = 0; j < nlen && k < 127; j++)
+                tmp[k++] = np[j];
+            for (j = olen; mems[i].path[j] && k < 127; j++)
+                tmp[k++] = mems[i].path[j];
+            tmp[k] = 0;
+            str_copy(mems[i].path, tmp, 128);
+        }
+    }
+    str_copy(m->path, np, 128);
+    return 0;
+}
+
 /* ---------- brk / mmap ---------- */
 
 static void map_anon_pages(uint64 va, uint64 len)
@@ -1005,10 +1271,17 @@ static void map_anon_pages(uint64 va, uint64 len)
     uint64 v;
 
     for (v = va & ~(PAGE_SIZE - 1); v < va + len; v += PAGE_SIZE) {
-        uint64 pa = pmm_alloc_page();
-        unsigned char *p = (unsigned char *)pa;
+        uint64 pa;
+        unsigned char *p;
         uint64 i;
 
+        /* 已经映射过的页绝不能重新分配+清零：glibc 的 TLS 块和
+         * 其他数据可能就在这一页里（曾经把 .tdata 清零导致静态
+         * glibc 的 __ctype_init 崩溃）。 */
+        if (la_pte_lookup(la_pgd_root, v))
+            continue;
+        pa = pmm_alloc_page();
+        p = (unsigned char *)pa;
         for (i = 0; i < PAGE_SIZE; i++)
             p[i] = 0;
         la_map_page(la_pgd_root, v, pa, 3, 1);
@@ -1024,8 +1297,16 @@ uint64 fs_la_brk(uint64 addr)
         brk_cur[pi] = BRK_BASE;
     if (addr == 0)
         return brk_cur[pi];
-    if (addr > brk_cur[pi])
-        map_anon_pages(brk_cur[pi], addr - brk_cur[pi]);
+    if (addr > brk_cur[pi]) {
+        /*
+         * brk_cur 可能落在页中间；该页在之前的 brk 里已经映射过，
+         * 必须从下一个页边界开始映射，否则会把当前页重新清零。
+         */
+        uint64 start = (brk_cur[pi] + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+
+        if (addr > start)
+            map_anon_pages(start, addr - start);
+    }
     brk_cur[pi] = addr;
     return brk_cur[pi];
 }
@@ -1050,7 +1331,9 @@ uint64 fs_la_mmap(uint64 addr, uint64 len, uint64 prot, uint64 flags,
 
     map_anon_pages(va, len);
 
-    if (fd >= 0 && fd < LA_MAX_FDS && (flags & 0x2)) {
+    /* 只要 fd 有效就是文件映射：官方测试用 MAP_FILE|MAP_SHARED(0x1)，
+     * 之前只判断 MAP_PRIVATE(0x2)，导致拷贝完全不执行、映射内容全 0。 */
+    if (fd >= 0 && fd < LA_MAX_FDS) {
         volatile struct la_fd *f = cur_fds();
         static unsigned char tmp[4096];
 

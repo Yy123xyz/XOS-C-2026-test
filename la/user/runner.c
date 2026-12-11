@@ -221,6 +221,9 @@ static void run_busybox(const char *root, const char *suffix)
         argv[2] = (char *)"busybox_testcode.sh";
         argv[3] = 0;
         sys_execve(path, argv, envp);
+        puts("runner: busybox exec failed: ");
+        puts(path);
+        puts("\n");
         sys_exit(127);
     }
     if (pid > 0)

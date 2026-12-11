@@ -3,7 +3,15 @@
 
 static unsigned long long ticks;
 
+#define SYS_poll             7
+#define SYS_ppoll            73
 #define SYS_getcwd           17
+#define SYS_renameat         38
+#define SYS_renameat2        276
+#define SYS_statfs           43
+#define SYS_utimensat        88
+#define SYS_kill             129
+#define SYS_syslog           116
 #define SYS_dup              23
 #define SYS_dup3             24
 #define SYS_fcntl            25
@@ -27,7 +35,12 @@ static unsigned long long ticks;
 #define SYS_newfstatat       79
 #define SYS_fstat            80
 #define SYS_futex            98
+#define SYS_nanosleep        101
 #define SYS_clock_gettime    113
+#define SYS_clock_nanosleep  115
+#define SYS_sched_yield      124
+#define SYS_times            153
+#define SYS_statx            291
 #define SYS_rt_sigreturn     139
 #define SYS_rt_sigaction     134
 #define SYS_rt_sigprocmask   135
@@ -124,6 +137,67 @@ static uint64 rdtime(void)
     return v;
 }
 
+/*
+ * nanosleep/clock_nanosleep：单核下直接忙等 rdtime。glibc 的 sleep()
+ * 在 LoongArch 上走 __NR_nanosleep(101)；之前返回 ENOSYS 会让
+ * test_sleep 的 assert(ret == 0) 直接失败。
+ */
+static long do_nanosleep(uint64 req_uva)
+{
+    uint64 sec = la_get_user(req_uva, 8);
+    uint64 nsec = la_get_user(req_uva + 8, 8);
+    uint64 start, need;
+
+    if (sec > 3600)
+        sec = 3600;
+    need = sec * 100000000UL + nsec / 10;   /* 100MHz，1 tick = 10ns */
+    start = rdtime();
+    while (rdtime() - start < need)
+        ;
+    return 0;
+}
+
+/* statfs(2)：给 busybox df 一个 ext4 形状的答案 */
+static long do_statfs(uint64 buf_uva)
+{
+    if (!buf_uva)
+        return -14;
+    put64(buf_uva + 0, 0xef53);        /* f_type */
+    put64(buf_uva + 8, 4096);          /* f_bsize */
+    put64(buf_uva + 16, 65536);        /* f_blocks */
+    put64(buf_uva + 24, 32768);        /* f_bfree */
+    put64(buf_uva + 32, 32768);        /* f_bavail */
+    put64(buf_uva + 40, 1024);         /* f_files */
+    put64(buf_uva + 48, 512);          /* f_ffree */
+    put64(buf_uva + 56, 0);            /* f_fsid */
+    put64(buf_uva + 64, 255);          /* f_namelen */
+    put64(buf_uva + 72, 4096);         /* f_frsize */
+    put64(buf_uva + 80, 0);            /* f_flags */
+    return 0;
+}
+
+/* syslog(2)：busybox dmesg 用 klogctl 读内核日志 */
+static long do_syslog(int type, uint64 buf_uva, int len)
+{
+    static const char msg[] = "XOS-C kernel\n";
+    int n = (int)(sizeof(msg) - 1);
+    int i;
+
+    if (type == 10)                    /* SYSLOG_ACTION_SIZE_BUFFER */
+        return 4096;
+    if (type == 2 || type == 3 || type == 4) {
+        if (len < n)
+            n = len;
+        if (n < 0)
+            n = 0;
+        for (i = 0; i < n; i++)
+            la_put_user(buf_uva + (uint64)i,
+                        (uint64)(unsigned char)msg[i], 1);
+        return n;
+    }
+    return 0;
+}
+
 static long do_rwv(int fd, uint64 iov_uva, int cnt, int is_write)
 {
     long total = 0;
@@ -144,6 +218,34 @@ static long do_rwv(int fd, uint64 iov_uva, int cnt, int is_write)
     return total;
 }
 
+/*
+ * poll/ppoll：busybox ash 的 read 内建先 poll(fd, POLLIN) 再 read。
+ * 没有这个 syscall 时 read 立即返回 EOF（镜像里 while read 循环
+ * 一条都不执行）。这里只处理单核最小语义：就绪返回个数，
+ * 未就绪且 timeout != 0 就让出 CPU、重新执行整个 syscall。
+ */
+static long do_poll(uint64 ufds, int nfds, int timeout_ms)
+{
+    int ready = 0;
+
+    if (nfds < 0 || nfds > 128)
+        return -22;
+    for (int i = 0; i < nfds; i++) {
+        uint64 p = ufds + (uint64)i * 8;
+        int fd = (int)la_get_user(p, 4);
+        int revents = fd < 0 ? 0 : fs_la_poll(fd, 0);
+
+        la_put_user(p + 6, (uint64)revents, 2);
+        if (revents)
+            ready++;
+    }
+    if (ready)
+        return ready;
+    if (timeout_ms == 0)
+        return 0;
+    return LA_BLOCK;
+}
+
 static void do_syscall(volatile uint64 *tf)
 {
     unsigned long long nr = tf[TF_A7];
@@ -156,6 +258,31 @@ static void do_syscall(volatile uint64 *tf)
     long ret;
 
     switch (nr) {
+    case SYS_poll:
+        ret = do_poll(a0, (int)a1, (int)a2);
+        if (ret == LA_BLOCK) {
+            proc_block_current();
+            proc_schedule();
+            return;
+        }
+        break;
+    case SYS_ppoll: {
+        int ms = -1;
+
+        if (a2) {
+            uint64 sec = la_get_user(a2, 8);
+            uint64 nsec = la_get_user(a2 + 8, 8);
+
+            ms = (int)(sec * 1000 + nsec / 1000000);
+        }
+        ret = do_poll(a0, (int)a1, ms);
+        if (ret == LA_BLOCK) {
+            proc_block_current();
+            proc_schedule();
+            return;
+        }
+        break;
+    }
     case SYS_write:
         ret = fs_la_write((int)a0, a1, a2);
         if (ret == LA_BLOCK) {
@@ -292,6 +419,27 @@ static void do_syscall(volatile uint64 *tf)
         ret = r;
         break;
     }
+    case SYS_nanosleep:
+        ret = do_nanosleep(a0);
+        break;
+    case SYS_clock_nanosleep:
+        ret = do_nanosleep(a2);
+        break;
+    case SYS_sched_yield:
+        ret = 0;
+        break;
+    case SYS_times:
+        if (a0) {
+            put64(a0, ticks);
+            put64(a0 + 8, 0);
+            put64(a0 + 16, 0);
+            put64(a0 + 24, 0);
+        }
+        ret = (long)ticks;
+        break;
+    case SYS_statx:
+        ret = fs_la_statx((int)a0, a1, (int)a2, (uint32)a3, a4);
+        break;
     case SYS_clock_gettime: {
         uint64 t = rdtime();
 
@@ -367,6 +515,22 @@ static void do_syscall(volatile uint64 *tf)
         break;
     case SYS_unlinkat:
         ret = fs_la_unlinkat(a1, (int)a2);
+        break;
+    case SYS_renameat:
+    case SYS_renameat2:
+        ret = fs_la_rename(a1, a3);
+        break;
+    case SYS_statfs:
+        ret = do_statfs(a1);
+        break;
+    case SYS_syslog:
+        ret = do_syslog((int)a0, a1, (int)a2);
+        break;
+    case SYS_utimensat:
+        ret = 0;
+        break;
+    case SYS_kill:
+        ret = 0;
         break;
     default:
         ret = -38;                     /* ENOSYS */
