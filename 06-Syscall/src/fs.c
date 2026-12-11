@@ -526,49 +526,119 @@ void fs_init(void)
 
 /*
  * 路径解析。start 是起点（当前工作目录或某个目录 fd 对应的节点）。
- * 支持绝对路径、相对路径、"." 和 ".."。
- * 返回节点下标，失败返回 -1。
+ * 支持绝对路径、相对路径、"."、".."，以及内存 FS 里的符号链接。
+ *
+ * follow_final=0 用于 readlink/unlink/rename，不跟随最后一个链接。
+ * 失败返回负 errno（-ENOENT/-ENOTDIR/-ELOOP/-ENAMETOOLONG）。
  */
-static int fs_lookup(int start, const char *path)
+static int fs_lookup_ex(int start, const char *path, int follow_final)
 {
+    char work[FS_PATH_MAX * 4];
+    const char *p;
     int cur;
-    const char *p = path;
+    int links = 0;
 
     if (path == 0 || *path == 0)
-        return -1;
+        return -ENOENT;
+    if (str_len(path) >= FS_PATH_MAX)
+        return -ENAMETOOLONG;
 
+    str_copy(work, path, (int)sizeof(work));
+    p = work;
     cur = (path[0] == '/') ? 0 : start;
 
-    while (*p) {
+    for (;;) {
         char comp[FS_NAME_MAX];
-        int n = 0;
+        int n = 0, child, last = 1, trailing;
 
         while (*p == '/')
             p++;
         if (*p == 0)
-            break;
+            return cur;
 
         while (*p && *p != '/' && n < FS_NAME_MAX - 1)
             comp[n++] = *p++;
         comp[n] = 0;
-
+        /* 超长组件：跳过剩余部分，让查找按 ENOENT 结束 */
         while (*p && *p != '/')
             p++;
 
-        if (str_equal(comp, "."))
+        trailing = (*p == '/');
+        for (const char *t = p; *t; t++)
+            if (*t != '/') {
+                last = 0;
+                break;
+            }
+
+        if (str_equal(comp, ".")) {
+            if (last)
+                return (trailing && nodes[cur].type != FS_DIR)
+                           ? -ENOTDIR : cur;
             continue;
+        }
         if (str_equal(comp, "..")) {
             if (nodes[cur].parent >= 0)
                 cur = nodes[cur].parent;
+            if (last)
+                return cur;
             continue;
         }
 
-        cur = fs_find_child(cur, comp);
-        if (cur < 0)
-            return -1;
-    }
+        child = fs_find_child(cur, comp);
+        if (child < 0)
+            return -ENOENT;
 
-    return cur;
+        if (nodes[child].type == FS_SYMLINK && (follow_final || !last)) {
+            char target[FS_PATH_MAX];
+            char nw[FS_PATH_MAX * 4];
+            int tn = nodes[child].size;
+            int k = 0;
+            const char *r;
+
+            if (++links > 40)
+                return -ELOOP;
+            if (tn <= 0 || tn >= FS_PATH_MAX || nodes[child].data == 0)
+                return -ENOENT;
+            for (int i = 0; i < tn; i++)
+                target[i] = (char)nodes[child].data[i];
+            target[tn] = 0;
+
+            if (target[0] == '/')
+                cur = 0;
+            else if (nodes[child].parent >= 0)
+                cur = nodes[child].parent;
+
+            for (int i = 0; i < tn && k < (int)sizeof(nw) - 1; i++)
+                nw[k++] = target[i];
+            for (r = p; *r && k < (int)sizeof(nw) - 1; r++)
+                nw[k++] = *r;
+            if (*r)
+                return -ENAMETOOLONG;
+            nw[k] = 0;
+            str_copy(work, nw, (int)sizeof(work));
+            p = work;
+            continue;
+        }
+
+        if (last) {
+            if (trailing && nodes[child].type != FS_DIR)
+                return -ENOTDIR;
+            return child;
+        }
+        if (nodes[child].type != FS_DIR)
+            return -ENOTDIR;
+        cur = child;
+    }
+}
+
+static int fs_lookup(int start, const char *path)
+{
+    return fs_lookup_ex(start, path, 1);
+}
+
+static int fs_lookup_nofollow(int start, const char *path)
+{
+    return fs_lookup_ex(start, path, 0);
 }
 
 /*
@@ -889,6 +959,96 @@ static int fs_open_ext4(const char *path, int flags)
     return fs_open_ext4_full(full, flags);
 }
 
+/*
+ * symlinkat(target, dirfd, linkpath)：目标字符串存到节点的 data。
+ * LTP 的 access02/access04/acct01 都只创建相对链接（目标和链接在
+ * 同一个 tmpdir 里），这里按 POSIX 语义解析 linkpath 的父目录。
+ */
+int fs_symlinkat(int dirfd, const char *target, const char *linkpath)
+{
+    char parent_path[FS_PATH_MAX];
+    char leaf[FS_NAME_MAX];
+    const char *slash = 0, *p;
+    int start, parent, idx, tlen, plen;
+
+    if (!target || !linkpath || linkpath[0] == 0)
+        return -ENOENT;
+    tlen = str_len(target);
+    if (tlen >= FS_PATH_MAX || str_len(linkpath) >= FS_PATH_MAX)
+        return -ENAMETOOLONG;
+
+    start = fs_resolve_dirfd(dirfd, linkpath);
+    if (start < 0)
+        return -EBADF;
+
+    for (p = linkpath; *p; p++)
+        if (*p == '/')
+            slash = p;
+
+    if (slash) {
+        plen = (int)(slash - linkpath);
+        if (plen == 0) {
+            parent_path[0] = '/';
+            parent_path[1] = 0;
+        } else {
+            str_copy(parent_path, linkpath, plen + 1);
+            parent_path[plen] = 0;
+        }
+        str_copy(leaf, slash + 1, FS_NAME_MAX);
+        parent = fs_lookup(start, parent_path);
+        if (parent < 0)
+            return parent;
+    } else {
+        str_copy(leaf, linkpath, FS_NAME_MAX);
+        parent = start;
+    }
+
+    if (leaf[0] == 0)
+        return -ENOENT;
+    if (nodes[parent].type != FS_DIR)
+        return -ENOTDIR;
+    if (fs_find_child(parent, leaf) >= 0)
+        return -EEXIST;
+
+    idx = fs_create_node(parent, leaf, FS_SYMLINK);
+    if (idx < 0)
+        return -ENOSPC;
+    if (fs_node_reserve(&nodes[idx], tlen + 1) != 0)
+        return -ENOSPC;
+    for (int i = 0; i <= tlen; i++)
+        nodes[idx].data[i] = (unsigned char)target[i];
+    nodes[idx].size = tlen;
+    nodes[idx].mode = 0777;
+    return 0;
+}
+
+int fs_readlinkat(int dirfd, const char *path, char *buf, int bufsiz)
+{
+    int start, node, n;
+
+    if (path == 0 || path[0] == 0)
+        return -ENOENT;
+    if (buf == 0 || bufsiz < 0)
+        return -EINVAL;
+
+    start = fs_resolve_dirfd(dirfd, path);
+    if (start < 0)
+        return -EBADF;
+
+    node = fs_lookup_nofollow(start, path);
+    if (node < 0)
+        return node;
+    if (nodes[node].type != FS_SYMLINK)
+        return -EINVAL;
+
+    n = nodes[node].size;
+    if (n > bufsiz)
+        n = bufsiz;
+    for (int i = 0; i < n; i++)
+        buf[i] = (char)nodes[node].data[i];
+    return n;
+}
+
 int fs_openat(int dirfd, const char *path, int flags, int mode)
 {
     int start, node, fd;
@@ -904,6 +1064,8 @@ int fs_openat(int dirfd, const char *path, int flags, int mode)
 
     if (path == 0 || path[0] == 0)
         return -ENOENT;
+    if (str_len(path) >= FS_PATH_MAX)
+        return -ENAMETOOLONG;
 
     /*
      * dirfd 指向已经打开的 EXT4 目录时（basic 的 openat 测例），
@@ -949,14 +1111,17 @@ int fs_openat(int dirfd, const char *path, int flags, int mode)
 
     node = fs_lookup(start, path);
     if (node < 0) {
+        int lerr = node;
+
         fd = fs_open_ext4(path, flags);
         if (fd >= 0)
             return fd;
         if (fd != -1)
             return fd;
 
+        /* 保留 ELOOP/ENAMETOOLONG/ENOTDIR，acct01/access04 依赖 */
         if (!(flags & O_CREATE))
-            return -ENOENT;
+            return lerr;
         node = fs_create_path(start, path, FS_FILE, mode);
         if (node < 0)
             return -ENOSPC;
@@ -1331,12 +1496,23 @@ static int inode_permission(fs_node *n, uint32 uid, uint32 gid,
 static int access_walk(int start, const char *path, int mask,
                        uint32 uid, uint32 gid, int is_root)
 {
-    int cur = (path[0] == '/') ? 0 : start;
-    const char *p = path;
+    char work[FS_PATH_MAX * 4];
+    const char *p;
+    int cur;
+    int links = 0;
+
+    if (path == 0 || *path == 0)
+        return -ENOENT;
+    if (str_len(path) >= FS_PATH_MAX)
+        return -ENAMETOOLONG;
+
+    str_copy(work, path, (int)sizeof(work));
+    p = work;
+    cur = (path[0] == '/') ? 0 : start;
 
     for (;;) {
         char comp[FS_NAME_MAX];
-        int n = 0, child, last = 1, r;
+        int n = 0, child, last = 1, trailing, r;
 
         while (*p == '/')
             p++;
@@ -1350,6 +1526,7 @@ static int access_walk(int start, const char *path, int mask,
         comp[n] = 0;
         while (*p && *p != '/')
             p++;
+        trailing = (*p == '/');
         for (const char *t = p; *t; t++)
             if (*t != '/') {
                 last = 0;
@@ -1375,8 +1552,43 @@ static int access_walk(int start, const char *path, int mask,
         if (child < 0)
             return -ENOENT;
 
-        if (last)
+        if (nodes[child].type == FS_SYMLINK) {
+            char target[FS_PATH_MAX];
+            char nw[FS_PATH_MAX * 4];
+            int tn = nodes[child].size;
+            int k = 0;
+            const char *r;
+
+            if (++links > 40)
+                return -ELOOP;
+            if (tn <= 0 || tn >= FS_PATH_MAX || nodes[child].data == 0)
+                return -ENOENT;
+            for (int i = 0; i < tn; i++)
+                target[i] = (char)nodes[child].data[i];
+            target[tn] = 0;
+
+            if (target[0] == '/')
+                cur = 0;
+            else if (nodes[child].parent >= 0)
+                cur = nodes[child].parent;
+
+            for (int i = 0; i < tn && k < (int)sizeof(nw) - 1; i++)
+                nw[k++] = target[i];
+            for (r = p; *r && k < (int)sizeof(nw) - 1; r++)
+                nw[k++] = *r;
+            if (*r)
+                return -ENAMETOOLONG;
+            nw[k] = 0;
+            str_copy(work, nw, (int)sizeof(work));
+            p = work;
+            continue;
+        }
+
+        if (last) {
+            if (trailing && nodes[child].type != FS_DIR)
+                return -ENOTDIR;
             return inode_permission(&nodes[child], uid, gid, mask, is_root);
+        }
 
         if (nodes[child].type != FS_DIR)
             return -ENOTDIR;
@@ -1398,6 +1610,11 @@ int fs_faccessat(int dirfd, const char *path, int mode, int flags)
 
     if (path == 0 || path[0] == 0)
         return -ENOENT;
+    if (str_len(path) >= FS_PATH_MAX)
+        return -ENAMETOOLONG;
+    /* access04：非法 mode (-1) 必须 EINVAL */
+    if (mode & ~7)
+        return -EINVAL;
 
     /*
      * access(2) 用 real uid/gid；faccessat2 的 AT_EACCESS (0x200)
@@ -1802,7 +2019,9 @@ int fs_getdents64(int fd, void *buf, int count)
             if (child < 0)
                 break;
             name = nodes[child].name;
-            type = (nodes[child].type == FS_DIR) ? DT_DIR : DT_REG;
+            type = (nodes[child].type == FS_DIR) ? DT_DIR
+                   : (nodes[child].type == FS_SYMLINK) ? DT_LNK
+                   : DT_REG;
         }
 
         n = fs_put_dirent((char *)buf, count, pos, child + 1, idx + 1,
@@ -2057,9 +2276,10 @@ int fs_unlinkat(int dirfd, const char *path, int flags)
     if (start < 0)
         return -EBADF;
 
-    node = fs_lookup(start, path);
+    /* unlink 删除的是链接本身，不能跟随最后一个符号链接 */
+    node = fs_lookup_nofollow(start, path);
     if (node < 0)
-        return -ENOENT;
+        return node;
     if (node == 0)
         return -EACCES;
 
@@ -2097,9 +2317,10 @@ int fs_renameat(int olddirfd, const char *oldpath, int newdirfd,
     if (old_start < 0 || new_start < 0)
         return -EBADF;
 
-    node = fs_lookup(old_start, oldpath);
+    /* rename 重命名的是链接本身 */
+    node = fs_lookup_nofollow(old_start, oldpath);
     if (node < 0)
-        return -ENOENT;
+        return node;
     if (node == 0)
         return -EACCES;
 
@@ -2728,7 +2949,7 @@ int fs_acct(const char *path)
     int fd, r;
 
     if (path == 0)
-        return 0;
+        return (current_process && current_process->euid != 0) ? -EPERM : 0;
     fd = fs_openat(AT_FDCWD, path, O_RDONLY, 0);
     if (fd < 0)
         return fd;

@@ -22,6 +22,7 @@
 
 #define FS_DIR  1
 #define FS_FILE 2
+#define FS_SYMLINK 3
 
 /* open flags，和 Linux 的数值保持一致，方便以后替换成真正的文件系统 */
 #define O_RDONLY    0x000
@@ -42,6 +43,7 @@
 #define DT_UNKNOWN 0
 #define DT_DIR     4
 #define DT_REG     8
+#define DT_LNK     10
 
 /* Linux 风格错误码（返回值为负） */
 #define ENOENT  2
@@ -110,6 +112,7 @@ struct linux_dirent64 {
 #define EAGAIN  11
 #define ECHILD_ 10
 #define ENAMETOOLONG 36
+#define ELOOP   40
 #define EPIPE   32
 #define ESPIPE  29
 #define ENODEV  19
@@ -181,6 +184,9 @@ int fs_close(int fd);
 int fs_anon_create(int type);
 /* memfd_create：一个不挂在目录里的内存文件节点 */
 int fs_memfd_create(void);
+/* 符号链接：target 是内核串；readlinkat 不跟随最后一个链接 */
+int fs_symlinkat(int dirfd, const char *target, const char *linkpath);
+int fs_readlinkat(int dirfd, const char *path, char *buf, int bufsiz);
 /* fcntl(F_GETFL/F_SETFL)：只暴露 access mode + append/nonblock */
 int fs_getfl(int fd);
 int fs_setfl(int fd, int flags);

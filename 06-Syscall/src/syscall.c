@@ -2062,10 +2062,16 @@ void syscall(void)
                               (int)a2, (const char *)a3);
         break;
 
-    /* 36/37：linkat / symlinkat：没有符号链接和硬链接 */
+    /* 37：linkat 没有硬链接；36：symlinkat 走内存 FS 符号链接 */
     case SYSCALL_linkat:
-    case SYSCALL_symlinkat:
         ret = -ENOSYS;
+        break;
+    case SYSCALL_symlinkat:
+        if (!user_str_ok(a0) || !user_str_ok(a2))
+            ret = -EFAULT;
+        else
+            ret = fs_symlinkat((int)a1, (const char *)a0,
+                               (const char *)a2);
         break;
 
     /* 50：fchdir(fd) */
@@ -2176,9 +2182,13 @@ void syscall(void)
                                      (struct kstat *)a2, (int)a3);
         break;
 
-    /* 78：readlinkat —— 没有符号链接 */
+    /* 78：readlinkat —— 不跟随最后一个链接 */
     case SYSCALL_readlinkat:
-        ret = -ENOENT;
+        if (!user_str_ok(a1))
+            ret = -EFAULT;
+        else
+            ret = fs_readlinkat((int)a0, (const char *)a1,
+                                (char *)a2, (int)a3);
         break;
 
     /* 39/40：umount2 / mount —— 返回成功，测例只检查调用不报错 */
