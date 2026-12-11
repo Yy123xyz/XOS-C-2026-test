@@ -104,10 +104,79 @@ static char *ext4_cwd_ptr(void)
 /* 当前进程的 fd 表 */
 static fs_fd *fdt(void)
 {
-    return current_process ? current_process->fds : 0;
+    return current_process ? current_process->fd_table : 0;
 }
 
 static fs_pipe pipes[FS_MAX_PIPES];
+
+/*
+ * fd 表池：CLONE_FILES 线程共享同一张表，用引用计数管理。
+ * 以前 fd 表内联在 PCB 里，clone 只能复制；于是线程里 open 的 fd
+ * 主线程看不到（libctest pthread_cancel_points 的 shm fd 就是
+ * 这样 close 时报 EBADF）。
+ */
+static fs_fd fd_pool[MAX_PROCESSES][FS_MAX_FDS];
+static uint8 fd_pool_ref[MAX_PROCESSES];
+
+static int fd_pool_slot(fs_fd *t)
+{
+    if (!t)
+        return -1;
+    for (int i = 0; i < MAX_PROCESSES; i++)
+        if (t == fd_pool[i])
+            return i;
+    return -1;
+}
+
+int fs_fd_table_init(struct pcb_s *p)
+{
+    if (!p)
+        return -1;
+    for (int i = 0; i < MAX_PROCESSES; i++) {
+        if (fd_pool_ref[i])
+            continue;
+        fd_pool_ref[i] = 1;
+        memset(fd_pool[i], 0, sizeof(fd_pool[i]));
+        for (int j = 0; j < FS_MAX_FDS; j++)
+            fd_pool[i][j].pipe = -1;
+        p->fd_table = fd_pool[i];
+        return 0;
+    }
+    return -1;
+}
+
+void fs_fd_table_share(struct pcb_s *dst, struct pcb_s *src)
+{
+    int s;
+
+    if (!dst || !src || !src->fd_table)
+        return;
+    dst->fd_table = src->fd_table;
+    s = fd_pool_slot(dst->fd_table);
+    if (s >= 0)
+        fd_pool_ref[s]++;
+}
+
+void fs_fd_table_release(struct pcb_s *p)
+{
+    int s;
+
+    if (!p || !p->fd_table)
+        return;
+    s = fd_pool_slot(p->fd_table);
+    if (s < 0) {
+        p->fd_table = 0;
+        return;
+    }
+    if (fd_pool_ref[s] > 0)
+        fd_pool_ref[s]--;
+    if (fd_pool_ref[s] == 0) {
+        fs_close_all(p);
+        p->fd_table = 0;
+    } else {
+        p->fd_table = 0;
+    }
+}
 
 static int str_equal(const char *a, const char *b)
 {
@@ -269,16 +338,8 @@ void fs_init(void)
         nodes[i].parent = -1;
         nodes[i].size = 0;
     }
-    if (current_process) {
-        for (int i = 0; i < FS_MAX_FDS; i++) {
-            current_process->fds[i].used = 0;
-            current_process->fds[i].kind = FD_KIND_NODE;
-            current_process->fds[i].pipe = -1;
-            current_process->fds[i].ext4_ino = 0;
-            current_process->fds[i].ext4_is_dir = 0;
-            current_process->fds[i].ext4_size = 0;
-        }
-    }
+    if (current_process)
+        fs_fd_table_init(current_process);
     for (int i = 0; i < FS_MAX_PIPES; i++) {
         pipes[i].used = 0;
         pipes[i].readers = 0;
@@ -3036,50 +3097,59 @@ int fs_pipe2(int *fds, int flags)
 }
 
 /* fork：把父进程 fd 表复制给子进程，管道两端引用计数各加一 */
-void fs_copy_fds(struct pcb_s *dst, struct pcb_s *src)
+int fs_copy_fds(struct pcb_s *dst, struct pcb_s *src)
 {
-    if (!dst || !src)
-        return;
+    if (!dst || !src || !src->fd_table)
+        return 0;
+    if (dst->fd_table == src->fd_table)
+        return 0;                  /* 已经共享 */
+
+    if (fs_fd_table_init(dst) != 0)
+        return -1;
 
     for (int i = 0; i < FS_MAX_FDS; i++) {
-        dst->fds[i] = src->fds[i];
-        if (!dst->fds[i].used || dst->fds[i].kind == FD_KIND_NODE)
+        dst->fd_table[i] = src->fd_table[i];
+        if (!dst->fd_table[i].used ||
+            dst->fd_table[i].kind == FD_KIND_NODE)
             continue;
         {
-            int pi = dst->fds[i].pipe;
+            int pi = dst->fd_table[i].pipe;
 
             if (pi < 0 || pi >= FS_MAX_PIPES)
                 continue;
-            if (dst->fds[i].kind == FD_KIND_PIPE_R)
+            if (dst->fd_table[i].kind == FD_KIND_PIPE_R)
                 pipes[pi].readers++;
-            else if (dst->fds[i].kind == FD_KIND_PIPE_W)
+            else if (dst->fd_table[i].kind == FD_KIND_PIPE_W)
                 pipes[pi].writers++;
         }
     }
+    return 0;
 }
 
 /* 进程退出：关闭它打开的 fd，并把管道引用计数减回去 */
 void fs_close_all(struct pcb_s *p)
 {
-    if (!p)
+    if (!p || !p->fd_table)
         return;
 
     /* 0/1/2 若被重定向（dup2 到管道/文件）也要在这里关闭并减引用 */
     for (int i = 0; i < FS_MAX_FDS; i++) {
-        if (!p->fds[i].used)
+        if (!p->fd_table[i].used)
             continue;
-        if (p->fds[i].kind != FD_KIND_NODE) {
-            int pi = p->fds[i].pipe;
+        if (p->fd_table[i].kind != FD_KIND_NODE) {
+            int pi = p->fd_table[i].pipe;
 
             if (pi >= 0 && pi < FS_MAX_PIPES) {
-                if (p->fds[i].kind == FD_KIND_PIPE_R && pipes[pi].readers > 0)
+                if (p->fd_table[i].kind == FD_KIND_PIPE_R &&
+                    pipes[pi].readers > 0)
                     pipes[pi].readers--;
-                if (p->fds[i].kind == FD_KIND_PIPE_W && pipes[pi].writers > 0)
+                if (p->fd_table[i].kind == FD_KIND_PIPE_W &&
+                    pipes[pi].writers > 0)
                     pipes[pi].writers--;
                 if (pipes[pi].readers == 0 && pipes[pi].writers == 0)
                     pipes[pi].used = 0;
             }
         }
-        p->fds[i].used = 0;
+        p->fd_table[i].used = 0;
     }
 }

@@ -1636,15 +1636,17 @@ static int64 syscall_clone(struct trapframe *tf, uint64 flags,
                            uint64 tls, uint64 ctid)
 {
     int pid;
-    int share_vm = (flags & 0x100) != 0;   /* CLONE_VM */
+    int share_vm = (flags & 0x100) != 0;      /* CLONE_VM */
+    int share_files = (flags & 0x400) != 0;   /* CLONE_FILES */
     pcb_t *parent = current_process;
     pcb_t *child;
 
     /*
      * 线程（CLONE_VM）共享页表，只换线程栈；
-     * 普通 clone/fork 复制整个用户地址空间。
+     * CLONE_FILES 线程共享 fd 表（POSIX：线程间 fd 可见）；
+     * 普通 clone/fork 复制整个用户地址空间和 fd 表。
      */
-    pid = fork_process_ex(tf, share_vm, child_stack);
+    pid = fork_process_ex(tf, share_vm, share_files, child_stack);
     if (pid < 0)
         return -1;
 

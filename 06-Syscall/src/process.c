@@ -125,7 +125,7 @@ static void free_proc(pcb_t *p)
     memset(p->mmap_prot, 0, sizeof(p->mmap_prot));
     p->cwd_node = 0;
     p->ext4_cwd[0] = 0;
-    fs_close_all(p);
+    fs_fd_table_release(p);
 }
 
 /*
@@ -174,7 +174,7 @@ void zombie_process(pcb_t *p, int status)
     posix_timer_clear(p);   /* 线程退出后定时器不能再打到一个被复用的 PCB */
     p->itimer_expire = 0;
     p->itimer_interval = 0;
-    fs_close_all(p);   /* 退出时关闭本进程的 fd（Linux 语义） */
+    fs_fd_table_release(p);   /* 退出时关闭本进程的 fd（Linux 语义） */
 
     /*
      * 僵尸进程永远不再回到用户态：立即归还它的用户页和页表。
@@ -615,7 +615,7 @@ void process_cleanup_except(int keep_pid)
             pm_free_pages(p->stack_addr,
                           (int)(p->stack_size / PAGE_SIZE));
 
-        fs_close_all(p);
+        fs_fd_table_release(p);
         memset(p, 0, sizeof(*p));
         p->state = PROC_FREE;
         p->pid = -1;
@@ -990,6 +990,10 @@ int create_process(proc_func_t entry, void *arg) {
 
     memset(pcb, 0, sizeof(*pcb));
     cred_init(pcb, current_process);
+    if (fs_fd_table_init(pcb) != 0) {
+        pm_free_pages(stack_addr, (int)(stack_size / PAGE_SIZE));
+        return -1;
+    }
 
     // uint64 *stack = (uint64 *)(stack_addr + stack_size);
     // *(--stack) = (uint64)arg;  // 参数
@@ -1116,7 +1120,8 @@ static void relocate_kernel_stack(struct trapframe *tf, uint64 lo,
  *   - 内核栈（含 trapframe）复制到新的内核栈；
  *   - 子进程 a0 = 0，父进程拿到子进程 pid。
  */
-int fork_process_ex(struct trapframe *parent_tf, int share_vm, uint64 child_sp)
+int fork_process_ex(struct trapframe *parent_tf, int share_vm, int share_files,
+                    uint64 child_sp)
 {
     uint64 stack_size = 16 * 1024;
     uint64 stack_addr;
@@ -1224,7 +1229,18 @@ int fork_process_ex(struct trapframe *parent_tf, int share_vm, uint64 child_sp)
     child->cwd_node = parent->cwd_node;
     memcpy(child->ext4_cwd, parent->ext4_cwd, FS_PATH_MAX);
 
-    fs_copy_fds(child, parent);
+    /* CLONE_FILES 线程共享 fd 表；普通 fork 复制一份 */
+    if (share_files && parent->fd_table) {
+        fs_fd_table_share(child, parent);
+    } else if (fs_copy_fds(child, parent) != 0) {
+        printf("fork: no fd table slot (parent pid=%d)\n", current_pid);
+        if (child_root && !shared)
+            vm_destroy_root(child_root);
+        pm_free_pages(stack_addr, (int)(stack_size / PAGE_SIZE));
+        child->state = PROC_FREE;
+        child->pid = -1;
+        return -1;
+    }
 
     /*
      * 不要每个 fork/线程都打印：libc-bench 的 2500 线程测试会刷爆
@@ -1238,7 +1254,7 @@ int fork_process_ex(struct trapframe *parent_tf, int share_vm, uint64 child_sp)
 
 int fork_process(struct trapframe *parent_tf)
 {
-    return fork_process_ex(parent_tf, 0, 0);
+    return fork_process_ex(parent_tf, 0, 0, 0);
 }
 
 void yield(void) {

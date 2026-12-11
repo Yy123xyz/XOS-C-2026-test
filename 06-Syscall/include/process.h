@@ -112,8 +112,11 @@ typedef struct pcb_s {
     /* 每个 mmap 页的 prot（低 3 位），用于按需分页时建 PTE */
     uint8 mmap_prot[16384];
 
-    /* 本进程的打开文件表（fork 时复制，退出时关闭） */
-    fs_fd fds[FS_MAX_FDS];
+    /*
+     * 本进程的打开文件表：fork 时复制，CLONE_FILES 线程共享
+     * （共享时多个 pcb 指向同一张表，由 fs.c 的引用计数回收）。
+     */
+    fs_fd *fd_table;
 
     /*
      * 每进程的当前目录（POSIX：chdir 只影响调用者）。
@@ -155,9 +158,9 @@ void init_process_management(void);
 int create_process(proc_func_t entry, void *arg);
 int create_user_process(uint64 entry, uint64 sp, uint64 *root);
 int fork_process(struct trapframe *parent_tf);
-/* share_vm 非 0：clone(CLONE_VM) 线程，共享页表；child_sp 为线程栈 */
+/* share_vm：CLONE_VM 线程共享页表；share_files：CLONE_FILES 共享 fd 表 */
 int fork_process_ex(struct trapframe *parent_tf, int share_vm,
-                    uint64 child_sp);
+                    int share_files, uint64 child_sp);
 void yield(void);
 void scheduler(void);
 void context_switch_to_idle(void);

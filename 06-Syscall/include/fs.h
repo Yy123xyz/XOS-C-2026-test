@@ -281,7 +281,11 @@ int fs_acct(const char *path);
 
 /* 进程生命周期钩子：fork 时复制 fd 表，退出时关闭本进程所有 fd */
 struct pcb_s;
-void fs_copy_fds(struct pcb_s *dst, struct pcb_s *src);
+int fs_copy_fds(struct pcb_s *dst, struct pcb_s *src);
 void fs_close_all(struct pcb_s *p);
+/* 线程（CLONE_FILES）共享同一份 fd 表，引用计数管理 */
+int fs_fd_table_init(struct pcb_s *p);
+void fs_fd_table_share(struct pcb_s *dst, struct pcb_s *src);
+void fs_fd_table_release(struct pcb_s *p);
 
 #endif /* FS_H */
