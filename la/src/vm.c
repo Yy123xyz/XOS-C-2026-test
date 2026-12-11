@@ -81,6 +81,51 @@ uint64 la_pte_lookup(uint64 root, uint64 va)
     return (t0[i0] & PTE_V) ? t0[i0] : 0;
 }
 
+/*
+ * 释放一个用户地址空间根：逐级遍历三级页表，归还 PLV=3 的数据页
+ * 和页表页本身。内核映射（UART，PLV=0）跳过。
+ * 调用时 CPU 处于 DA=1/PG=0，所有页表都是物理地址，直接访问安全。
+ */
+void la_free_user_root(uint64 root)
+{
+    uint64 *t2;
+    int i, j, k;
+
+    if (!root)
+        return;
+    t2 = (uint64 *)root;
+    for (i = 0; i < 512; i++) {
+        uint64 e2 = t2[i];
+        uint64 t1pa;
+        uint64 *t1;
+
+        if (!(e2 & PTE_V))
+            continue;
+        t1pa = e2 & 0x0000fffffffff000ULL;
+        t1 = (uint64 *)t1pa;
+        for (j = 0; j < 512; j++) {
+            uint64 e1 = t1[j];
+            uint64 t0pa;
+            uint64 *t0;
+
+            if (!(e1 & PTE_V))
+                continue;
+            t0pa = e1 & 0x0000fffffffff000ULL;
+            t0 = (uint64 *)t0pa;
+            for (k = 0; k < 512; k++) {
+                uint64 pte = t0[k];
+
+                /* 物理地址只取低 48 位；高位的 NX 等标志必须剥掉 */
+                if ((pte & PTE_V) && (((pte >> 2) & 3) == 3))
+                    pmm_free_page(pte & 0x0000fffffffff000ULL);
+            }
+            pmm_free_page(t0pa);
+        }
+        pmm_free_page(t1pa);
+    }
+    pmm_free_page(root);
+}
+
 uint64 la_va_to_pa(uint64 va)
 {
     uint64 pte = la_pte_lookup(la_pgd_root, va);
@@ -340,6 +385,7 @@ static void la_launch(uint64 root, uint64 entry, uint64 sp)
  */
 void la_poweroff(void)
 {
+    pmm_print_stats();
     *(volatile unsigned char *)(0x100e001cUL) = 0x34;
     for (;;)
         __asm__ volatile("idle 0");

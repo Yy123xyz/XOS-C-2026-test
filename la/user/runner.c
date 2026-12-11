@@ -49,6 +49,11 @@ static long sys_wait4(long pid, int *status)
     return sc5(260, pid, (long)status, 0, 0);
 }
 
+static long sys_faccessat(const char *p)
+{
+    return sc5(48, -100, (long)p, 0, 0);
+}
+
 static void sys_exit(int code)
 {
     sc5(93, code, 0, 0, 0);
@@ -230,14 +235,58 @@ static void run_busybox(const char *root, const char *suffix)
         sys_wait4(pid, &st);
 }
 
+/*
+ * 跑官方镜像里的整组脚本（libctest/libcbench/lmbench/iozone/
+ * cyclictest）。脚本自己打印 GROUP START/END 和 testcase 行。
+ * 脚本不存在（本地小镜像）就直接跳过。
+ */
+static void run_group_script(const char *root, const char *name)
+{
+    int pid, st = 0;
+
+    if (sys_chdir(root) < 0)
+        return;
+    if (sys_faccessat(name) < 0)
+        return;
+
+    pid = (int)sys_clone();
+    if (pid == 0) {
+        app(path, root);
+        app(path + slen(path), "/busybox");
+        app(argv0, "busybox");
+        argv[0] = argv0;
+        argv[1] = (char *)"sh";
+        argv[2] = (char *)name;
+        argv[3] = 0;
+        sys_execve(path, argv, envp);
+        sys_exit(127);
+    }
+    if (pid > 0)
+        sys_wait4(pid, &st);
+}
+
 void _start(void)
 {
+    /* 与官方 run-all.sh 一致：每组先 glibc 再 musl，保证一组出问题
+     * 时另一列的基础组已经拿到分。 */
     run_variant("/glibc", "-glibc");
-    run_lua("/glibc", "-glibc");
-    run_busybox("/glibc", "-glibc");
     run_variant("/musl", "-musl");
+    run_lua("/glibc", "-glibc");
     run_lua("/musl", "-musl");
+    run_busybox("/glibc", "-glibc");
     run_busybox("/musl", "-musl");
+
+    /* 便宜且稳的先跑；libctest-musl 是 LA 最大的一块，放在长组前面 */
+    run_group_script("/glibc", "libcbench_testcode.sh");
+    run_group_script("/musl", "libcbench_testcode.sh");
+    run_group_script("/musl", "libctest_testcode.sh");
+    run_group_script("/glibc", "lmbench_testcode.sh");
+    run_group_script("/musl", "lmbench_testcode.sh");
+    run_group_script("/glibc", "iozone_testcode.sh");
+    run_group_script("/musl", "iozone_testcode.sh");
+    run_group_script("/glibc", "cyclictest_testcode.sh");
+    run_group_script("/musl", "cyclictest_testcode.sh");
+
     puts("LA RUNNER DONE\n");
     sys_exit(0);
 }

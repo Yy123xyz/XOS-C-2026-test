@@ -177,6 +177,9 @@ static inline void uart_puthex(uint64 v)
 
 /* pmm.c */
 uint64 pmm_alloc_page(void);
+void pmm_free_page(uint64 p);
+void pmm_print_stats(void);
+void la_free_user_root(uint64 root);
 
 /* vm.c */
 void la_copy_user(void *dst, uint64 uva, uint64 len);

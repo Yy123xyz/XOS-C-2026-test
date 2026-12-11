@@ -283,6 +283,7 @@ int proc_exec(volatile uint64 *tf, uint64 path_uva, uint64 argv_uva,
     char path[128];
     char rpath[160];
     uint64 root, entry, phdr_va = 0, brk_end = 0, at_base = 0, at_entry = 0;
+    uint64 old_root;
     int phnum = 0, phent = 0;
     int argc = 0, envc = 0, i;
 
@@ -347,6 +348,7 @@ int proc_exec(volatile uint64 *tf, uint64 path_uva, uint64 argv_uva,
         }
     }
 
+    old_root = procs[current].root;
     procs[current].root = root;
     fs_la_set_brk(brk_end);
     {
@@ -358,6 +360,9 @@ int proc_exec(volatile uint64 *tf, uint64 path_uva, uint64 argv_uva,
         csr_write(CSR_PGDH, 0);
         __asm__ volatile("invtlb 0, $zero, $zero" ::: "memory");
         la_tlb_prefill_kernel();
+
+        if (old_root && old_root != root)
+            la_free_user_root(old_root);
 
         for (i = 0; i < TF_BYTES / 8; i++)
             tf[i] = 0;
@@ -406,6 +411,16 @@ void proc_exit(volatile uint64 *tf, int status)
         procs[pp].block_wait = 0;
         procs[pp].state = P_READY;
         procs[current].state = P_FREE;
+    }
+
+    /* 归还退出进程的用户页和页表，否则每次 exec/fork 都会永久
+     * 泄漏一份地址空间，跑满测试组之前就把 1GB PMM 耗尽。 */
+    {
+        uint64 r = procs[current].root;
+
+        procs[current].root = 0;
+        if (r)
+            la_free_user_root(r);
     }
 
     /* 切换后必须返回，让 trap.S 用新的 tf ertn；
