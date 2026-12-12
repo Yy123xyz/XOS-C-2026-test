@@ -29,6 +29,7 @@ struct la_fd {
     int sock_type;
     int sock_listening;
     int sock_bound;
+    int cloexec;                       /* fcntl(F_SETFD) 的 FD_CLOEXEC */
 };
 
 struct pipe_s {
@@ -2028,6 +2029,7 @@ long fs_la_dup(int fd)
     if (nfd < 0)
         return -24;
     f[nfd] = f[fd];
+    f[nfd].cloexec = 0;                /* F_DUPFD 清除 FD_CLOEXEC */
     if (f[fd].kind == LA_FD_PIPE_R && pipes[f[fd].ino].used)
         pipes[f[fd].ino].readers++;
     if (f[fd].kind == LA_FD_PIPE_W && pipes[f[fd].ino].used)
@@ -2048,6 +2050,7 @@ long fs_la_dup2(int oldfd, int newfd)
     if (f[newfd].used)
         close_fd_entry(f, newfd);
     f[newfd] = f[oldfd];
+    f[newfd].cloexec = 0;              /* dup2 默认清除 FD_CLOEXEC */
     if (f[oldfd].kind == LA_FD_PIPE_R && pipes[f[oldfd].ino].used)
         pipes[f[oldfd].ino].readers++;
     if (f[oldfd].kind == LA_FD_PIPE_W && pipes[f[oldfd].ino].used)
@@ -2078,13 +2081,14 @@ long fs_la_fcntl(int fd, int cmd, int arg)
         return nfd;
     }
     case 1:                            /* F_GETFD */
-        return 0;
+        return f[fd].cloexec;
     case 2:                            /* F_SETFD */
+        f[fd].cloexec = arg & 1;
         return 0;
     case 3:                            /* F_GETFL */
-        return f[fd].flags & 0x803;
-    case 4:                            /* F_SETFL */
-        f[fd].flags = (f[fd].flags & ~0x803) | (arg & 0x803);
+        return f[fd].flags & 0xC03;
+    case 4:                            /* F_SETFL：只改可变位，保留访问模式 */
+        f[fd].flags = (f[fd].flags & ~0xC00) | (arg & 0xC00);
         return 0;
     default:
         return -22;

@@ -295,6 +295,11 @@ int proc_setresuid(uint32 r, uint32 e, uint32 s);
 int proc_setresgid(uint32 r, uint32 e, uint32 s);
 int proc_setreuid(uint32 r, uint32 e);
 int proc_setregid(uint32 r, uint32 e);
+/* rt_sigprocmask / rt_sigaction 的每进程状态 */
+uint64 proc_sigmask(void);
+void proc_set_sigmask(uint64 m);
+uint64 proc_sighand(int sig);
+void proc_set_sighand(int sig, uint64 h);
 void la_tlb_refill_c(void);
 
 #endif

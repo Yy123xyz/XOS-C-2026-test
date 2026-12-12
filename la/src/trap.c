@@ -498,10 +498,50 @@ static void do_syscall(volatile uint64 *tf)
     case SYS_mount:
     case SYS_umount2:
     case SYS_ioctl:
-    case SYS_rt_sigaction:
-    case SYS_rt_sigprocmask:
         ret = 0;
         break;
+    case SYS_rt_sigaction: {
+        uint64 old;
+
+        if (a0 == 0 || a0 >= 65 || a3 < 8) {
+            ret = -22;
+            break;
+        }
+        old = proc_sighand((int)a0);
+        if (a2)
+            la_put_user(a2, old, 8);
+        if (a1)
+            proc_set_sighand((int)a0, la_get_user(a1, 8));
+        ret = 0;
+        break;
+    }
+    case SYS_rt_sigprocmask: {
+        uint64 cur = proc_sigmask(), s;
+
+        if (a3 < 8) {              /* glibc 可能传 128 字节用户 sigset_t */
+            ret = -22;
+            break;
+        }
+        if (a2)
+            la_put_user(a2, cur, 8);
+        if (a1) {
+            s = la_get_user(a1, 8);
+            if ((int)a0 == 0)
+                cur |= s;
+            else if ((int)a0 == 1)
+                cur &= ~s;
+            else if ((int)a0 == 2)
+                cur = s;
+            else {
+                ret = -22;
+                break;
+            }
+            /* SIGKILL/SIGSTOP 不可屏蔽 */
+            proc_set_sigmask(cur & ~((1UL << 8) | (1UL << 18)));
+        }
+        ret = 0;
+        break;
+    }
     case SYS_rt_sigtimedwait: {
         long r = do_sigtimedwait(a0, a2);
 

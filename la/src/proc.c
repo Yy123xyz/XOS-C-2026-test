@@ -19,6 +19,8 @@ struct proc {
     int block_wait;                    /* 1=阻塞在 wait4，别被管道唤醒 */
     uint32 uid, euid, suid;            /* 凭据：LTP access01 会 setuid(65534) */
     uint32 gid, egid, sgid;
+    uint64 sigmask;                    /* rt_sigprocmask 的当前屏蔽字 */
+    uint64 sighand[65];                /* rt_sigaction 的 handler 指针 */
 };
 
 static struct proc procs[MAX_PROCS];
@@ -61,6 +63,7 @@ void proc_init(uint64 root, uint64 entry)
     procs[0].wait_pid = 0;
     procs[0].uid = procs[0].euid = procs[0].suid = 0;
     procs[0].gid = procs[0].egid = procs[0].sgid = 0;
+    procs[0].sigmask = 0;
     current = 0;
     fs_la_init();
     la_pgd_root = root;
@@ -279,6 +282,9 @@ int proc_fork(volatile uint64 *tf, uint64 stack)
     procs[i].gid = procs[current].gid;
     procs[i].egid = procs[current].egid;
     procs[i].sgid = procs[current].sgid;
+    procs[i].sigmask = procs[current].sigmask;
+    for (int h = 0; h < 65; h++)
+        procs[i].sighand[h] = procs[current].sighand[h];
     fs_la_after_fork(current, i);
     {
         volatile uint64 *ctf = tf_slot(i);
@@ -912,4 +918,30 @@ int proc_setregid(uint32 r, uint32 e)
         procs[current].sgid = e;
     }
     return 0;
+}
+
+/* rt_sigprocmask / rt_sigaction 的每进程状态（内核不投递信号，但
+ * glibc 的 sigsetjmp 正确性依赖屏蔽字的读写） */
+uint64 proc_sigmask(void)
+{
+    return procs[current].sigmask;
+}
+
+void proc_set_sigmask(uint64 m)
+{
+    procs[current].sigmask = m;
+}
+
+uint64 proc_sighand(int sig)
+{
+    if (sig < 0 || sig >= 65)
+        return 0;
+    return procs[current].sighand[sig];
+}
+
+void proc_set_sighand(int sig, uint64 h)
+{
+    if (sig < 0 || sig >= 65)
+        return;
+    procs[current].sighand[sig] = h;
 }
