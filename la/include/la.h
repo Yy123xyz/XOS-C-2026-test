@@ -126,12 +126,24 @@ long fs_la_pipe2(uint64 fds_uva, int flags);
 long fs_la_dup(int fd);
 long fs_la_dup2(int oldfd, int newfd);
 long fs_la_fcntl(int fd, int cmd, int arg);
+/* 最小 socket 层（LTP accept/bind/getsockname 错误路径） */
+long fs_la_socket(int domain, int type, int proto);
+long fs_la_socket_bind(int fd, uint64 addr, int len);
+long fs_la_socket_listen(int fd, int backlog);
+long fs_la_socket_accept(int fd, uint64 addr, uint64 alen, int flags);
+long fs_la_socket_connect(int fd, uint64 addr, int len);
+long fs_la_socket_getname(int fd, uint64 addr, uint64 alen, int peer);
+long fs_la_socket_opt(int fd, int level, int optname, uint64 val, uint64 len,
+                      int get);
+long fs_la_socket_io(int fd, uint64 buf, uint64 len, int flags, int is_send);
 long fs_la_chdir(uint64 path_uva);
 long fs_la_getcwd(uint64 buf_uva, uint64 len);
 long fs_la_mkdirat(int dirfd, uint64 path_uva, int mode);
 long fs_la_mknodat(int dirfd, uint64 path_uva, int mode, int dev);
 /* 符号链接：symlink01-03/readlink/access02 等依赖 */
 long fs_la_symlinkat(uint64 target_uva, int dirfd, uint64 path_uva);
+long fs_la_linkat(int olddirfd, uint64 old_uva, int newdirfd, uint64 new_uva,
+                  int flags);
 long fs_la_readlinkat(int dirfd, uint64 path_uva, uint64 buf_uva, uint64 len);
 long fs_la_unlinkat(uint64 path_uva, int flags);
 long fs_la_rename(uint64 old_uva, uint64 new_uva);
@@ -229,12 +241,16 @@ int la_load_elf_image(const void *img, uint64 size, uint64 *out_root,
 uint64 la_vm_copy_root(uint64 src_root);
 /* SysV 共享内存：fork 时该 VA 区间要共享物理页（iozone -t 4 需要） */
 void la_vm_mark_shared(uint64 va, uint64 len);
+/* PROT_NONE 映射区间：syscall 参数校验时按 EFAULT 处理 */
+void la_vm_mark_prot_none(uint64 va, uint64 len);
+void la_vm_clear_prot_none(void);
 /* SysV shm 最小实现（shmget/shmat/shmctl/shmdt） */
 long fs_la_shmget(int key, uint64 size, int flags);
 uint64 fs_la_shmat(int shmid, uint64 addr, int flags);
 long fs_la_shmctl(int shmid, int cmd, uint64 buf);
 void la_put_user(uint64 uva, uint64 val, int len);
 uint64 la_get_user(uint64 uva, int len);
+int la_user_ok(uint64 uva);
 /* 批量内核 -> 用户拷贝（按页翻译，避免逐字节查页表） */
 void la_put_user_buf(uint64 uva, const void *src, uint64 len);
 

@@ -3,7 +3,7 @@
 #include "string.h"
 
 enum { LA_FD_FREE, LA_FD_CONSOLE, LA_FD_EXT4, LA_FD_PIPE_R, LA_FD_PIPE_W,
-       LA_FD_MEM, LA_FD_NULL, LA_FD_ZERO };
+       LA_FD_MEM, LA_FD_NULL, LA_FD_ZERO, LA_FD_SOCK };
 
 #define LA_MAX_PIPES 64
 #define PIPE_SIZE    4096
@@ -24,6 +24,11 @@ struct la_fd {
     uint64 size;
     int isdir;
     int flags;
+    /* 最小 socket 层（LTP accept/bind/getsockname 错误路径） */
+    int sock_family;
+    int sock_type;
+    int sock_listening;
+    int sock_bound;
 };
 
 struct pipe_s {
@@ -43,6 +48,7 @@ struct mem_node {
     uint64 mtime_sec, mtime_nsec;
     uint16 mode;       /* 权限位；LTP access/chmod 依赖 */
     uint16 ftype;      /* 0120000=symlink、0010000=FIFO 等；0 表示普通文件/目录 */
+    uint16 nlink;      /* 硬链接数（link02 检查 st_nlink） */
     uint32 uid, gid;
     char target[128];  /* symlink 目标 */
 };
@@ -240,6 +246,8 @@ void fs_la_set_brk(uint64 v)
 
 static void mem_bootstrap(void);
 static struct mem_node *mem_find(const char *path);
+static int la_create_check(const char *path);
+long fs_la_socket_io(int fd, uint64 buf, uint64 len, int flags, int is_send);
 
 void fs_la_init(void)
 {
@@ -262,7 +270,7 @@ void fs_la_after_fork(int parent, int child)
     for (i = 0; i < LA_MAX_FDS; i++) {
         fdtab[child][i] = fdtab[parent][i];
         if (fdtab[child][i].used &&
-            fdtab[child][i].kind >= LA_FD_PIPE_R) {
+            (fdtab[child][i].kind == LA_FD_PIPE_R || fdtab[child][i].kind == LA_FD_PIPE_W)) {
             int pi = fdtab[child][i].ino;
 
             if (pi < LA_MAX_PIPES) {
@@ -285,6 +293,8 @@ void fs_la_on_exec(void)
     int i;
     int pi = proc_index();
 
+    la_vm_clear_prot_none();
+
     for (i = 3; i < LA_MAX_FDS; i++)
         if (fdtab[pi][i].used)
             close_fd_entry(&fdtab[pi][0], i);
@@ -296,7 +306,7 @@ void fs_la_on_exit(void)
     int i;
 
     for (i = 0; i < LA_MAX_FDS; i++) {
-        if (f[i].used && f[i].kind >= LA_FD_PIPE_R) {
+        if (f[i].used && (f[i].kind == LA_FD_PIPE_R || f[i].kind == LA_FD_PIPE_W)) {
             int pi = f[i].ino;
 
             if (pi < LA_MAX_PIPES) {
@@ -322,7 +332,7 @@ void fs_la_kill_proc(int idx)
     for (i = 0; i < LA_MAX_FDS; i++) {
         volatile struct la_fd *f = &fdtab[idx][i];
 
-        if (f->used && f->kind >= LA_FD_PIPE_R) {
+        if (f->used && (f->kind == LA_FD_PIPE_R || f->kind == LA_FD_PIPE_W)) {
             int pi = f->ino;
 
             if (pi < LA_MAX_PIPES) {
@@ -349,6 +359,28 @@ static void copy_raw(char *dst, uint64 uva, int max)
             return;
     }
     dst[max - 1] = 0;
+}
+
+/*
+ * 带校验的字符串拷贝：未映射地址 -> EFAULT，超长 -> ENAMETOOLONG。
+ * symlink03 的 EFAULT/ENAMETOOLONG 用例依赖这个。
+ */
+static int copy_raw_chk(char *dst, uint64 uva, int max)
+{
+    int i;
+
+    if (!la_user_ok(uva))
+        return -14;
+    for (i = 0; i < max - 1; i++) {
+        if (((uva + (uint64)i) & (PAGE_SIZE - 1)) == 0 && i &&
+            !la_user_ok(uva + (uint64)i))
+            return -14;
+        dst[i] = (char)la_get_user(uva + i, 1);
+        if (!dst[i])
+            return 0;
+    }
+    dst[max - 1] = 0;
+    return -36;
 }
 
 static void normalize_path(const char *src, char *dst, int max)
@@ -563,6 +595,7 @@ static struct mem_node *mem_create(const char *path, int isdir)
             mems[i].mtime_nsec = 0;
             mems[i].mode = isdir ? 0755 : 0644;
             mems[i].ftype = 0;
+            mems[i].nlink = 1;
             mems[i].target[0] = 0;
             mems[i].uid = proc_euid();
             mems[i].gid = proc_egid();
@@ -661,6 +694,15 @@ static void mem_bootstrap(void)
     /* 临时目录：glibc tmpfile/mkstemp、LTP 都要用 */
     if (!mem_find("/tmp"))
         mem_create("/tmp", 1);
+    {
+        struct mem_node *tp = mem_find("/tmp");
+
+        if (tp) {
+            tp->mode = 01777;          /* 带 sticky 的 /tmp，nobody 也能建临时目录 */
+            tp->uid = 0;
+            tp->gid = 0;
+        }
+    }
 
     /*
      * /etc/passwd、/etc/group：LTP 的 tst_test 一开跑就
@@ -820,7 +862,9 @@ int fs_la_get_nofile(void)
 {
     int lim = fd_limit[proc_index()];
 
-    return lim > 0 ? lim : 1024;
+    /* 默认值必须与 fd 表一致：dup03 用 sysconf(_SC_OPEN_MAX) 填满
+     * 描述符表后要求 EMFILE；报 1024 会让它中途 SAFE_DUP 失败 TBROK。 */
+    return lim > 0 ? lim : LA_MAX_FDS;
 }
 
 static int alloc_fd(void)
@@ -841,7 +885,7 @@ static int alloc_fd(void)
 
 static void close_fd_entry(volatile struct la_fd *f, int fd)
 {
-    if (f[fd].used && f[fd].kind >= LA_FD_PIPE_R) {
+    if (f[fd].used && (f[fd].kind == LA_FD_PIPE_R || f[fd].kind == LA_FD_PIPE_W)) {
         int pi = f[fd].ino;
 
         if (pi < LA_MAX_PIPES) {
@@ -870,6 +914,12 @@ long fs_la_openat(int dirfd, uint64 path_uva, int flags, int mode)
     resolve_path(path, sizeof(path), raw);
     if (mem_resolve_links(path, 1) < 0)
         return -40;
+    if (flags & 0x40) {                /* O_CREAT：父目录 W|X（nobody 用例） */
+        long ce = la_create_check(path);
+
+        if (ce < 0)
+            return ce;
+    }
 
     /*
      * /dev/null、/dev/zero：基本测例、libc-test、busybox 都会用到。
@@ -1057,6 +1107,8 @@ long fs_la_read(int fd, uint64 buf_uva, uint64 len)
             la_put_user(buf_uva + i, 0, 1);
         return (long)len;
     }
+    if (f[fd].kind == LA_FD_SOCK)
+        return fs_la_socket_io(fd, buf_uva, len, 0, 0);
 
     if (f[fd].kind == LA_FD_PIPE_R) {
         struct pipe_s *pp = &pipes[f[fd].ino];
@@ -1143,6 +1195,8 @@ long fs_la_write(int fd, uint64 buf_uva, uint64 len)
     }
     if (f[fd].kind == LA_FD_NULL || f[fd].kind == LA_FD_ZERO)
         return (long)len;              /* 丢弃写入 */
+    if (f[fd].kind == LA_FD_SOCK)
+        return fs_la_socket_io(fd, buf_uva, len, 0, 1);
 
     if (f[fd].kind == LA_FD_PIPE_W) {
         struct pipe_s *pp = &pipes[f[fd].ino];
@@ -1226,7 +1280,8 @@ long fs_la_lseek(int fd, int64 off, int whence)
     else if (whence == 1)
         base = (int64)f[fd].off;
     else if (whence == 2)
-        base = (int64)f[fd].size;
+        base = (int64)(f[fd].kind == LA_FD_MEM ?
+                       mems[f[fd].ino].size : f[fd].size);
     else
         return -22;
     if (base + off < 0)
@@ -1255,6 +1310,7 @@ static void fill_stat_mem(struct kstat_la *st, uint32 ino, int isdir,
     if (m) {
         st->st_mode = (m->ftype ? m->ftype :
                        (isdir ? 0040000 : 0100000)) | (m->mode & 07777);
+        st->st_nlink = isdir ? 2 : (m->nlink ? m->nlink : 1);
         st->st_uid = m->uid;
         st->st_gid = m->gid;
         st->st_atime = (int64)m->atime_sec;
@@ -1282,8 +1338,10 @@ long fs_la_fstat(int fd, uint64 st_uva)
         return -9;
     if (f[fd].kind == LA_FD_EXT4 || f[fd].kind == LA_FD_MEM) {
         if (f[fd].kind == LA_FD_MEM) {
-            fill_stat_mem(&st, f[fd].ino, f[fd].isdir, f[fd].size,
-                          &mems[f[fd].ino]);
+            struct mem_node *m = &mems[f[fd].ino];
+
+            /* size 必须读节点实时值：fstat02 写 1024 字节后 fstat */
+            fill_stat_mem(&st, f[fd].ino, f[fd].isdir, m->size, m);
         } else {
             fill_stat(&st, f[fd].ino, f[fd].isdir, f[fd].size);
         }
@@ -1385,6 +1443,9 @@ long fs_la_statx(int dirfd, uint64 path_uva, int flags, uint32 mask,
             return -9;
         if (f[dirfd].kind == LA_FD_CONSOLE)
             return put_statx(stx_uva, 0, 0, 0);
+        if (f[dirfd].kind == LA_FD_MEM)
+            return put_statx(stx_uva, f[dirfd].ino, f[dirfd].isdir,
+                             (uint64)mems[f[dirfd].ino].size);
         return put_statx(stx_uva, f[dirfd].ino, f[dirfd].isdir,
                          f[dirfd].size);
     }
@@ -1507,6 +1568,36 @@ static int la_path_perm(const char *path, int mask, uint32 uid, uint32 gid,
             return ((mask & 2) && !is_root) ? -13 : 0;
     }
     return -2;
+}
+
+/*
+ * 创建节点前检查父目录：中间分量必须是目录（ENOTDIR），且当前
+ * 用户对父目录有 W|X（EACCES）。root 按 POSIX 语义放行（位仍可写）。
+ */
+static int la_create_check(const char *path)
+{
+    char parent[160];
+    int k = (int)strlen(path) - 1;
+    int uid = (int)proc_uid();
+    int gid = (int)proc_gid();
+
+    while (k > 0 && path[k] != '/')
+        k--;
+    if (k <= 0) {
+        parent[0] = '/';
+        parent[1] = 0;
+    } else {
+        for (int i = 0; i < k; i++)
+            parent[i] = path[i];
+        parent[k] = 0;
+    }
+    {
+        struct mem_node *pm = mem_find(parent);
+
+        if (pm && !pm->isdir)
+            return -20;                /* ENOTDIR：父路径是普通文件 */
+    }
+    return la_path_perm(parent, 3, (uint32)uid, (uint32)gid, uid == 0);
 }
 
 long fs_la_access(uint64 path_uva, int mode)
@@ -1734,6 +1825,198 @@ long fs_la_pipe2(uint64 fds_uva, int flags)
     return 0;
 }
 
+/* -------------------- 最小 socket 层 -------------------- */
+
+static int sock_chk(int fd)
+{
+    volatile struct la_fd *f = cur_fds();
+
+    if (fd < 0 || fd >= LA_MAX_FDS || !f[fd].used)
+        return -9;
+    if (f[fd].kind != LA_FD_SOCK)
+        return -88;                    /* ENOTSOCK */
+    return 0;
+}
+
+long fs_la_socket(int domain, int type, int proto)
+{
+    volatile struct la_fd *f;
+    int fd, t = type & 0xff;
+
+    (void)proto;
+    if (domain != 1 && domain != 2 && domain != 10 && domain != 16)
+        return -97;                    /* EAFNOSUPPORT */
+    if (t < 1 || t > 3)
+        return -94;                    /* ESOCKTNOSUPPORT */
+    fd = alloc_fd();
+    if (fd < 0)
+        return -24;
+    f = cur_fds();
+    f[fd].kind = LA_FD_SOCK;
+    f[fd].ino = 0;
+    f[fd].off = 0;
+    f[fd].size = 0;
+    f[fd].isdir = 0;
+    f[fd].flags = (type & 0x800) ? 0x800 : 0;
+    f[fd].sock_family = domain;
+    f[fd].sock_type = t;
+    f[fd].sock_listening = 0;
+    f[fd].sock_bound = 0;
+    return fd;
+}
+
+long fs_la_socket_bind(int fd, uint64 addr, int len)
+{
+    volatile struct la_fd *f = cur_fds();
+    int r = sock_chk(fd);
+    uint32 fam;
+
+    if (r)
+        return r;
+    if (!addr || !la_user_ok(addr))
+        return -14;
+    if (len < 2)
+        return -22;
+    fam = (uint32)la_get_user(addr, 2);
+    if (fam != (uint32)f[fd].sock_family)
+        return -97;                    /* EAFNOSUPPORT */
+    if (fam == 2) {                    /* AF_INET */
+        uint32 port, ip;
+
+        if (len < 16)
+            return -22;
+        port = ((uint32)la_get_user(addr + 2, 1) << 8) |
+               (uint32)la_get_user(addr + 3, 1);
+        if (port != 0 && port < 1024 && proc_euid() != 0)
+            return -13;                /* EACCES：非 root 绑特权端口 */
+        ip = (uint32)la_get_user(addr + 4, 1) |
+             ((uint32)la_get_user(addr + 5, 1) << 8) |
+             ((uint32)la_get_user(addr + 6, 1) << 16) |
+             ((uint32)la_get_user(addr + 7, 1) << 24);
+        if (ip != 0 && ip != 0x0100007f)
+            return -99;                /* EADDRNOTAVAIL */
+    } else if (fam == 1) {             /* AF_UNIX */
+        if (len <= 2)
+            return -22;
+    }
+    f[fd].sock_bound = 1;
+    return 0;
+}
+
+long fs_la_socket_listen(int fd, int backlog)
+{
+    int r = sock_chk(fd);
+
+    (void)backlog;
+    if (r)
+        return r;
+    cur_fds()[fd].sock_listening = 1;
+    return 0;
+}
+
+long fs_la_socket_accept(int fd, uint64 addr, uint64 alen, int flags)
+{
+    volatile struct la_fd *f = cur_fds();
+    int r = sock_chk(fd);
+
+    if (r)
+        return r;
+    if (flags & ~(0x800 | 0x80000))
+        return -22;
+    if (!f[fd].sock_listening)
+        return -22;                    /* EINVAL：未 listen */
+    if ((addr && !la_user_ok(addr)) || (alen && !la_user_ok(alen)))
+        return -14;
+    /* 没有真实连接队列：监听队列为空，非阻塞返回 EAGAIN */
+    return -11;
+}
+
+long fs_la_socket_connect(int fd, uint64 addr, int len)
+{
+    volatile struct la_fd *f = cur_fds();
+    int r = sock_chk(fd);
+
+    if (r)
+        return r;
+    if (!addr || !la_user_ok(addr) || len < 2)
+        return -22;
+    if (f[fd].sock_bound < 2)
+        f[fd].sock_bound = 2;          /* 假装连上 */
+    return 0;
+}
+
+long fs_la_socket_getname(int fd, uint64 addr, uint64 alen, int peer)
+{
+    volatile struct la_fd *f = cur_fds();
+    int r = sock_chk(fd);
+    int len, out;
+
+    if (r)
+        return r;
+    if (!addr || !alen || !la_user_ok(addr) || !la_user_ok(alen))
+        return -14;
+    if (peer && f[fd].sock_bound < 2)
+        return -107;                   /* ENOTCONN */
+    len = (int)la_get_user(alen, 4);
+    if (len < 0)
+        return -22;
+    out = f[fd].sock_family == 2 ? 16 :
+          f[fd].sock_family == 10 ? 28 : 2;
+    if (len < out)
+        out = len;
+    for (int i = 0; i < out; i++)
+        la_put_user(addr + (uint64)i, 0, 1);
+    la_put_user(addr, (uint64)f[fd].sock_family, 2);
+    la_put_user(alen, (uint64)(f[fd].sock_family == 2 ? 16 :
+                               f[fd].sock_family == 10 ? 28 : 2), 4);
+    return 0;
+}
+
+long fs_la_socket_opt(int fd, int level, int optname, uint64 val, uint64 len,
+                      int get)
+{
+    int r = sock_chk(fd);
+
+    if (r)
+        return r;
+    if (get) {
+        volatile struct la_fd *f = cur_fds();
+
+        if (!val || !len || !la_user_ok(val) || !la_user_ok(len))
+            return -14;
+        if (level == 1 && optname == 3) {    /* SOL_SOCKET/SO_TYPE */
+            la_put_user(val, (uint64)f[fd].sock_type, 4);
+            la_put_user(len, 4, 4);
+            return 0;
+        }
+        la_put_user(val, 0, 4);
+        la_put_user(len, 0, 4);
+        return 0;
+    }
+    return 0;
+}
+
+/* sendto/recvfrom/send/recv：UDP 假装发送成功，无队列时 EAGAIN */
+long fs_la_socket_io(int fd, uint64 buf, uint64 len, int flags, int is_send)
+{
+    volatile struct la_fd *f = cur_fds();
+    int r = sock_chk(fd);
+
+    (void)flags;
+    if (r)
+        return r;
+    if (is_send) {
+        if (!buf && len)
+            return -14;
+        if (len && !la_user_ok(buf))
+            return -14;
+        if (f[fd].sock_type == 2)      /* SOCK_DGRAM */
+            return (long)len;
+        return -107;                   /* STREAM 未连接 */
+    }
+    return f[fd].sock_type == 2 ? -11 : -107;
+}
+
 long fs_la_dup(int fd)
 {
     volatile struct la_fd *f = cur_fds();
@@ -1799,9 +2082,9 @@ long fs_la_fcntl(int fd, int cmd, int arg)
     case 2:                            /* F_SETFD */
         return 0;
     case 3:                            /* F_GETFL */
-        return f[fd].flags & 0x403;
+        return f[fd].flags & 0x803;
     case 4:                            /* F_SETFL */
-        f[fd].flags = (f[fd].flags & ~0x403) | (arg & 0x403);
+        f[fd].flags = (f[fd].flags & ~0x803) | (arg & 0x803);
         return 0;
     default:
         return -22;
@@ -1856,6 +2139,12 @@ long fs_la_mkdirat(int dirfd, uint64 path_uva, int mode)
     resolve_path(path, sizeof(path), raw);
     if (mem_resolve_links(path, 0) < 0)
         return -40;
+    {
+        long ce = la_create_check(path);
+
+        if (ce < 0)
+            return ce;
+    }
     if (mem_find(path))
         return -17;
     m = mem_create(path, 1);
@@ -1877,6 +2166,12 @@ long fs_la_mknodat(int dirfd, uint64 path_uva, int mode, int dev)
     resolve_path(path, sizeof(path), raw);
     if (mem_resolve_links(path, 0) < 0)
         return -40;
+    {
+        long ce = la_create_check(path);
+
+        if (ce < 0)
+            return ce;
+    }
     if (mem_find(path))
         return -17;
     m = mem_create(path, (mode & 0170000) == 0040000);
@@ -1894,22 +2189,88 @@ long fs_la_symlinkat(uint64 target_uva, int dirfd, uint64 path_uva)
     char tgt[128], raw[160], path[160];
     struct mem_node *m;
 
+    long e;
+
     (void)dirfd;
-    copy_raw(tgt, target_uva, sizeof(tgt));
-    copy_raw(raw, path_uva, sizeof(raw));
+    e = copy_raw_chk(tgt, target_uva, sizeof(tgt));
+    if (e)
+        return e;
+    e = copy_raw_chk(raw, path_uva, sizeof(raw));
+    if (e)
+        return e;
+    if (!raw[0] || !tgt[0])
+        return -2;
     resolve_path(path, sizeof(path), raw);
+    e = la_create_check(path);
+    if (e)
+        return e;
     if (mem_resolve_links(path, 0) < 0)
         return -40;
     if (mem_find(path))
         return -17;
-    if (!tgt[0])
-        return -2;
     m = mem_create(path, 0);
     if (!m)
         return -28;
     m->ftype = 0120000;
     m->mode = 0777;
     str_copy(m->target, tgt, sizeof(m->target));
+    return 0;
+}
+
+/*
+ * linkat：硬链接。两个节点共享同一张页索引表（数据页同源），
+ * st_nlink 递增；link02 检查 link() 成功且两边 st_nlink 相等。
+ */
+long fs_la_linkat(int olddirfd, uint64 old_uva, int newdirfd, uint64 new_uva,
+                  int flags)
+{
+    char oraw[160], nraw[160], op[160], np[160];
+    struct mem_node *m, *n;
+    long e;
+
+    (void)olddirfd;
+    (void)newdirfd;
+    e = copy_raw_chk(oraw, old_uva, sizeof(oraw));
+    if (e)
+        return e;
+    e = copy_raw_chk(nraw, new_uva, sizeof(nraw));
+    if (e)
+        return e;
+    if (!oraw[0] || !nraw[0])
+        return -2;
+    resolve_path(op, sizeof(op), oraw);
+    resolve_path(np, sizeof(np), nraw);
+    /* AT_SYMLINK_FOLLOW=0x400；link() 默认不跟随旧路径的 symlink */
+    if (mem_resolve_links(op, (flags & 0x400) != 0) < 0)
+        return -40;
+    if (mem_resolve_links(np, 0) < 0)
+        return -40;
+    m = mem_find(op);
+    if (!m)
+        return -2;
+    if (m->isdir)
+        return -1;                     /* EPERM：目录不能建硬链接 */
+    e = la_create_check(np);
+    if (e)
+        return e;
+    if (mem_find(np))
+        return -17;
+    n = mem_create(np, 0);
+    if (!n)
+        return -28;
+    n->pa = m->pa;
+    n->size = m->size;
+    n->mode = m->mode;
+    n->ftype = m->ftype;
+    n->uid = m->uid;
+    n->gid = m->gid;
+    n->atime_sec = m->atime_sec;
+    n->atime_nsec = m->atime_nsec;
+    n->mtime_sec = m->mtime_sec;
+    n->mtime_nsec = m->mtime_nsec;
+    str_copy(n->target, m->target, sizeof(n->target));
+    n->nlink = (uint16)((m->nlink ? m->nlink : 1) + 1);
+    m->nlink = n->nlink;
     return 0;
 }
 
@@ -2169,12 +2530,26 @@ long fs_la_unlinkat(uint64 path_uva, int flags)
     resolve_path(path, sizeof(path), raw);
     if (mem_resolve_links(path, 0) < 0)
         return -40;
+    {
+        long ce = la_create_check(path);
+
+        if (ce < 0)
+            return ce;
+    }
     m = mem_find(path);
     if (!m)
         return -30;                    /* ext4 只读 */
     if (flags & 0x200) {               /* AT_REMOVEDIR */
         if (!m->isdir)
             return -20;
+    }
+    if (m->nlink > 1 && m->pa) {
+        m->nlink--;
+        /* 共享同一数据页的其它硬链接节点：链接数一起减 */
+        for (int i = 0; i < MEM_MAX; i++)
+            if (mems[i].used && &mems[i] != m && mems[i].pa == m->pa &&
+                !mems[i].isdir && mems[i].nlink > 1)
+                mems[i].nlink--;
     }
     m->used = 0;
     return 0;
@@ -2309,6 +2684,8 @@ uint64 fs_la_mmap(uint64 addr, uint64 len, uint64 prot, uint64 flags,
      */
     if (flags & 0x1)
         la_vm_mark_shared(va, (len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1));
+    if (prot == 0)
+        la_vm_mark_prot_none(va, (len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1));
 
     /* 只要 fd 有效就是文件映射：官方测试用 MAP_FILE|MAP_SHARED(0x1)，
      * 之前只判断 MAP_PRIVATE(0x2)，导致拷贝完全不执行、映射内容全 0。 */

@@ -494,6 +494,39 @@ void la_put_user_buf(uint64 uva, const void *src, uint64 len)
     }
 }
 
+/* PROT_NONE 区间（LTP tst_get_bad_addr 用它拿 EFAULT 地址） */
+#define LA_PROTNONE_RANGES 256
+static uint64 pn_start[LA_PROTNONE_RANGES];
+static uint64 pn_end[LA_PROTNONE_RANGES];
+static int pn_count;
+
+/* exec 后旧程序的 PROT_NONE 区间失效（VA 会被新程序重新使用） */
+void la_vm_clear_prot_none(void)
+{
+    pn_count = 0;
+}
+
+void la_vm_mark_prot_none(uint64 va, uint64 len)
+{
+    for (int i = 0; i < pn_count; i++)
+        if (pn_start[i] == va && pn_end[i] == va + len)
+            return;
+    if (pn_count < LA_PROTNONE_RANGES) {
+        pn_start[pn_count] = va;
+        pn_end[pn_count] = va + len;
+        pn_count++;
+    }
+}
+
+/* 用户地址是否可读（已映射且不在 PROT_NONE 区间），否则 EFAULT */
+int la_user_ok(uint64 uva)
+{
+    for (int i = 0; i < pn_count; i++)
+        if (uva >= pn_start[i] && uva < pn_end[i])
+            return 0;
+    return la_va_to_pa(uva) != 0;
+}
+
 uint64 la_get_user(uint64 uva, int len)
 {
     uint64 v = 0;

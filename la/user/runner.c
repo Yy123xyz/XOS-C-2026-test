@@ -412,11 +412,12 @@ static void ltp_run_one(const char *root, const char *name)
         return;
 
     /*
-     * 8 秒足够正常 LTP 用例（多在 1s 内结束）；LA 没有信号，
-     * 需要 alarm/pause 的用例只能靠这个超时收掉。取 8s 是为了
-     * 让 100 多个用例在 900~1000s 预算内尽量全部覆盖。
+     * 5 秒足够正常 LTP 用例（多在 1s 内结束，access01 的 199 条
+     * 断言也只要 1-2s）；LA 没有信号，需要 alarm/pause 的用例只能
+     * 靠这个超时收掉。超时缩短到 5s 后同样预算能多覆盖 ~50% 用例，
+     * 而 LTP 计分是所有用例 passed 断言之和。
      */
-    ts[0] = 8;
+    ts[0] = 5;
     ts[1] = 0;
     if (sys_sigtimedwait(&set, 0, ts) != 17)
         sys_kill(pid, 9);
@@ -557,8 +558,8 @@ void _start(void)
      * 线程，打开了会卡住整轮）。
      */
     run_group_script("/musl", "libctest_testcode.sh", 1800);
-    run_ltp_dir("/glibc", 1000);
-    run_ltp_dir("/musl", 1000);
+    run_ltp_dir("/glibc", 1200);
+    run_ltp_dir("/musl", 1200);
     run_group_script("/glibc", "libcbench_testcode.sh", 300);
     run_group_script("/musl", "libcbench_testcode.sh", 300);
     run_group_script("/glibc", "iozone_testcode.sh", 600);

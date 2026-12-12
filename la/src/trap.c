@@ -595,7 +595,7 @@ static void do_syscall(volatile uint64 *tf)
     }
     case SYS_uname: {
         static const char *f[6] = { "Linux", "xos", "6.1.0-xos",
-                                    "#1 SMP", "riscv64", "(none)" };
+                                    "#1 SMP", "loongarch64", "(none)" };
         int i, k;
 
         for (i = 0; i < 6; i++)
@@ -660,6 +660,9 @@ static void do_syscall(volatile uint64 *tf)
         break;
     case 36:                            /* symlinkat */
         ret = fs_la_symlinkat(a0, (int)a1, a2);
+        break;
+    case 37:                            /* linkat */
+        ret = fs_la_linkat((int)a0, a1, (int)a2, a3, (int)a4);
         break;
     case 33:                            /* mknodat */
         ret = fs_la_mknodat((int)a0, a1, (int)a2, (int)a3);
@@ -791,11 +794,75 @@ static void do_syscall(volatile uint64 *tf)
     case 91:                            /* capset */
         ret = 0;
         break;
+    /* asm-generic 198-212：最小 socket 层 */
+    case 198:                           /* socket */
+        ret = fs_la_socket((int)a0, (int)a1, (int)a2);
+        break;
+    case 199:                           /* socketpair：暂无数据通道 */
+        ret = -95;
+        break;
+    case 200:                           /* bind */
+        ret = fs_la_socket_bind((int)a0, a1, (int)a2);
+        break;
+    case 201:                           /* listen */
+        ret = fs_la_socket_listen((int)a0, (int)a1);
+        break;
+    case 202:                           /* accept */
+        ret = fs_la_socket_accept((int)a0, a1, a2, 0);
+        break;
+    case 242:                           /* accept4 */
+        ret = fs_la_socket_accept((int)a0, a1, a2, (int)a3);
+        break;
+    case 203:                           /* connect */
+        ret = fs_la_socket_connect((int)a0, a1, (int)a2);
+        break;
+    case 204:                           /* getsockname */
+        ret = fs_la_socket_getname((int)a0, a1, a2, 0);
+        break;
+    case 205:                           /* getpeername */
+        ret = fs_la_socket_getname((int)a0, a1, a2, 1);
+        break;
+    case 206:                           /* sendto */
+        if (a1 && a2 && !la_user_ok(a1))
+            ret = -14;
+        else if (a4 && !la_user_ok(a4))
+            ret = -14;
+        else
+            ret = fs_la_socket_io((int)a0, a1, a2, (int)a3, 1);
+        break;
+    case 207:                           /* recvfrom */
+        if (a1 && a2 && !la_user_ok(a1))
+            ret = -14;
+        else if (a4 && !la_user_ok(a4))
+            ret = -14;
+        else
+            ret = fs_la_socket_io((int)a0, a1, a2, (int)a3, 0);
+        break;
+    case 208:                           /* setsockopt */
+        ret = fs_la_socket_opt((int)a0, (int)a1, (int)a2, a3, a4, 0);
+        break;
+    case 209:                           /* getsockopt */
+        ret = fs_la_socket_opt((int)a0, (int)a1, (int)a2, a3, a4, 1);
+        break;
+    case 210:                           /* shutdown（顺带做 fd 检查） */
+        ret = fs_la_socket_opt((int)a0, 0, 0, 0, 0, 0);
+        break;
+    case 211:                           /* sendmsg */
+    case 212:                           /* recvmsg */
+        ret = -95;                      /* EOPNOTSUPP */
+        break;
     case 89:                            /* acct：接受并假装已开启 */
-    case 171:                           /* adjtimex：TIME_OK */
+    case 167:                           /* prctl（PR_CAPBSET_DROP 等） */
     case 266:                           /* clock_adjtime */
         ret = 0;
         break;
+    case 171: {                         /* adjtimex */
+        int modes = a0 ? (int)la_get_user(a0, 4) : 0;
+
+        /* adjtimex03（CVE-2018-11508）：ADJ_ADJTIME 是非法模式 */
+        ret = (modes == 0x8000) ? -22 : 0;
+        break;
+    }
     /* SysV 共享内存：iozone -t 4 用 shmget/shmat 汇总子进程结果 */
     case SYS_shmget:
         ret = fs_la_shmget((int)a0, a1, (int)a2);
