@@ -2241,9 +2241,13 @@ void syscall(void)
                               (int)a2, (const char *)a3);
         break;
 
-    /* 37：linkat 没有硬链接；36：symlinkat 走内存 FS 符号链接 */
+    /* 37：linkat 错误语义（EPERM/EXDEV/EROFS/ELOOP）；36：symlinkat */
     case SYSCALL_linkat:
-        ret = -ENOSYS;
+        if (!user_str_ok(a1) || !user_str_ok(a3))
+            ret = -EFAULT;
+        else
+            ret = fs_linkat((int)a0, (const char *)a1,
+                            (int)a2, (const char *)a3, (int)a4);
         break;
     case SYSCALL_symlinkat:
         if (!user_str_ok(a0) || !user_str_ok(a2))
@@ -2370,10 +2374,22 @@ void syscall(void)
                                 (char *)a2, (int)a3);
         break;
 
-    /* 39/40：umount2 / mount —— 返回成功，测例只检查调用不报错 */
+    /* 39/40：umount2 / mount —— 记录挂载点和只读标志（LTP needs_rofs） */
     case SYSCALL_mount:
+        if (!user_str_ok(a1))
+            ret = -EFAULT;
+        else {
+            fs_mount_change((const char *)a1, (int)a3);
+            ret = 0;
+        }
+        break;
     case SYSCALL_umount2:
-        ret = 0;
+        if (!user_str_ok(a0))
+            ret = -EFAULT;
+        else {
+            fs_umount((const char *)a0);
+            ret = 0;
+        }
         break;
 
     /* 172：getpid() */
@@ -3258,10 +3274,13 @@ void syscall(void)
     case SYSCALL_pidfd_open:
         ret = fs_anon_create(ANON_PIDFD);
         break;
-    case SYSCALL_open_tree:
     case SYSCALL_fsopen:
     case SYSCALL_fspick:
         ret = fs_anon_create(ANON_FSCTX);
+        break;
+    case SYSCALL_open_tree:
+        /* accept03：open_tree 的 fd 没有 struct file，accept 返回 EBADF */
+        ret = fs_anon_create(ANON_OPEN_TREE);
         break;
     case SYSCALL_move_mount:
     case SYSCALL_fsconfig:

@@ -50,12 +50,15 @@
 #define EIO     5
 #define EBADF   9
 #define EACCES  13
+#define EBUSY   16
 #define EEXIST  17
+#define EXDEV   18
 #define ENOTDIR 20
 #define EISDIR  21
 #define EINVAL  22
-#define ENOSPC  28
 #define EMFILE  24
+#define ENOSPC  28
+#define EROFS   30
 
 /* 打开文件描述符：内存节点、管道的一端，或 EXT4 磁盘上的只读文件 */
 #define FD_KIND_NODE    0
@@ -75,6 +78,7 @@
 #define ANON_PIDFD      5
 #define ANON_INOTIFY    6
 #define ANON_FSCTX      7
+#define ANON_OPEN_TREE  8   /* open_tree()：没有 struct file，accept() 要返回 EBADF */
 
 typedef struct {
     int used;
@@ -94,6 +98,7 @@ typedef struct {
     int sock_bound;
     int anon_type;          /* FD_KIND_ANON：子类型 */
     uint64 anon_counter;    /* eventfd 计数器 */
+    int ro;                 /* 打开时所在文件系统是只读挂载（fchmod/fchown/utimens） */
 } fs_fd;
 
 /* 和 Linux getdents64 一致的目录项布局 */
@@ -240,6 +245,15 @@ int fs_mkdirat(int dirfd, const char *path, int mode);
 int fs_unlinkat(int dirfd, const char *path, int flags);
 int fs_renameat(int olddirfd, const char *oldpath, int newdirfd,
                 const char *newpath);
+/* linkat：错误语义（EPERM/EXDEV/EROFS/ELOOP），暂无硬链接存储 */
+int fs_linkat(int olddirfd, const char *oldpath, int newdirfd,
+              const char *newpath, int flags);
+/*
+ * 挂载表：我们不做真正的文件系统切换，只记录挂载点路径和只读标志。
+ * LTP 的 needs_rofs 场景（mkfs 后 mount + remount,ro）据此返回 EROFS/EBUSY。
+ */
+void fs_mount_change(const char *dir, int flags);
+void fs_umount(const char *dir);
 int fs_fchdir(int fd);
 int fs_ftruncate(int fd, int64 length);
 /* 返回值必须是 int64：lseek_large 会 seek 到 >2G */

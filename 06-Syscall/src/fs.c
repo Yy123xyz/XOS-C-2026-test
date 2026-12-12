@@ -207,6 +207,117 @@ static void str_copy(char *dst, const char *src, int max)
     dst[i] = 0;
 }
 
+/*
+ * 挂载表（只读语义）。LTP 的 needs_rofs 场景会 mount tmpfs 到某个
+ * 目录、创建文件、再 remount,ro；我们没有真正的文件系统切换，只
+ * 记录挂载点路径和只读标志，让 chmod/chown/utime/open/mkdir/unlink/
+ * access 等在只读挂载下返回 EROFS，rmdir 挂载点返回 EBUSY。
+ * 只影响这些用例，其它路径解析照旧走内存 FS + EXT4 覆盖层。
+ */
+#define FS_MAX_MOUNTS 8
+struct fs_mount_entry {
+    char path[FS_PATH_MAX];
+    int ro;
+};
+static struct fs_mount_entry mount_tab[FS_MAX_MOUNTS];
+static int mount_count;
+
+static const char *mount_path_norm(const char *p)
+{
+    if (!p)
+        return "";
+    while (p[0] == '.' && p[1] == '/')
+        p += 2;
+    return p;
+}
+
+static int mount_prefix(const char *s, const char *p, int n)
+{
+    for (int i = 0; i < n; i++)
+        if (s[i] != p[i])
+            return 0;
+    return 1;
+}
+
+/* path 是否在挂载点 mnt 之下（含挂载点自身） */
+static int mount_path_match(const char *path, const char *mnt)
+{
+    int n = str_len(mnt);
+
+    if (n == 0)
+        return 0;
+    if (!mount_prefix(path, mnt, n))
+        return 0;
+    return path[n] == 0 || path[n] == '/';
+}
+
+/* 返回包含 path 的最深挂载项下标；没有返回 -1 */
+static int fs_mount_index(const char *path)
+{
+    const char *p = mount_path_norm(path);
+    int best = -1, best_len = 0;
+
+    for (int i = 0; i < mount_count; i++) {
+        int n = str_len(mount_tab[i].path);
+        if (n > best_len && mount_path_match(p, mount_tab[i].path)) {
+            best = i;
+            best_len = n;
+        }
+    }
+    return best;
+}
+
+static int fs_mount_ro(const char *path)
+{
+    int i = fs_mount_index(path);
+
+    return i >= 0 && mount_tab[i].ro;
+}
+
+static int fs_is_mountpoint(const char *path)
+{
+    const char *p = mount_path_norm(path);
+
+    for (int i = 0; i < mount_count; i++)
+        if (str_equal(p, mount_tab[i].path))
+            return 1;
+    return 0;
+}
+
+void fs_mount_change(const char *dir, int flags)
+{
+    const char *p = mount_path_norm(dir);
+    int ro = (flags & 1) ? 1 : 0;   /* MS_RDONLY */
+    int i;
+
+    if (!p || !p[0])
+        return;
+    for (i = 0; i < mount_count; i++) {
+        if (str_equal(mount_tab[i].path, p)) {
+            mount_tab[i].ro = ro;
+            return;
+        }
+    }
+    if (mount_count < FS_MAX_MOUNTS) {
+        str_copy(mount_tab[mount_count].path, p, FS_PATH_MAX);
+        mount_tab[mount_count].ro = ro;
+        mount_count++;
+    }
+}
+
+void fs_umount(const char *dir)
+{
+    const char *p = mount_path_norm(dir);
+
+    for (int i = 0; i < mount_count; i++) {
+        if (str_equal(mount_tab[i].path, p)) {
+            mount_tab[i] = mount_tab[mount_count - 1];
+            mount_count--;
+            return;
+        }
+    }
+}
+
 #define FS_DATA_PAGE 4096
 
 static void fs_node_free_data(fs_node *n)
@@ -794,6 +905,7 @@ static int fs_alloc_fd(void)
             continue;
         if (i < 3 && fdt()[i].kind != FD_KIND_CLOSED)
             continue;
+        fdt()[i].ro = 0;
         return i;
     }
     return -1;
@@ -1037,6 +1149,8 @@ int fs_symlinkat(int dirfd, const char *target, const char *linkpath)
     tlen = str_len(target);
     if (tlen >= FS_PATH_MAX || str_len(linkpath) >= FS_PATH_MAX)
         return -ENAMETOOLONG;
+    if (fs_mount_ro(linkpath))
+        return -EROFS;
 
     start = fs_resolve_dirfd(dirfd, linkpath);
     if (start < 0)
@@ -1110,9 +1224,16 @@ int fs_readlinkat(int dirfd, const char *path, char *buf, int bufsiz)
     return n;
 }
 
+/* access(2) 权限位（供 path_parent_perm 等早期代码使用） */
+#define MAY_X 1
+#define MAY_W 2
+#define MAY_R 4
+
+static int path_parent_perm(int start, const char *path, int mask);
+
 int fs_openat(int dirfd, const char *path, int flags, int mode)
 {
-    int start, node, fd;
+    int start, node, fd, r;
 
     /*
      * O_TMPFILE（glibc tmpfile 的第一步）：我们不做匿名临时文件，
@@ -1127,6 +1248,11 @@ int fs_openat(int dirfd, const char *path, int flags, int mode)
         return -ENOENT;
     if (str_len(path) >= FS_PATH_MAX)
         return -ENAMETOOLONG;
+
+    /* 只读挂载：创建/写入/截断一律 EROFS（creat06） */
+    if ((flags & (O_WRONLY | O_RDWR | O_CREATE | O_TRUNC)) &&
+        fs_mount_ro(path))
+        return -EROFS;
 
     /*
      * dirfd 指向已经打开的 EXT4 目录时（basic 的 openat 测例），
@@ -1149,8 +1275,11 @@ int fs_openat(int dirfd, const char *path, int flags, int mode)
         fs_path_normalize(full, FS_PATH_MAX);
 
         efd = fs_open_ext4_full(full, flags);
-        if (efd >= 0 || efd != -1)
+        if (efd >= 0 || efd != -1) {
+            if (efd >= 0)
+                fdt()[efd].ro = fs_mount_ro(path);
             return efd;
+        }
 
         if (flags & O_CREATE) {
             const char *base = full;
@@ -1175,14 +1304,20 @@ int fs_openat(int dirfd, const char *path, int flags, int mode)
         int lerr = node;
 
         fd = fs_open_ext4(path, flags);
-        if (fd >= 0)
+        if (fd >= 0) {
+            fdt()[fd].ro = fs_mount_ro(path);
             return fd;
+        }
         if (fd != -1)
             return fd;
 
         /* 保留 ELOOP/ENAMETOOLONG/ENOTDIR，acct01/access04 依赖 */
         if (!(flags & O_CREATE))
             return lerr;
+        /* creat06：父目录不可写/不可搜索 -> EACCES */
+        r = path_parent_perm(start, path, MAY_W | MAY_X);
+        if (r != 0)
+            return r;
         node = fs_create_path(start, path, FS_FILE, mode);
         if (node < 0)
             return -ENOSPC;
@@ -1210,6 +1345,7 @@ make_node_fd:
     fdt()[fd].ext4_is_dir = 0;
     fdt()[fd].ext4_size = 0;
     fdt()[fd].ext4_path[0] = 0;
+    fdt()[fd].ro = fs_mount_ro(path);
 
     if (nodes[node].type == FS_FILE) {
         if ((flags & O_TRUNC) && (flags & (O_WRONLY | O_RDWR)))
@@ -1521,11 +1657,6 @@ int fs_read_at(int fd, uint64 off, void *buf, uint32 len)
     }
 }
 
-/* access() 的 mode 位（与 Linux 一致） */
-#define MAY_X 1
-#define MAY_W 2
-#define MAY_R 4
-
 /* 进程是否属于某个 gid（主 gid / egid / 附加组） */
 static int cred_in_group(uint32 gid)
 {
@@ -1684,6 +1815,61 @@ static int access_walk(int start, const char *path, int mask,
     }
 }
 
+/*
+ * 路径父目录的权限检查：
+ *   - chmod06/chown04 用 MAY_X，中间目录没有 x 位时返回 EACCES；
+ *   - creat06 用 MAY_W|MAY_X，父目录不可写/不可搜索时 EACCES。
+ * 相对路径的起点是 cwd：解析路径时进程已持有目录引用，但
+ * 创建新条目仍要求父目录（含 cwd）可写可搜索。
+ */
+static int path_parent_perm(int start, const char *path, int mask)
+{
+    char par[FS_PATH_MAX];
+    const char *slash = 0;
+    uint32 uid = 0, gid = 0;
+    int n;
+
+    for (const char *p = path; *p; p++)
+        if (*p == '/')
+            slash = p;
+
+    if (current_process) {
+        uid = current_process->euid;
+        gid = current_process->egid;
+    }
+
+    if (!slash) {
+        if (start < 0 || start >= node_count)
+            return 0;
+        return inode_permission(&nodes[start], uid, gid, mask, uid == 0);
+    }
+    n = (int)(slash - path);
+    if (n == 0)             /* 绝对路径的父目录是根 */
+        return 0;
+    if (n >= FS_PATH_MAX)
+        return -ENAMETOOLONG;
+    for (int i = 0; i < n; i++)
+        par[i] = path[i];
+    par[n] = 0;
+
+    if (start < 0 || start >= node_count)
+        return 0;
+    return access_walk(start, par, mask, uid, gid, uid == 0);
+}
+
+static int path_prefix_x_ok(int start, const char *path)
+{
+    return path_parent_perm(start, path, MAY_X);
+}
+
+/* 非 root 只能 chmod/chown 自己拥有的文件 */
+static int node_not_owner(int n)
+{
+    uint32 euid = current_process ? current_process->euid : 0;
+
+    return euid != 0 && nodes[n].uid != euid;
+}
+
 int fs_faccessat(int dirfd, const char *path, int mode, int flags)
 {
     char full[FS_PATH_MAX];
@@ -1700,6 +1886,10 @@ int fs_faccessat(int dirfd, const char *path, int mode, int flags)
     /* access04：非法 mode (-1) 必须 EINVAL */
     if (mode & ~7)
         return -EINVAL;
+
+    /* 只读挂载上的写权限检查：EACCES 优先于权限位（access04） */
+    if ((mask & 2) && fs_mount_ro(path))
+        return -EROFS;
 
     /*
      * access(2) 用 real uid/gid；faccessat2 的 AT_EACCESS (0x200)
@@ -1754,27 +1944,42 @@ int fs_fchmod(int fd, int mode)
 {
     int n = fs_fd_node(fd);
 
+    if (fd < 0 || fd >= FS_MAX_FDS || !fdt() || !fdt()[fd].used)
+        return -EBADF;
+    /* fchmod06：只读挂载上的文件描述符返回 EROFS */
+    if (fdt()[fd].ro)
+        return -EROFS;
     if (n < 0)
-        return (fd < 0 || fd >= FS_MAX_FDS || !fdt() || !fdt()[fd].used)
-                   ? -EBADF : 0;
+        return 0;
+    /* fchmod06：非 root 且不是属主 -> EPERM */
+    if (node_not_owner(n))
+        return -EPERM;
     nodes[n].mode = (uint16)(mode & 07777);
     return 0;
 }
 
 int fs_fchmodat(int dirfd, const char *path, int mode)
 {
-    int start, n;
+    int start, n, r;
 
     if (path == 0 || path[0] == 0)
         return -ENOENT;
+    if (fs_mount_ro(path))
+        return -EROFS;
     start = fs_resolve_dirfd(dirfd, path);
     if (start < 0)
         return -EBADF;
+    r = path_prefix_x_ok(start, path);
+    if (r != 0)
+        return r;
     n = fs_lookup(start, path);
     if (n < 0) {
-        /* EXT4 只读：假装成功，避免 LTP 在清理/夹具阶段 TBROK */
-        return 0;
+        if (n == -ENOENT)   /* EXT4 只读盘：假装成功，方便 LTP 清理 */
+            return 0;
+        return n;           /* ELOOP/ENOTDIR/ENAMETOOLONG（chmod06） */
     }
+    if (node_not_owner(n))
+        return -EPERM;
     nodes[n].mode = (uint16)(mode & 07777);
     return 0;
 }
@@ -1783,9 +1988,15 @@ int fs_fchown(int fd, int uid, int gid)
 {
     int n = fs_fd_node(fd);
 
+    if (fd < 0 || fd >= FS_MAX_FDS || !fdt() || !fdt()[fd].used)
+        return -EBADF;
+    if (fdt()[fd].ro)
+        return -EROFS;
     if (n < 0)
-        return (fd < 0 || fd >= FS_MAX_FDS || !fdt() || !fdt()[fd].used)
-                   ? -EBADF : 0;
+        return 0;
+    /* fchown04：非 root 且不是属主 -> EPERM */
+    if (node_not_owner(n))
+        return -EPERM;
     if (uid != -1)
         nodes[n].uid = (uint32)uid;
     if (gid != -1)
@@ -1795,17 +2006,27 @@ int fs_fchown(int fd, int uid, int gid)
 
 int fs_fchownat(int dirfd, const char *path, int uid, int gid, int flags)
 {
-    int start, n;
+    int start, n, r;
 
     (void)flags;
     if (path == 0 || path[0] == 0)
         return -ENOENT;
+    if (fs_mount_ro(path))
+        return -EROFS;
     start = fs_resolve_dirfd(dirfd, path);
     if (start < 0)
         return -EBADF;
+    r = path_prefix_x_ok(start, path);
+    if (r != 0)
+        return r;
     n = fs_lookup(start, path);
-    if (n < 0)
-        return 0;   /* EXT4 只读 */
+    if (n < 0) {
+        if (n == -ENOENT)
+            return 0;   /* EXT4 只读 */
+        return n;       /* ELOOP/ENOTDIR/ENAMETOOLONG（chown04） */
+    }
+    if (node_not_owner(n))
+        return -EPERM;
     if (uid != -1)
         nodes[n].uid = (uint32)uid;
     if (gid != -1)
@@ -2335,6 +2556,9 @@ int fs_mkdirat(int dirfd, const char *path, int mode)
 
     if (path == 0 || path[0] == 0)
         return -ENOENT;
+    /* mkdir03/mkdirat02：只读挂载下 EROFS */
+    if (fs_mount_ro(path))
+        return -EROFS;
 
     start = fs_resolve_dirfd(dirfd, path);
     if (start < 0)
@@ -2356,6 +2580,19 @@ int fs_unlinkat(int dirfd, const char *path, int flags)
 
     if (path == 0 || path[0] == 0)
         return -ENOENT;
+    /* rmdir02：rmdir(".") 返回 EINVAL */
+    if (flags & AT_REMOVEDIR) {
+        int n = str_len(path);
+
+        if (str_equal(path, ".") ||
+            (n >= 2 && path[n - 2] == '/' && path[n - 1] == '.'))
+            return -EINVAL;
+    }
+    /* rmdir02：删除挂载点自身 EBUSY；只读挂载下的条目 EROFS */
+    if ((flags & AT_REMOVEDIR) && fs_is_mountpoint(path))
+        return -EBUSY;
+    if (fs_mount_ro(path))
+        return -EROFS;
 
     start = fs_resolve_dirfd(dirfd, path);
     if (start < 0)
@@ -2393,9 +2630,18 @@ int fs_renameat(int olddirfd, const char *oldpath, int newdirfd,
     const char *p;
     const char *slash = 0;
     int old_start, new_start, node, parent, existing;
+    int om, nm;
 
     if (!oldpath || !newpath || !oldpath[0] || !newpath[0])
         return -ENOENT;
+
+    /* 跨挂载 rename -> EXDEV；同一只读挂载内 -> EROFS */
+    om = fs_mount_index(oldpath);
+    nm = fs_mount_index(newpath);
+    if (om != nm)
+        return -EXDEV;
+    if (om >= 0 && mount_tab[om].ro)
+        return -EROFS;
 
     old_start = fs_resolve_dirfd(olddirfd, oldpath);
     new_start = fs_resolve_dirfd(newdirfd, newpath);
@@ -2452,6 +2698,45 @@ int fs_renameat(int olddirfd, const char *oldpath, int newdirfd,
     return 0;
 }
 
+/*
+ * linkat：内存节点只有一个 parent/name，真正的硬链接需要重构 inode，
+ * 这里先把 LTP link08 依赖的错误语义做对：
+ *   - 源是目录 -> EPERM
+ *   - 跨挂载 -> EXDEV
+ *   - 同一只读挂载内 -> EROFS
+ *   - 路径中的符号链接环 -> ELOOP（由 fs_lookup 返回）
+ * 普通文件暂返回 EPERM（此前是 ENOSYS）。
+ */
+int fs_linkat(int olddirfd, const char *oldpath, int newdirfd,
+              const char *newpath, int flags)
+{
+    int start, node, om, nm;
+
+    (void)newdirfd;
+    if (!oldpath || !newpath || !oldpath[0] || !newpath[0])
+        return -ENOENT;
+
+    start = fs_resolve_dirfd(olddirfd, oldpath);
+    if (start < 0)
+        return -EBADF;
+    /* link(2) 默认不跟随 oldpath 的最后一个符号链接 */
+    node = (flags & 0x400) ? fs_lookup(start, oldpath)
+                           : fs_lookup_nofollow(start, oldpath);
+    if (node < 0)
+        return node;
+    if (nodes[node].type == FS_DIR)
+        return -EPERM;
+
+    om = fs_mount_index(oldpath);
+    nm = fs_mount_index(newpath);
+    if (om != nm)
+        return -EXDEV;
+    if (om >= 0 && mount_tab[om].ro)
+        return -EROFS;
+
+    return -EPERM;      /* 暂无硬链接存储 */
+}
+
 int fs_fchdir(int fd)
 {
     int node;
@@ -2505,6 +2790,9 @@ int fs_utimens(int fd, int64 asec, int64 ansec,
 
     if (fd < 0 || fd >= FS_MAX_FDS || !fdt() || !fdt()[fd].used)
         return -EBADF;
+    /* 只读挂载：utime06/utimes01 期望 EROFS */
+    if (fdt()[fd].ro)
+        return -EROFS;
     /* EXT4 只读：接受调用但不落盘，保证 utime 类测试能继续 */
     if (fdt()[fd].kind != FD_KIND_NODE)
         return 0;
@@ -2784,6 +3072,16 @@ static int sock_check(int fd)
 {
     if (fd < 0 || fd >= FS_MAX_FDS || !fdt() || !fdt()[fd].used)
         return -EBADF;
+    /*
+     * O_PATH 打开的描述符和 open_tree() 返回的 mount fd 没有
+     * struct file，accept() 在 Linux 上返回 EBADF（LTP accept03）。
+     * O_PATH = 0x200000，和 riscv64 asm-generic 一致。
+     */
+    if (fdt()[fd].flags & 0x200000)
+        return -EBADF;
+    if (fdt()[fd].kind == FD_KIND_ANON &&
+        fdt()[fd].anon_type == ANON_OPEN_TREE)
+        return -EBADF;
     if (fdt()[fd].kind != FD_KIND_SOCKET)
         return -ENOTSOCK;
     return 0;
@@ -3033,8 +3331,14 @@ int fs_acct(const char *path)
     struct kstat st;
     int fd, r;
 
+    /* acct 需要 CAP_SYS_PACCT：非 root 一律 EPERM（acct01 的 tmpfile 用例） */
+    if (current_process && current_process->euid != 0)
+        return -EPERM;
     if (path == 0)
-        return (current_process && current_process->euid != 0) ? -EPERM : 0;
+        return 0;
+    /* 只读挂载上的记账文件 -> EROFS（acct01 ro_mntpoint/file） */
+    if (fs_mount_ro(path))
+        return -EROFS;
     fd = fs_openat(AT_FDCWD, path, O_RDONLY, 0);
     if (fd < 0)
         return fd;

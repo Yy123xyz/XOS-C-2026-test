@@ -332,15 +332,17 @@ void _start(void)
     run_busybox("/musl", "-musl");
 
     /*
-     * libctest-musl 是 LA 最大的一块（213 分），放在最前面跑；
-     * 之后才是 libcbench / iozone。每组的看门狗都会在超时后关机，
-     * 顺序越靠前越保险。
+     * 重负载组按“分值/稳定性”排序：libctest-musl 是 LA 最大的一块
+     * （213 分），iozone 次之（67 分），libcbench 最后。
+     * 上一轮 LA 在 libcbench-musl 里触发了内核异常后关机，后面的组
+     * 全部没跑到；因此把 libcbench 放到最后，即使它把内核弄挂，
+     * libctest/iozone 的输出也已经落盘。
      */
     run_group_script("/musl", "libctest_testcode.sh", 900);
-    run_group_script("/glibc", "libcbench_testcode.sh", 300);
-    run_group_script("/musl", "libcbench_testcode.sh", 300);
     run_group_script("/glibc", "iozone_testcode.sh", 600);
     run_group_script("/musl", "iozone_testcode.sh", 600);
+    run_group_script("/glibc", "libcbench_testcode.sh", 300);
+    run_group_script("/musl", "libcbench_testcode.sh", 300);
 
     /*
      * lmbench / cyclictest 暂时不跑：
