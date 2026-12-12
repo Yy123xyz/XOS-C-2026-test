@@ -128,9 +128,18 @@ long fs_la_dup2(int oldfd, int newfd);
 long fs_la_fcntl(int fd, int cmd, int arg);
 long fs_la_chdir(uint64 path_uva);
 long fs_la_getcwd(uint64 buf_uva, uint64 len);
-long fs_la_mkdirat(uint64 path_uva);
+long fs_la_mkdirat(int dirfd, uint64 path_uva, int mode);
 long fs_la_unlinkat(uint64 path_uva, int flags);
 long fs_la_rename(uint64 old_uva, uint64 new_uva);
+/* truncate/ftruncate：LTP tst_test 初始化文件时会 ftruncate(fd, 4096) */
+long fs_la_truncate(uint64 path_uva, int64 len);
+long fs_la_ftruncate(int fd, int64 len);
+/* chmod/chown/umask：LTP 的 tmpdir 夹具和 access 组依赖真实权限位 */
+long fs_la_fchmod(int fd, int mode);
+long fs_la_fchmodat(int dirfd, uint64 path_uva, int mode);
+long fs_la_fchown(int fd, int uid, int gid);
+long fs_la_fchownat(int dirfd, uint64 path_uva, int uid, int gid, int flags);
+int fs_la_umask(int mask);
 /* utimensat(dirfd, path, times, flags)；path_uva==0 表示 futimens(fd) */
 long fs_la_utimensat(int dirfd, uint64 path_uva, uint64 times_uva, int flags);
 /* RLIMIT_NOFILE（rlimit-open-files 用例） */
@@ -252,6 +261,18 @@ uint64 proc_boot_stack(uint64 root, uint64 entry, uint64 phdr_va,
                        uint64 at_entry, const char *path);
 int proc_getpid(void);
 int proc_getppid(void);
+uint32 proc_uid(void);
+uint32 proc_euid(void);
+uint32 proc_suid(void);
+uint32 proc_gid(void);
+uint32 proc_egid(void);
+uint32 proc_sgid(void);
+int proc_setuid(uint32 u);
+int proc_setgid(uint32 g);
+int proc_setresuid(uint32 r, uint32 e, uint32 s);
+int proc_setresgid(uint32 r, uint32 e, uint32 s);
+int proc_setreuid(uint32 r, uint32 e);
+int proc_setregid(uint32 r, uint32 e);
 void la_tlb_refill_c(void);
 
 #endif

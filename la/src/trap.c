@@ -41,6 +41,7 @@ static uint64 wd_global_deadline;
 #define SYS_readv            65
 #define SYS_writev           66
 #define SYS_pread64          67
+#define SYS_pwrite64         68
 #define SYS_readlinkat       78
 #define SYS_newfstatat       79
 #define SYS_fstat            80
@@ -56,6 +57,25 @@ static uint64 wd_global_deadline;
 #define SYS_rt_sigprocmask   135
 #define SYS_rt_sigtimedwait  137
 #define SIGCHLD_NO           17
+#define SYS_fchmod           52
+#define SYS_fchmodat         53
+#define SYS_fchownat         54
+#define SYS_fchown           55
+#define SYS_umask            166
+#define SYS_truncate         45
+#define SYS_ftruncate        46
+#define SYS_setpgid          154
+#define SYS_getpgid          155
+#define SYS_getsid           156
+#define SYS_setsid           157
+#define SYS_setregid         143
+#define SYS_setgid           144
+#define SYS_setreuid         145
+#define SYS_setuid           146
+#define SYS_setresuid        147
+#define SYS_getresuid        148
+#define SYS_setresgid        149
+#define SYS_getresgid        150
 #define SYS_ipc              117
 #define SYS_shmget           194
 #define SYS_shmctl           195
@@ -419,6 +439,25 @@ static void do_syscall(volatile uint64 *tf)
         ret = r;
         break;
     }
+    case SYS_pwrite64: {
+        long cur = fs_la_lseek((int)a0, 0, 1);
+        long r;
+
+        if (cur < 0) {
+            ret = cur;
+            break;
+        }
+        fs_la_lseek((int)a0, (long long)a3, 0);
+        r = fs_la_write((int)a0, a1, a2);
+        fs_la_lseek((int)a0, cur, 0);
+        ret = r;
+        break;
+    }
+    case 81:                            /* sync：内存文件系统无需落盘 */
+    case 82:                            /* fsync */
+    case 83:                            /* fdatasync */
+        ret = 0;
+        break;
     case SYS_brk:
         ret = (long)fs_la_brk(a0);
         break;
@@ -442,10 +481,16 @@ static void do_syscall(volatile uint64 *tf)
         ret = proc_getppid();
         break;
     case SYS_getuid:
+        ret = (long)proc_uid();
+        break;
     case SYS_geteuid:
+        ret = (long)proc_euid();
+        break;
     case SYS_getgid:
+        ret = (long)proc_gid();
+        break;
     case SYS_getegid:
-        ret = 0;
+        ret = (long)proc_egid();
         break;
     case SYS_set_robust_list:
     case SYS_mount:
@@ -612,7 +657,7 @@ static void do_syscall(volatile uint64 *tf)
         ret = -2;
         break;
     case SYS_mkdirat:
-        ret = fs_la_mkdirat(a1);
+        ret = fs_la_mkdirat((int)a0, a1, (int)a2);
         break;
     case SYS_unlinkat:
         ret = fs_la_unlinkat(a1, (int)a2);
@@ -629,6 +674,72 @@ static void do_syscall(volatile uint64 *tf)
         break;
     case SYS_utimensat:
         ret = fs_la_utimensat((int)a0, a1, a2, (int)a3);
+        break;
+    /*
+     * LTP 的 tst_tmpdir() 会先 chown 再 chmod 临时目录；这两个
+     * 系统调用缺失时，所有 needs_tmpdir 的用例都会在 setup 里
+     * TBROK（本地 LTP 冒烟测试看到的就是
+     * chown(/tmp/LTP_xxx,-1,0) failed: ENOSYS）。目前只做“成功”
+     * 语义，让用例能进入测试主体。
+     */
+    case SYS_fchmod:
+        ret = fs_la_fchmod((int)a0, (int)a1);
+        break;
+    case SYS_fchmodat:
+        ret = fs_la_fchmodat((int)a0, a1, (int)a2);
+        break;
+    case SYS_fchown:
+        ret = fs_la_fchown((int)a0, (int)a1, (int)a2);
+        break;
+    case SYS_fchownat:
+        ret = fs_la_fchownat((int)a0, a1, (int)a2, (int)a3, (int)a4);
+        break;
+    case SYS_umask:
+        ret = fs_la_umask((int)a0);
+        break;
+    /* 凭据：LTP access01 的 nobody 子进程靠 setuid 切换 */
+    case SYS_setuid:
+        ret = proc_setuid((uint32)a0);
+        break;
+    case SYS_setgid:
+        ret = proc_setgid((uint32)a0);
+        break;
+    case SYS_setreuid:
+        ret = proc_setreuid((uint32)a0, (uint32)a1);
+        break;
+    case SYS_setregid:
+        ret = proc_setregid((uint32)a0, (uint32)a1);
+        break;
+    case SYS_setresuid:
+        ret = proc_setresuid((uint32)a0, (uint32)a1, (uint32)a2);
+        break;
+    case SYS_setresgid:
+        ret = proc_setresgid((uint32)a0, (uint32)a1, (uint32)a2);
+        break;
+    case SYS_getresuid:
+        put64(a0, proc_uid());
+        put64(a1, proc_euid());
+        put64(a2, proc_suid());
+        ret = 0;
+        break;
+    case SYS_getresgid:
+        put64(a0, proc_gid());
+        put64(a1, proc_egid());
+        put64(a2, proc_sgid());
+        ret = 0;
+        break;
+    case SYS_ftruncate:
+        ret = fs_la_ftruncate((int)a0, (int64)a1);
+        break;
+    case SYS_truncate:
+        ret = fs_la_truncate(a0, (int64)a1);
+        break;
+    /* LTP 每个用例会 setpgid(0,0) 建进程组，缺了会 TBROK */
+    case SYS_setpgid:
+    case SYS_getpgid:
+    case SYS_getsid:
+    case SYS_setsid:
+        ret = 0;
         break;
     case SYS_kill:
         ret = proc_kill((int)a0, (int)a1);

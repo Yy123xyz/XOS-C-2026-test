@@ -365,7 +365,7 @@ void la_map_kernel_bits(uint64 root)
 }
 
 /* SysV 共享内存区间：fork 时这些页必须保持共享物理页，不能深拷贝 */
-#define LA_SHM_RANGES 64
+#define LA_SHM_RANGES 512
 static uint64 shm_va_start[LA_SHM_RANGES];
 static uint64 shm_va_end[LA_SHM_RANGES];
 static int shm_range_count;

@@ -41,6 +41,8 @@ struct mem_node {
     uint32 size;
     uint64 atime_sec, atime_nsec;
     uint64 mtime_sec, mtime_nsec;
+    uint16 mode;       /* 权限位；LTP access/chmod 依赖 */
+    uint32 uid, gid;
 };
 
 static struct la_fd fdtab[LA_MAX_PROCS][LA_MAX_FDS];
@@ -48,6 +50,13 @@ static struct pipe_s pipes[LA_MAX_PIPES];
 static struct mem_node mems[MEM_MAX];
 /* RLIMIT_NOFILE：0 表示用 fd 表上限（rlimit-open-files 用例） */
 static int fd_limit[LA_MAX_PROCS];
+/* 每进程 umask，默认 022（fs_la_init 初始化，fork 继承） */
+static int la_umask_tab[LA_MAX_PROCS];
+
+static int la_umask_cur(void)
+{
+    return la_umask_tab[proc_index()] & 0777;
+}
 static char cwd[LA_MAX_PROCS][128];
 static uint64 brk_cur[LA_MAX_PROCS];
 static uint64 mmap_top[LA_MAX_PROCS];
@@ -233,6 +242,8 @@ void fs_la_init(void)
 {
     int i;
 
+    for (i = 0; i < LA_MAX_PROCS; i++)
+        la_umask_tab[i] = 022;
     for (i = 0; i < 3; i++) {
         fdtab[0][i].used = 1;
         fdtab[0][i].kind = LA_FD_CONSOLE;
@@ -262,6 +273,7 @@ void fs_la_after_fork(int parent, int child)
     brk_cur[child] = brk_cur[parent];
     mmap_top[child] = mmap_top[parent];
     fd_limit[child] = fd_limit[parent];
+    la_umask_tab[child] = la_umask_tab[parent];
     str_copy(cwd[child], cwd[parent], 128);
 }
 
@@ -461,6 +473,9 @@ static struct mem_node *mem_create(const char *path, int isdir)
             mems[i].atime_nsec = 0;
             mems[i].mtime_sec = 0;
             mems[i].mtime_nsec = 0;
+            mems[i].mode = isdir ? 0755 : 0644;
+            mems[i].uid = proc_euid();
+            mems[i].gid = proc_egid();
             for (k = 0; k < 127 && path[k]; k++)
                 mems[i].path[k] = path[k];
             mems[i].path[k] = 0;
@@ -556,6 +571,38 @@ static void mem_bootstrap(void)
     /* 临时目录：glibc tmpfile/mkstemp、LTP 都要用 */
     if (!mem_find("/tmp"))
         mem_create("/tmp", 1);
+
+    /*
+     * /etc/passwd、/etc/group：LTP 的 tst_test 一开跑就
+     * getpwnam("nobody")，没有这两个文件 access/adjtimex/bind 等
+     * 一批用例直接 TBROK。protocols/hosts 让 getprotobyname 和
+     * getaddrinfo("127.0.0.1") 不走 DNS。
+     */
+    if (!mem_find("/etc"))
+        mem_create("/etc", 1);
+    if (!mem_find("/etc/passwd"))
+        mem_mkfile("/etc/passwd",
+                   "root:x:0:0:root:/root:/bin/sh\n"
+                   "nobody:x:65534:65534:nobody:/:/bin/false\n");
+    if (!mem_find("/etc/group"))
+        mem_mkfile("/etc/group",
+                   "root:x:0:root\n"
+                   "nogroup:x:65534:nobody\n");
+    if (!mem_find("/etc/protocols"))
+        mem_mkfile("/etc/protocols",
+                   "ip 0 IP\n"
+                   "hopopt 0 HOPOPT\n"
+                   "icmp 1 ICMP\n"
+                   "igmp 2 IGMP\n"
+                   "tcp 6 TCP\n"
+                   "udp 17 UDP\n"
+                   "ipv6 41 IPv6\n"
+                   "ipv6-icmp 58 IPv6-ICMP\n"
+                   "sctp 132 SCTP\n");
+    if (!mem_find("/etc/hosts"))
+        mem_mkfile("/etc/hosts",
+                   "127.0.0.1 localhost\n"
+                   "::1 localhost ip6-localhost ip6-loopback\n");
 
     if (!mem_find("/proc/meminfo"))
         mem_mkfile("/proc/meminfo",
@@ -659,7 +706,6 @@ long fs_la_openat(int dirfd, uint64 path_uva, int flags, int mode)
     int fd;
 
     (void)dirfd;
-    (void)mode;
     copy_raw(raw, path_uva, sizeof(raw));
     resolve_path(path, sizeof(path), raw);
 
@@ -749,6 +795,8 @@ long fs_la_openat(int dirfd, uint64 path_uva, int flags, int mode)
         m = mem_create(path, 0);
         if (!m)
             return -28;
+        /* 新文件权限：open 的 mode 去掉 umask（LTP access 组依赖） */
+        m->mode = (uint16)((mode & 07777) & ~la_umask_cur());
     } else if ((flags & 0x40) && (flags & 0x80)) {   /* O_CREAT|O_EXCL */
         return -17;
     }
@@ -1043,6 +1091,9 @@ static void fill_stat_mem(struct kstat_la *st, uint32 ino, int isdir,
 {
     fill_stat(st, ino, isdir, size);
     if (m) {
+        st->st_mode = (isdir ? 0040000 : 0100000) | (m->mode & 07777);
+        st->st_uid = m->uid;
+        st->st_gid = m->gid;
         st->st_atime = (int64)m->atime_sec;
         st->st_atime_nsec = (uint64)m->atime_nsec;
         st->st_mtime = (int64)m->mtime_sec;
@@ -1070,8 +1121,6 @@ long fs_la_fstat(int fd, uint64 st_uva)
         if (f[fd].kind == LA_FD_MEM) {
             fill_stat_mem(&st, f[fd].ino, f[fd].isdir, f[fd].size,
                           &mems[f[fd].ino]);
-            if (!f[fd].isdir)
-                st.st_mode = 0100644;
         } else {
             fill_stat(&st, f[fd].ino, f[fd].isdir, f[fd].size);
         }
@@ -1206,23 +1255,109 @@ long fs_la_statx(int dirfd, uint64 path_uva, int flags, uint32 mask,
     return -2;
 }
 
+/* 内存节点的权限判定（与 Linux 一致：root R/W 放行，X 需要任一 x 位） */
+static int la_inode_perm(const struct mem_node *m, uint32 uid, uint32 gid,
+                         int is_root, int mask)
+{
+    int bits, need = 0;
+
+    if (is_root) {
+        if ((mask & 1) && !m->isdir && !(m->mode & 0111))
+            return -13;
+        return 0;
+    }
+    if (uid == m->uid)
+        bits = (m->mode >> 6) & 7;
+    else if (gid == m->gid)
+        bits = (m->mode >> 3) & 7;
+    else
+        bits = m->mode & 7;
+    if (mask & 4)
+        need |= 4;
+    if (mask & 2)
+        need |= 2;
+    if (mask & 1)
+        need |= 1;
+    return ((bits & need) == need) ? 0 : -13;
+}
+
+/*
+ * 逐段检查路径：中间目录需要搜索(x)权限，最后一段按 mask 检查。
+ * EXT4 盘是只读的 root:root 0755 文件，按“root 全放行、其他人只读”
+ * 处理（LTP 的测例文件都在内存 overlay 里，走真实权限位）。
+ */
+static int la_path_perm(const char *path, int mask, uint32 uid, uint32 gid,
+                        int is_root)
+{
+    char pre[160];
+    int n = (int)strlen(path);
+    int i;
+
+    for (i = 1; i < n; i++) {
+        struct mem_node *m;
+        int r;
+
+        if (path[i] != '/')
+            continue;
+        if (i >= (int)sizeof(pre))
+            return -36;
+        for (int k = 0; k < i; k++)
+            pre[k] = path[k];
+        pre[i] = 0;
+        m = mem_find(pre);
+        if (m) {
+            if (!m->isdir)
+                return -20;
+            r = la_inode_perm(m, uid, gid, is_root, 1);
+            if (r)
+                return r;
+        } else {
+            uint32 ino;
+            uint8 type;
+            uint64 size;
+
+            if (!ext4_present() ||
+                ext4_lookup_mapped(pre, &ino, &type, &size) != 0)
+                return -2;
+            if (type != EXT4_FT_DIR)
+                return -20;
+        }
+    }
+    {
+        struct mem_node *m = mem_find(path);
+
+        if (m)
+            return la_inode_perm(m, uid, gid, is_root, mask);
+        uint32 ino;
+        uint8 type;
+        uint64 size;
+
+        if (ext4_present() &&
+            ext4_lookup_mapped(path, &ino, &type, &size) == 0) {
+            if ((mask & 2) && !is_root)
+                return -13;
+            return 0;
+        }
+        if (is_bin_applet(path))
+            return ((mask & 2) && !is_root) ? -13 : 0;
+    }
+    return -2;
+}
+
 long fs_la_access(uint64 path_uva, int mode)
 {
     char raw[160], path[160];
-    uint32 ino;
-    uint8 type;
-    uint64 size;
+    uint32 uid, gid;
+    int is_root;
 
-    (void)mode;
     copy_raw(raw, path_uva, sizeof(raw));
     resolve_path(path, sizeof(path), raw);
-    if (mem_find(path))
-        return 0;
-    if (ext4_present() && ext4_lookup_mapped(path, &ino, &type, &size) == 0)
-        return 0;
-    if (is_bin_applet(path))
-        return 0;
-    return -2;
+    if (mode & ~7)
+        return -22;
+    uid = proc_uid();
+    gid = proc_gid();
+    is_root = (uid == 0);
+    return la_path_perm(path, mode & 7, uid, gid, is_root);
 }
 
 long fs_la_statat(int dirfd, uint64 path_uva, uint64 st_uva, int flags)
@@ -1541,17 +1676,159 @@ long fs_la_getcwd(uint64 buf_uva, uint64 len)
     return (long)n;
 }
 
-long fs_la_mkdirat(uint64 path_uva)
+long fs_la_mkdirat(int dirfd, uint64 path_uva, int mode)
 {
     char raw[160], path[160];
+    struct mem_node *m;
 
+    (void)dirfd;
     copy_raw(raw, path_uva, sizeof(raw));
     resolve_path(path, sizeof(path), raw);
     if (mem_find(path))
         return -17;
-    if (!mem_create(path, 1))
+    m = mem_create(path, 1);
+    if (!m)
         return -28;
+    m->mode = (uint16)((mode & 07777) & ~la_umask_cur());
     return 0;
+}
+
+long fs_la_ftruncate(int fd, int64 len)
+{
+    volatile struct la_fd *f = cur_fds();
+    struct mem_node *m;
+
+    if (fd < 0 || fd >= LA_MAX_FDS || !f[fd].used)
+        return -9;
+    if (len < 0)
+        return -22;
+    if (len > MEM_FILE_CAP)
+        return -28;
+    if (f[fd].kind != LA_FD_MEM)
+        return 0;                  /* EXT4/设备：接受 */
+    m = &mems[f[fd].ino];
+    m->size = (uint32)len;
+    f[fd].size = m->size;
+    return 0;
+}
+
+long fs_la_truncate(uint64 path_uva, int64 len)
+{
+    char raw[160], path[160];
+    struct mem_node *m;
+    uint32 ino;
+    uint8 type;
+    uint64 size;
+
+    copy_raw(raw, path_uva, sizeof(raw));
+    resolve_path(path, sizeof(path), raw);
+    if (len < 0)
+        return -22;
+    if (len > MEM_FILE_CAP)
+        return -28;
+    m = mem_find(path);
+    if (m) {
+        m->size = (uint32)len;
+        return 0;
+    }
+    if (ext4_present() &&
+        ext4_lookup_mapped(path, &ino, &type, &size) == 0)
+        return 0;
+    return -2;
+}
+
+long fs_la_fchmod(int fd, int mode)
+{
+    volatile struct la_fd *f = cur_fds();
+
+    if (fd < 0 || fd >= LA_MAX_FDS || !f[fd].used)
+        return -9;
+    if (f[fd].kind == LA_FD_MEM)
+        mems[f[fd].ino].mode = (uint16)(mode & 07777);
+    return 0;
+}
+
+long fs_la_fchmodat(int dirfd, uint64 path_uva, int mode)
+{
+    char raw[160], path[160];
+    struct mem_node *m;
+    uint32 ino;
+    uint8 type;
+    uint64 size;
+
+    (void)dirfd;
+    copy_raw(raw, path_uva, sizeof(raw));
+    resolve_path(path, sizeof(path), raw);
+    if (strcmp(path, "/dev/null") == 0 || strcmp(path, "/dev/zero") == 0)
+        return 0;
+    m = mem_find(path);
+    if (m) {
+        m->mode = (uint16)(mode & 07777);
+        return 0;
+    }
+    if (ext4_present() &&
+        ext4_lookup_mapped(path, &ino, &type, &size) == 0)
+        return 0;                  /* EXT4 只读盘：接受 */
+    return -2;
+}
+
+long fs_la_fchown(int fd, int uid, int gid)
+{
+    volatile struct la_fd *f = cur_fds();
+    struct mem_node *m;
+
+    if (fd < 0 || fd >= LA_MAX_FDS || !f[fd].used)
+        return -9;
+    if (f[fd].kind != LA_FD_MEM)
+        return 0;
+    m = &mems[f[fd].ino];
+    if (proc_euid() != 0 && proc_euid() != m->uid)
+        return -1;
+    if (uid != -1)
+        m->uid = (uint32)uid;
+    if (gid != -1)
+        m->gid = (uint32)gid;
+    return 0;
+}
+
+long fs_la_fchownat(int dirfd, uint64 path_uva, int uid, int gid, int flags)
+{
+    char raw[160], path[160];
+    struct mem_node *m;
+    uint32 ino;
+    uint8 type;
+    uint64 size;
+
+    (void)dirfd;
+    (void)flags;
+    copy_raw(raw, path_uva, sizeof(raw));
+    resolve_path(path, sizeof(path), raw);
+    if (strcmp(path, "/dev/null") == 0 || strcmp(path, "/dev/zero") == 0)
+        return 0;
+    m = mem_find(path);
+    if (m) {
+        if (proc_euid() != 0 && proc_euid() != m->uid)
+            return -1;
+        if (uid != -1)
+            m->uid = (uint32)uid;
+        if (gid != -1)
+            m->gid = (uint32)gid;
+        return 0;
+    }
+    if (ext4_present() &&
+        ext4_lookup_mapped(path, &ino, &type, &size) == 0)
+        return 0;
+    return -2;
+}
+
+int fs_la_umask(int mask)
+{
+    int i = proc_index();
+    int old = la_umask_tab[i] & 0777;
+
+    if (mask >= 0)
+        la_umask_tab[i] = mask & 0777;
+    return old;
 }
 
 long fs_la_utimensat(int dirfd, uint64 path_uva, uint64 times_uva, int flags)
@@ -1773,6 +2050,15 @@ uint64 fs_la_mmap(uint64 addr, uint64 len, uint64 prot, uint64 flags,
 
     map_anon_pages(va, len);
 
+    /*
+     * MAP_SHARED（含 anonymous）：fork 后父子必须共享物理页。
+     * LTP 的 tst_test 把结果计数器放在 MAP_SHARED|MAP_ANONYMOUS 页里，
+     * forks_child 用例（access01 等）靠子进程写 TPASS；不共享会报
+     * "Test N haven't reported results!"。RV 侧同一个坑（155037f）。
+     */
+    if (flags & 0x1)
+        la_vm_mark_shared(va, (len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1));
+
     /* 只要 fd 有效就是文件映射：官方测试用 MAP_FILE|MAP_SHARED(0x1)，
      * 之前只判断 MAP_PRIVATE(0x2)，导致拷贝完全不执行、映射内容全 0。 */
     if (fd >= 0 && fd < LA_MAX_FDS) {
@@ -1818,8 +2104,8 @@ uint64 fs_la_mmap(uint64 addr, uint64 len, uint64 prot, uint64 flags,
 }
 
 /* ---------------- SysV 共享内存（iozone -t 4 需要） ---------------- */
-#define SHM_MAX_SEGS  8
-#define SHM_MAX_PAGES 128
+#define SHM_MAX_SEGS  16
+#define SHM_MAX_PAGES 512
 #define SHM_BASE      0x28000000UL   /* 栈(0x30000000)下方，用户可写 */
 #define SHM_STRIDE    0x100000UL
 
@@ -1880,9 +2166,16 @@ long fs_la_shmctl(int shmid, int cmd, uint64 buf)
 {
     int idx = shmid - 1;
 
-    (void)cmd;
     (void)buf;
     if (idx < 0 || idx >= SHM_MAX_SEGS || !shm_segs[idx].used)
         return -22;
+    /*
+     * IPC_RMID(0)：iozone 在 shmat 之后立刻标记删除。已映射的页
+     * 必须继续有效，但槽位要允许后续 shmget 复用，否则一次脚本
+     * 跑 8 个 iozone 进程就把 8 个段号耗尽（表现为第 5 个以后
+     * "Unable to get shared memory segment"）。
+     */
+    if (cmd == 0)
+        shm_segs[idx].used = 0;
     return 0;
 }

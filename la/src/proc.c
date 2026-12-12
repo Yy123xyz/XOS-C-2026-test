@@ -17,6 +17,8 @@ struct proc {
     uint64 wait_uptr;
     int wait_pid;                      /* 正在 wait4 的目标 pid；0=任意 */
     int block_wait;                    /* 1=阻塞在 wait4，别被管道唤醒 */
+    uint32 uid, euid, suid;            /* 凭据：LTP access01 会 setuid(65534) */
+    uint32 gid, egid, sgid;
 };
 
 static struct proc procs[MAX_PROCS];
@@ -57,6 +59,8 @@ void proc_init(uint64 root, uint64 entry)
     procs[0].parent = 0;
     procs[0].root = root;
     procs[0].wait_pid = 0;
+    procs[0].uid = procs[0].euid = procs[0].suid = 0;
+    procs[0].gid = procs[0].egid = procs[0].sgid = 0;
     current = 0;
     fs_la_init();
     la_pgd_root = root;
@@ -91,22 +95,39 @@ void proc_wake_blocked(void)
 }
 
 /*
+ * 从 start 的下一个槽开始环形找 READY 进程。之前每次从 0 号槽开始
+ * 线性扫，低槽位的 READY 进程（比如 iozone 的第一个子进程）会一直
+ * 压住后面的兄弟进程，表现为 -t 2/-t 4 只有一个子进程真正在跑、
+ * 父进程永远等不到全部子进程 READY。
+ */
+static int next_ready(int start)
+{
+    int n;
+
+    for (n = 1; n <= MAX_PROCS; n++) {
+        int i = (start + n) % MAX_PROCS;
+
+        if (procs[i].state == P_READY)
+            return i;
+    }
+    return -1;
+}
+
+/*
  * 定时器中断里的时间片轮转。只有存在其它 READY 进程时才抢占，
  * 避免空闲时来回切换。被抢占进程的 trapframe 仍是中断入口保存的
  * 用户态现场，trap.S 返回时会从 CSR_SAVE1 选中的 tf 恢复。
  */
 void proc_tick(void)
 {
-    int i;
+    int t;
 
     if (procs[current].state != P_RUNNING)
         return;
-    for (i = 0; i < MAX_PROCS; i++) {
-        if (i != current && procs[i].state == P_READY) {
-            procs[current].state = P_READY;
-            proc_schedule();
-            return;
-        }
+    t = next_ready(current);
+    if (t >= 0) {
+        procs[current].state = P_READY;
+        switch_to(t);
     }
 }
 
@@ -208,22 +229,20 @@ int proc_kill(int pid, int sig)
 
 void proc_schedule(void)
 {
-    int i;
+    int t = next_ready(current);
 
-    for (i = 0; i < MAX_PROCS; i++) {
-        if (i != current && procs[i].state == P_READY) {
-            switch_to(i);
-            return;
-        }
+    if (t >= 0) {
+        switch_to(t);
+        return;
     }
     if (procs[current].state == P_RUNNING)
         return;
     for (;;) {
-        for (i = 0; i < MAX_PROCS; i++)
-            if (procs[i].state == P_READY) {
-                switch_to(i);
-                return;
-            }
+        t = next_ready(current);
+        if (t >= 0) {
+            switch_to(t);
+            return;
+        }
         __asm__ volatile("idle 0");
     }
 }
@@ -244,6 +263,12 @@ int proc_fork(volatile uint64 *tf, uint64 stack)
     procs[i].parent = procs[current].pid;
     procs[i].status = 0;
     procs[i].root = la_vm_copy_root(procs[current].root);
+    procs[i].uid = procs[current].uid;
+    procs[i].euid = procs[current].euid;
+    procs[i].suid = procs[current].suid;
+    procs[i].gid = procs[current].gid;
+    procs[i].egid = procs[current].egid;
+    procs[i].sgid = procs[current].sgid;
     fs_la_after_fork(current, i);
     {
         volatile uint64 *ctf = tf_slot(i);
@@ -749,4 +774,114 @@ int proc_getpid(void)
 int proc_getppid(void)
 {
     return procs[current].parent;
+}
+
+/* ---------------- 进程凭据（setuid/setgid 家族） ---------------- */
+#define CRED_NONE 0xffffffffU
+
+uint32 proc_uid(void)  { return procs[current].uid; }
+uint32 proc_euid(void) { return procs[current].euid; }
+uint32 proc_suid(void) { return procs[current].suid; }
+uint32 proc_gid(void)  { return procs[current].gid; }
+uint32 proc_egid(void) { return procs[current].egid; }
+uint32 proc_sgid(void) { return procs[current].sgid; }
+
+static int uid_allowed(uint32 u)
+{
+    return u == procs[current].uid || u == procs[current].euid ||
+           u == procs[current].suid;
+}
+
+static int gid_allowed(uint32 g)
+{
+    return g == procs[current].gid || g == procs[current].egid ||
+           g == procs[current].sgid;
+}
+
+int proc_setuid(uint32 u)
+{
+    if (procs[current].euid != 0 && u != CRED_NONE &&
+        !uid_allowed(u))
+        return -1;
+    procs[current].uid = procs[current].euid = procs[current].suid = u;
+    return 0;
+}
+
+int proc_setgid(uint32 g)
+{
+    if (procs[current].euid != 0 && g != CRED_NONE &&
+        !gid_allowed(g))
+        return -1;
+    procs[current].gid = procs[current].egid = procs[current].sgid = g;
+    return 0;
+}
+
+int proc_setresuid(uint32 r, uint32 e, uint32 s)
+{
+    if (procs[current].euid != 0) {
+        if (r != CRED_NONE && !uid_allowed(r))
+            return -1;
+        if (e != CRED_NONE && !uid_allowed(e))
+            return -1;
+        if (s != CRED_NONE && !uid_allowed(s))
+            return -1;
+    }
+    if (r != CRED_NONE) procs[current].uid = r;
+    if (e != CRED_NONE) procs[current].euid = e;
+    if (s != CRED_NONE) procs[current].suid = s;
+    return 0;
+}
+
+int proc_setresgid(uint32 r, uint32 e, uint32 s)
+{
+    if (procs[current].euid != 0) {
+        if (r != CRED_NONE && !gid_allowed(r))
+            return -1;
+        if (e != CRED_NONE && !gid_allowed(e))
+            return -1;
+        if (s != CRED_NONE && !gid_allowed(s))
+            return -1;
+    }
+    if (r != CRED_NONE) procs[current].gid = r;
+    if (e != CRED_NONE) procs[current].egid = e;
+    if (s != CRED_NONE) procs[current].sgid = s;
+    return 0;
+}
+
+int proc_setreuid(uint32 r, uint32 e)
+{
+    int rv;
+    uint32 old_e = procs[current].euid;
+
+    if (procs[current].euid != 0) {
+        if (r != CRED_NONE && r != procs[current].uid && r != old_e)
+            return -1;
+        if (e != CRED_NONE && !uid_allowed(e))
+            return -1;
+    }
+    if (r != CRED_NONE) procs[current].uid = r;
+    if (e != CRED_NONE) {
+        procs[current].euid = e;
+        procs[current].suid = e;
+    }
+    rv = 0;
+    return rv;
+}
+
+int proc_setregid(uint32 r, uint32 e)
+{
+    uint32 old_e = procs[current].egid;
+
+    if (procs[current].euid != 0) {
+        if (r != CRED_NONE && r != procs[current].gid && r != old_e)
+            return -1;
+        if (e != CRED_NONE && !gid_allowed(e))
+            return -1;
+    }
+    if (r != CRED_NONE) procs[current].gid = r;
+    if (e != CRED_NONE) {
+        procs[current].egid = e;
+        procs[current].sgid = e;
+    }
+    return 0;
 }
