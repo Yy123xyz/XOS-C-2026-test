@@ -56,6 +56,11 @@ static uint64 wd_global_deadline;
 #define SYS_rt_sigprocmask   135
 #define SYS_rt_sigtimedwait  137
 #define SIGCHLD_NO           17
+#define SYS_ipc              117
+#define SYS_shmget           194
+#define SYS_shmctl           195
+#define SYS_shmat            196
+#define SYS_shmdt            197
 #define SYS_uname            160
 #define SYS_gettimeofday     169
 #define SYS_getuid           174
@@ -470,7 +475,7 @@ static void do_syscall(volatile uint64 *tf)
             ret = -38;
             break;
         }
-        if (proc_fork(tf) == 0)
+        if (proc_fork(tf, a1) == 0)
             ret = (long)tf[TF_A0];
         else
             ret = -12;
@@ -484,7 +489,7 @@ static void do_syscall(volatile uint64 *tf)
         break;
     }
     case SYS_wait4: {
-        int r = proc_wait(tf, (int)a0, a1);
+        int r = proc_wait(tf, (int)a0, a1, (int)a2);
 
         if (r == WAIT_BLOCK) {
             tf[TF_A0] = 0;
@@ -628,6 +633,35 @@ static void do_syscall(volatile uint64 *tf)
     case SYS_kill:
         ret = proc_kill((int)a0, (int)a1);
         break;
+    /* SysV 共享内存：iozone -t 4 用 shmget/shmat 汇总子进程结果 */
+    case SYS_shmget:
+        ret = fs_la_shmget((int)a0, a1, (int)a2);
+        break;
+    case SYS_shmat:
+        ret = (long)fs_la_shmat((int)a0, a1, (int)a2);
+        break;
+    case SYS_shmctl:
+        ret = fs_la_shmctl((int)a0, (int)a1, a2);
+        break;
+    case SYS_shmdt:
+        ret = 0;
+        break;
+    case SYS_ipc: {
+        /* 老 ABI 的 ipc() 复用：call 21=shmat 22=shmdt 23=shmget 24=shmctl */
+        int call = (int)a0;
+
+        if (call == 23)
+            ret = fs_la_shmget((int)a1, a2, (int)a3);
+        else if (call == 21)
+            ret = (long)fs_la_shmat((int)a1, a2, (int)a3);
+        else if (call == 24)
+            ret = fs_la_shmctl((int)a1, 0, 0);
+        else if (call == 22)
+            ret = 0;
+        else
+            ret = -38;
+        break;
+    }
     default:
         ret = -38;                     /* ENOSYS */
         break;

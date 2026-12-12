@@ -2,7 +2,7 @@
 #include "ext4.h"
 #include "string.h"
 
-#define MAX_PROCS 8
+#define MAX_PROCS 16
 #define TF_BASE   0x218000UL      /* 进程 0 的 trapframe；后续每 0x200 一个 */
 #define TF_STRIDE 0x200UL
 
@@ -15,6 +15,7 @@ struct proc {
     int status;
     uint64 root;
     uint64 wait_uptr;
+    int wait_pid;                      /* 正在 wait4 的目标 pid；0=任意 */
     int block_wait;                    /* 1=阻塞在 wait4，别被管道唤醒 */
 };
 
@@ -55,6 +56,7 @@ void proc_init(uint64 root, uint64 entry)
     procs[0].state = P_RUNNING;
     procs[0].parent = 0;
     procs[0].root = root;
+    procs[0].wait_pid = 0;
     current = 0;
     fs_la_init();
     la_pgd_root = root;
@@ -197,6 +199,7 @@ int proc_kill(int pid, int sig)
             la_pgd_root = save_root;
         }
         procs[pp].wait_uptr = 0;
+        procs[pp].wait_pid = 0;
         procs[pp].block_wait = 0;
         procs[pp].state = P_READY;
     }
@@ -225,7 +228,7 @@ void proc_schedule(void)
     }
 }
 
-int proc_fork(volatile uint64 *tf)
+int proc_fork(volatile uint64 *tf, uint64 stack)
 {
     int i, pid;
 
@@ -249,6 +252,14 @@ int proc_fork(volatile uint64 *tf)
         for (k = 0; k < TF_BYTES / 8; k++)
             ctf[k] = tf[k];
         ctf[TF_A0] = 0;
+        /*
+         * basic 的 clone(fn, arg, stack, size, SIGCHLD) 走
+         * __clone 汇编：子进程返回后从 $sp 取 fn/arg 调用。
+         * 内核必须把子进程的 sp 换到调用者给的新栈，否则父子
+         * 共用同一个栈，子进程取到垃圾 fn 直接异常。
+         */
+        if (stack)
+            ctf[TF_SP] = stack;
         /* 子进程从 clone 返回，也要跳过 ecall */
         ctf[TF_ERA] += 4;
     }
@@ -266,7 +277,13 @@ static int strchr2(const char *p)
     return 0;
 }
 
-#define EXEC_MAX_ARGS 8
+/*
+ * 官方 iozone 脚本的一条命令有 10 个参数
+ * （./iozone -t 4 -i 0 -i 1 -r 1k -s 1m），之前只有 8 个槽，
+ * 参数被截断成 "-r" 后面没有值，iozone 报 option requires an
+ * argument，整组拿不到分。
+ */
+#define EXEC_MAX_ARGS 32
 static char argbuf[EXEC_MAX_ARGS][256];
 static char envbuf[EXEC_MAX_ARGS][256];
 
@@ -639,7 +656,9 @@ void proc_exit(volatile uint64 *tf, int status)
     procs[current].status = status & 0xff;
 
     pp = pid_index(procs[current].parent);
-    if (pp >= 0 && procs[pp].state == P_BLOCKED) {
+    if (pp >= 0 && procs[pp].state == P_BLOCKED &&
+        (procs[pp].wait_pid == 0 ||
+         procs[pp].wait_pid == procs[current].pid)) {
         volatile uint64 *ptf = tf_slot(pp);
 
         ptf[TF_A0] = (uint64)procs[current].pid;
@@ -658,10 +677,21 @@ void proc_exit(volatile uint64 *tf, int status)
             la_pgd_root = save_root;
         }
         procs[pp].wait_uptr = 0;
+        procs[pp].wait_pid = 0;
         procs[pp].block_wait = 0;
         procs[pp].state = P_READY;
         procs[current].state = P_FREE;
     }
+
+    /*
+     * 子进程 reparent 到 1 号进程（Linux 语义）：LTP 用例经常
+     * fork 后自己先退出，如果子进程一直挂着“已死父进程”的 pid，
+     * 退出后没人 wait 会永久占一个进程槽。
+     */
+    for (int k = 1; k < MAX_PROCS; k++)
+        if (procs[k].state != P_FREE &&
+            procs[k].parent == procs[current].pid)
+            procs[k].parent = 1;
 
     /* 归还退出进程的用户页和页表，否则每次 exec/fork 都会永久
      * 泄漏一份地址空间，跑满测试组之前就把 1GB PMM 耗尽。 */
@@ -679,7 +709,7 @@ void proc_exit(volatile uint64 *tf, int status)
 }
 
 /* 返回 pid、-ECHILD，或 WAIT_BLOCK 表示已标记 BLOCKED、调用者负责调度 */
-int proc_wait(volatile uint64 *tf, int pid, uint64 uptr)
+int proc_wait(volatile uint64 *tf, int pid, uint64 uptr, int options)
 {
     int i, has_child = 0;
 
@@ -702,8 +732,11 @@ int proc_wait(volatile uint64 *tf, int pid, uint64 uptr)
             has_child = 1;
     if (!has_child)
         return -10;                    /* ECHILD */
+    if (options & 1)                    /* WNOHANG：没有可回收的子进程 */
+        return 0;
     procs[current].state = P_BLOCKED;
     procs[current].wait_uptr = uptr;
+    procs[current].wait_pid = pid > 0 ? pid : 0;
     procs[current].block_wait = 1;
     return 0x7fff;                     /* WAIT_BLOCK */
 }

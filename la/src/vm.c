@@ -220,6 +220,8 @@ uint64 la_pte_lookup(uint64 root, uint64 va)
  * 和页表页本身。内核映射（UART，PLV=0）跳过。
  * 调用时 CPU 处于 DA=1/PG=0，所有页表都是物理地址，直接访问安全。
  */
+static int la_va_is_shared(uint64 va);
+
 void la_free_user_root(uint64 root)
 {
     uint64 *t2;
@@ -249,8 +251,14 @@ void la_free_user_root(uint64 root)
             for (k = 0; k < 512; k++) {
                 uint64 pte = t0[k];
 
-                /* 物理地址只取低 48 位；高位的 NX 等标志必须剥掉 */
-                if ((pte & PTE_V) && (((pte >> 2) & 3) == 3))
+                /*
+                 * SysV shm 页是父子共享的，不能随某个进程退出而释放；
+                 * 否则另一个进程还在用的共享页会被 PMM 重新分配。
+                 */
+                if ((pte & PTE_V) && (((pte >> 2) & 3) == 3) &&
+                    !la_va_is_shared(((uint64)i << 30) |
+                                     ((uint64)j << 21) |
+                                     ((uint64)k << 12)))
                     pmm_free_page(pte & 0x0000fffffffff000ULL);
             }
             pmm_free_page(t0pa);
@@ -356,6 +364,32 @@ void la_map_kernel_bits(uint64 root)
     la_map_page(root, 0x1fe00000, 0x1fe00000, 0, 0);
 }
 
+/* SysV 共享内存区间：fork 时这些页必须保持共享物理页，不能深拷贝 */
+#define LA_SHM_RANGES 64
+static uint64 shm_va_start[LA_SHM_RANGES];
+static uint64 shm_va_end[LA_SHM_RANGES];
+static int shm_range_count;
+
+void la_vm_mark_shared(uint64 va, uint64 len)
+{
+    for (int i = 0; i < shm_range_count; i++)
+        if (shm_va_start[i] == va && shm_va_end[i] == va + len)
+            return;
+    if (shm_range_count < LA_SHM_RANGES) {
+        shm_va_start[shm_range_count] = va;
+        shm_va_end[shm_range_count] = va + len;
+        shm_range_count++;
+    }
+}
+
+static int la_va_is_shared(uint64 va)
+{
+    for (int i = 0; i < shm_range_count; i++)
+        if (va >= shm_va_start[i] && va < shm_va_end[i])
+            return 1;
+    return 0;
+}
+
 uint64 la_vm_copy_root(uint64 src_root)
 {
     /* 只复制用户页（PLV=3），内核区由 refill 的恒等映射负责 */
@@ -396,6 +430,13 @@ uint64 la_vm_copy_root(uint64 src_root)
                         pte = s0[k];
                         if (((pte >> 2) & 3) != 3)
                             continue;   /* 内核映射不复制 */
+                        /* SysV shm 区间：父子共享同一物理页 */
+                        if (la_va_is_shared(((uint64)i << 30) |
+                                            ((uint64)j << 21) |
+                                            ((uint64)k << 12))) {
+                            d0[k] = pte;
+                            continue;
+                        }
                         {
                             uint64 pa = pmm_alloc_page();
                             unsigned char *sp =
@@ -426,6 +467,30 @@ void la_put_user(uint64 uva, uint64 val, int len)
 
         if (pa)
             *(unsigned char *)pa = (unsigned char)(val >> (8 * i));
+    }
+}
+
+void la_put_user_buf(uint64 uva, const void *src, uint64 len)
+{
+    const uint8 *s = (const uint8 *)src;
+
+    while (len) {
+        uint64 pa = la_va_to_pa(uva);
+        uint64 off = uva & (PAGE_SIZE - 1);
+        uint64 n = PAGE_SIZE - off;
+        uint64 i;
+
+        if (n > len)
+            n = len;
+        if (pa) {
+            uint8 *d = (uint8 *)pa;
+
+            for (i = 0; i < n; i++)
+                d[i] = s[i];
+        }
+        s += n;
+        uva += n;
+        len -= n;
     }
 }
 

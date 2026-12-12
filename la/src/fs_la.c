@@ -8,7 +8,13 @@ enum { LA_FD_FREE, LA_FD_CONSOLE, LA_FD_EXT4, LA_FD_PIPE_R, LA_FD_PIPE_W,
 #define LA_MAX_PIPES 64
 #define PIPE_SIZE    4096
 #define MEM_MAX      64
-#define MEM_FILE_CAP (64 * 1024)
+/*
+ * iozone 用 1MB 文件跑吞吐测试。数据页改成按需分配 + 每节点一张
+ * 4KB 页索引（2MB/4KB = 512 项刚好一张页），不再假设 pmm 能给出
+ * 连续的大块物理内存——之前的连续假设在内存碎片化后会踩坏别的页。
+ */
+#define MEM_FILE_CAP (2 * 1024 * 1024)
+#define MEM_INDEX_MAX (MEM_FILE_CAP / PAGE_SIZE)
 
 struct la_fd {
     int used;
@@ -31,7 +37,7 @@ struct mem_node {
     int used;
     int isdir;
     char path[128];
-    uint64 pa;         /* 文件数据物理地址（连续 16 页） */
+    uint64 pa;         /* 页索引表的物理地址（每项指向一个 4KB 数据页） */
     uint32 size;
     uint64 atime_sec, atime_nsec;
     uint64 mtime_sec, mtime_nsec;
@@ -464,28 +470,56 @@ static struct mem_node *mem_create(const char *path, int isdir)
     return 0;
 }
 
-static uint64 mem_alloc_data(void)
+static uint64 mem_new_page(void)
 {
-    uint64 base = pmm_alloc_page();
-    uint64 i;
+    uint64 p = pmm_alloc_page();
+    unsigned char *q = (unsigned char *)p;
 
-    for (i = 1; i < MEM_FILE_CAP / PAGE_SIZE; i++) {
-        uint64 p = pmm_alloc_page();
-        unsigned char *q = (unsigned char *)p;
-        uint64 k;
+    if (!p)
+        return 0;
+    for (uint64 i = 0; i < PAGE_SIZE; i++)
+        q[i] = 0;
+    return p;
+}
 
-        for (k = 0; k < PAGE_SIZE; k++)
-            q[k] = 0;
-        (void)p;
+/* 取页索引表；alloc 时按需分配一张 4KB 页（512 项） */
+static uint64 *mem_index(struct mem_node *m, int alloc)
+{
+    if (!m->pa) {
+        if (!alloc)
+            return 0;
+        m->pa = mem_new_page();
+        if (!m->pa)
+            return 0;
     }
-    {
-        unsigned char *q = (unsigned char *)base;
-        uint64 k;
+    return (uint64 *)m->pa;
+}
 
-        for (k = 0; k < PAGE_SIZE; k++)
-            q[k] = 0;
+/* 返回 off 处字节的内核物理地址；alloc=0 时未写入的页返回 0 */
+static unsigned char *mem_data(struct mem_node *m, uint32 off, int alloc)
+{
+    uint64 *idx;
+    uint64 p;
+    uint32 i;
+
+    if (off >= MEM_FILE_CAP)
+        return 0;
+    idx = mem_index(m, alloc);
+    if (!idx)
+        return 0;
+    i = off / PAGE_SIZE;
+    if (i >= MEM_INDEX_MAX)
+        return 0;
+    p = idx[i];
+    if (!p) {
+        if (!alloc)
+            return 0;
+        p = mem_new_page();
+        if (!p)
+            return 0;
+        idx[i] = p;
     }
-    return base;
+    return (unsigned char *)(p + (off % PAGE_SIZE));
 }
 
 /* busybox 的 df/free/ps/hwclock 需要的最小 /proc、/dev 节点 */
@@ -499,10 +533,13 @@ static void mem_mkfile(const char *path, const char *content)
         m = mem_create(path, 0);
     if (!m)
         return;
-    if (!m->pa)
-        m->pa = mem_alloc_data();
-    for (i = 0; i < n; i++)
-        *(unsigned char *)(m->pa + i) = (unsigned char)content[i];
+    for (i = 0; i < n; i++) {
+        unsigned char *q = mem_data(m, (uint32)i, 1);
+
+        if (!q)
+            break;
+        *q = (unsigned char)content[i];
+    }
     m->size = (uint32)n;
 }
 
@@ -854,10 +891,26 @@ long fs_la_read(int fd, uint64 buf_uva, uint64 len)
 
         if (n > len)
             n = len;
-        for (i = 0; i < n; i++) {
-            uint64 pa = m->pa + f[fd].off + i;
+        {
+            uint64 done = 0;
 
-            la_put_user(buf_uva + i, *(unsigned char *)pa, 1);
+            while (done < n) {
+                uint32 off = (uint32)(f[fd].off + done);
+                uint64 poff = off & (PAGE_SIZE - 1);
+                uint64 chunk = PAGE_SIZE - poff;
+                unsigned char *q;
+
+                if (chunk > n - done)
+                    chunk = n - done;
+                q = mem_data(m, off, 0);
+                if (q) {
+                    la_put_user_buf(buf_uva + done, q, chunk);
+                } else {
+                    for (i = 0; i < chunk; i++)
+                        la_put_user(buf_uva + done + i, 0, 1);
+                }
+                done += chunk;
+            }
         }
         f[fd].off += n;
         return (long)n;
@@ -920,11 +973,28 @@ long fs_la_write(int fd, uint64 buf_uva, uint64 len)
             len = MEM_FILE_CAP > off ? MEM_FILE_CAP - off : 0;
         if (len == 0)
             return -28;
-        if (!m->pa)
-            m->pa = mem_alloc_data();
-        for (i = 0; i < len; i++)
-            *(unsigned char *)(m->pa + off + i) =
-                (unsigned char)la_get_user(buf_uva + i, 1);
+        {
+            uint64 done = 0;
+
+            while (done < len) {
+                uint32 o = (uint32)(off + done);
+                uint64 poff = o & (PAGE_SIZE - 1);
+                uint64 chunk = PAGE_SIZE - poff;
+                unsigned char *q;
+
+                if (chunk > len - done)
+                    chunk = len - done;
+                q = mem_data(m, o, 1);
+                if (!q) {
+                    if (done == 0)
+                        return -28;
+                    break;
+                }
+                la_copy_user(q, buf_uva + done, chunk);
+                done += chunk;
+            }
+            len = done;
+        }
         f[fd].off = off + len;
         if (f[fd].off > m->size)
             m->size = (uint32)f[fd].off;
@@ -1733,16 +1803,86 @@ uint64 fs_la_mmap(uint64 addr, uint64 len, uint64 prot, uint64 flags,
             struct mem_node *m = &mems[f[fd].ino];
             uint64 done = 0;
 
-            if (m->pa) {
-                while (done < len && off + done < m->size) {
-                    uint64 pa = la_va_to_pa(va + done);
+            while (done < len && off + done < m->size) {
+                uint64 pa = la_va_to_pa(va + done);
+                unsigned char *q =
+                    mem_data(m, (uint32)(off + done), 0);
 
-                    if (pa)
-                        *(unsigned char *)pa = *(unsigned char *)(m->pa + off + done);
-                    done++;
-                }
+                if (pa && q)
+                    *(unsigned char *)pa = *q;
+                done++;
             }
         }
     }
     return va;
+}
+
+/* ---------------- SysV 共享内存（iozone -t 4 需要） ---------------- */
+#define SHM_MAX_SEGS  8
+#define SHM_MAX_PAGES 128
+#define SHM_BASE      0x28000000UL   /* 栈(0x30000000)下方，用户可写 */
+#define SHM_STRIDE    0x100000UL
+
+struct shm_seg {
+    int used;
+    uint64 npages;
+    uint64 pa[SHM_MAX_PAGES];
+};
+static struct shm_seg shm_segs[SHM_MAX_SEGS];
+
+long fs_la_shmget(int key, uint64 size, int flags)
+{
+    uint64 np, j;
+    int i;
+
+    (void)key;
+    (void)flags;
+    if (size == 0)
+        return -22;
+    np = (size + PAGE_SIZE - 1) / PAGE_SIZE;
+    if (np > SHM_MAX_PAGES)
+        return -22;
+    for (i = 0; i < SHM_MAX_SEGS; i++)
+        if (!shm_segs[i].used)
+            break;
+    if (i == SHM_MAX_SEGS)
+        return -28;
+    for (j = 0; j < np; j++) {
+        shm_segs[i].pa[j] = mem_new_page();
+        if (!shm_segs[i].pa[j])
+            return -12;
+    }
+    shm_segs[i].npages = np;
+    shm_segs[i].used = 1;
+    return i + 1;
+}
+
+uint64 fs_la_shmat(int shmid, uint64 addr, int flags)
+{
+    int idx = shmid - 1;
+    uint64 va, i;
+
+    (void)addr;
+    (void)flags;
+    if (idx < 0 || idx >= SHM_MAX_SEGS || !shm_segs[idx].used)
+        return (uint64)-1;
+    va = SHM_BASE + (uint64)idx * SHM_STRIDE;
+    for (i = 0; i < shm_segs[idx].npages; i++)
+        la_map_page(la_pgd_root, va + i * PAGE_SIZE,
+                    shm_segs[idx].pa[i], 3, 1);
+    __asm__ volatile("invtlb 0, $zero, $zero" ::: "memory");
+    la_tlb_prefill_kernel();
+    la_vm_mark_shared(va, shm_segs[idx].npages * PAGE_SIZE);
+    return va;
+}
+
+long fs_la_shmctl(int shmid, int cmd, uint64 buf)
+{
+    int idx = shmid - 1;
+
+    (void)cmd;
+    (void)buf;
+    if (idx < 0 || idx >= SHM_MAX_SEGS || !shm_segs[idx].used)
+        return -22;
+    return 0;
 }

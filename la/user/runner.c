@@ -44,9 +44,9 @@ static long sys_execve(const char *p, char **argv, char **envp)
     return sc5(221, (long)p, (long)argv, (long)envp, 0);
 }
 
-static long sys_wait4(long pid, int *status)
+static long sys_wait4(long pid, int *status, int flags)
 {
-    return sc5(260, pid, (long)status, 0, 0);
+    return sc5(260, pid, (long)status, flags, 0);
 }
 
 static long sys_faccessat(const char *p)
@@ -202,7 +202,7 @@ static void run_variant(const char *root, const char *suffix)
         }
         if (pid > 0) {
             int st = 0;
-            sys_wait4(pid, &st);
+            sys_wait4(pid, &st, 0);
         }
     }
 
@@ -254,7 +254,7 @@ static void run_lua(const char *root, const char *suffix)
             sys_exit(127);
         }
         if (pid > 0)
-            sys_wait4(pid, &st);
+            sys_wait4(pid, &st, 0);
         puts("testcase lua ");
         puts(lua_tests[i]);
         puts(((st >> 8) == 0) ? " success\n" : " fail\n");
@@ -296,7 +296,7 @@ static void run_busybox(const char *root, const char *suffix)
         sys_exit(127);
     }
     if (pid > 0)
-        sys_wait4(pid, &st);
+        sys_wait4(pid, &st, 0);
 }
 
 /*
@@ -334,7 +334,7 @@ static void run_group_script(const char *root, const char *name, long budget_sec
         sys_exit(127);
     }
     if (pid > 0)
-        sys_wait4(pid, &st);
+        sys_wait4(pid, &st, 0);
 
     puts("[grp] leave ");
     puts(root);
@@ -399,11 +399,23 @@ static void ltp_run_one(const char *root, const char *name)
     if (pid <= 0)
         return;
 
-    ts[0] = 20;
+    /*
+     * 8 秒足够正常 LTP 用例（多在 1s 内结束）；LA 没有信号，
+     * 需要 alarm/pause 的用例只能靠这个超时收掉。取 8s 是为了
+     * 让 100 多个用例在 900~1000s 预算内尽量全部覆盖。
+     */
+    ts[0] = 8;
     ts[1] = 0;
     if (sys_sigtimedwait(&set, 0, ts) != 17)
         sys_kill(pid, 9);
-    sys_wait4(pid, &st);
+    sys_wait4(pid, &st, 0);
+
+    /*
+     * LTP 用例可能留下被 reparent 到 runner 的子进程：非阻塞地把
+     * 已经退出的收掉，避免 16 个进程槽被僵尸占满。
+     */
+    while (sys_wait4(-1, &st, 1) > 0)
+        ;
 }
 
 static void run_ltp_dir(const char *root, long budget_sec)
@@ -472,7 +484,7 @@ void _start(void)
      * 也不会把评测机的 LA 轮拖到超时（超时会把整轮判 0）。
      */
     puts("LA RUNNER START\n");
-    sys_watchdog(6000, 1);
+    sys_watchdog(6600, 1);
 
     /* 与官方 run-all.sh 一致：每组先 glibc 再 musl，保证一组出问题
      * 时另一列的基础组已经拿到分。 */
@@ -484,24 +496,22 @@ void _start(void)
     run_busybox("/musl", "-musl");
 
     /*
-     * 重负载组按“分值/稳定性”排序：libctest-musl 是 LA 最大的一块
-     * （213 分），iozone 次之（67 分），libcbench 最后。
-     * 上一轮 LA 在 libcbench-musl 里触发了内核异常后关机，后面的组
-     * 全部没跑到；因此把 libcbench 放到最后，即使它把内核弄挂，
-     * libctest/iozone 的输出也已经落盘。
+     * 重负载组按“分值/危险度”排序：
+     *   1. libctest-musl（215 分）
+     *   2. LTP glibc/musl（各 ~340 分，runner 内部每个用例 20s 超时）
+     *   3. libcbench / iozone
+     * 上一轮 LA 在 iozone 组一开始就触发内核异常并关机，把后面
+     * 所有组都带走了；现在把最危险的 iozone 放到最后，LTP 这种
+     * 高分大组排在它前面。lmbench/cyclictest 仍不跑（需要信号和
+     * 线程，打开了会卡住整轮）。
      */
     run_group_script("/musl", "libctest_testcode.sh", 1800);
-    run_group_script("/glibc", "iozone_testcode.sh", 600);
-    run_group_script("/musl", "iozone_testcode.sh", 600);
+    run_ltp_dir("/glibc", 1000);
+    run_ltp_dir("/musl", 1000);
     run_group_script("/glibc", "libcbench_testcode.sh", 300);
     run_group_script("/musl", "libcbench_testcode.sh", 300);
-
-    /*
-     * LTP 放在最后：LA 缺信号/线程/socket，很多用例会卡到 20s 超时，
-     * 单列预算 1200s。LTP 目录不存在（本地小镜像）就直接跳过。
-     */
-    run_ltp_dir("/glibc", 900);
-    run_ltp_dir("/musl", 900);
+    run_group_script("/glibc", "iozone_testcode.sh", 600);
+    run_group_script("/musl", "iozone_testcode.sh", 600);
 
     /*
      * lmbench / cyclictest 暂时不跑：
