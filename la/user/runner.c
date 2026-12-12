@@ -157,12 +157,16 @@ static void run_variant(const char *root, const char *suffix)
 
         pid = (int)sys_clone();
         if (pid == 0) {
+            long er;
+
             app(argv0, path);
             argv[0] = argv0;
             argv[1] = 0;
-            sys_execve(path, argv, envp);
+            er = sys_execve(path, argv, envp);
             puts("runner: exec failed: ");
             puts(path);
+            puts(" err=");
+            put_uint((unsigned long)(-er));
             puts("\n");
             sys_exit(127);
         }
@@ -203,13 +207,20 @@ static void run_lua(const char *root, const char *suffix)
 
         pid = (int)sys_clone();
         if (pid == 0) {
+            long er;
+
             app(path, root);
             app(path + slen(path), "/lua");
             app(argv0, "lua");
             argv[0] = argv0;
             argv[1] = (char *)lua_tests[i];
             argv[2] = 0;
-            sys_execve(path, argv, envp);
+            er = sys_execve(path, argv, envp);
+            puts("runner: lua exec failed: ");
+            puts(path);
+            puts(" err=");
+            put_uint((unsigned long)(-er));
+            puts("\n");
             sys_exit(127);
         }
         if (pid > 0)
@@ -273,6 +284,13 @@ static void run_group_script(const char *root, const char *name, long budget_sec
     if (sys_faccessat(name) < 0)
         return;
 
+    /* 组前后各留一行：runner 中途挂掉时能看出走到哪一组 */
+    puts("[grp] enter ");
+    puts(root);
+    puts("/");
+    puts(name);
+    puts("\n");
+
     pid = (int)sys_clone();
     if (pid == 0) {
         app(path, root);
@@ -287,6 +305,12 @@ static void run_group_script(const char *root, const char *name, long budget_sec
     }
     if (pid > 0)
         sys_wait4(pid, &st);
+
+    puts("[grp] leave ");
+    puts(root);
+    puts("/");
+    puts(name);
+    puts("\n");
 }
 
 void _start(void)
@@ -307,10 +331,14 @@ void _start(void)
     run_busybox("/glibc", "-glibc");
     run_busybox("/musl", "-musl");
 
-    /* 便宜且稳的先跑；libctest-musl 是 LA 最大的一块，放在长组前面 */
+    /*
+     * libctest-musl 是 LA 最大的一块（213 分），放在最前面跑；
+     * 之后才是 libcbench / iozone。每组的看门狗都会在超时后关机，
+     * 顺序越靠前越保险。
+     */
+    run_group_script("/musl", "libctest_testcode.sh", 900);
     run_group_script("/glibc", "libcbench_testcode.sh", 300);
     run_group_script("/musl", "libcbench_testcode.sh", 300);
-    run_group_script("/musl", "libctest_testcode.sh", 600);
     run_group_script("/glibc", "iozone_testcode.sh", 600);
     run_group_script("/musl", "iozone_testcode.sh", 600);
 

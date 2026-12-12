@@ -42,6 +42,14 @@ static char cwd[LA_MAX_PROCS][128];
 static uint64 brk_cur[LA_MAX_PROCS];
 static uint64 mmap_top[LA_MAX_PROCS];
 
+/*
+ * 当前测例的变体根（glibc / musl）。官方盘把两套运行库放在
+ * <variant>/lib 下，而动态链接器打开的是 /lib/libc.so.6、
+ * /etc/ld.so.cache 这类绝对路径，所以 ext4 查找失败时再按变体
+ * 根映射一次（等价于 RV 侧 fs_test_root 的 chroot 语义）。
+ */
+static char la_test_root[16];
+
 #define BRK_BASE   0x140000000UL
 #define MMAP_BASE  0x200000000UL
 
@@ -85,6 +93,106 @@ static void str_copy(char *dst, const char *src, int max)
     for (i = 0; i < max - 1 && src[i]; i++)
         dst[i] = src[i];
     dst[i] = 0;
+}
+
+void fs_la_set_root(const char *path)
+{
+    int n = 0;
+
+    while (*path == '/')
+        path++;
+    while (*path && *path != '/' && n < (int)sizeof(la_test_root) - 1)
+        la_test_root[n++] = *path++;
+    la_test_root[n] = 0;
+    if (strcmp(la_test_root, "glibc") != 0 &&
+        strcmp(la_test_root, "musl") != 0)
+        la_test_root[0] = 0;
+}
+
+/* 先按物理路径查；不存在且进程在某个变体根下时，映射成
+ * <root>/<path> 再查（/lib/x -> glibc/lib/x）。 */
+static int ext4_lookup_mapped(const char *path, uint32 *ino, uint8 *type,
+                              uint64 *size)
+{
+    char cand[220];
+    const char *p;
+    int n = 0;
+
+    if (ext4_lookup(path, ino, type, size) == 0)
+        return 0;
+    if (!la_test_root[0] || path[0] != '/')
+        return -1;
+
+    while (la_test_root[n] && n < 100) {
+        cand[n] = la_test_root[n];
+        n++;
+    }
+    if (n < 210)
+        cand[n++] = '/';
+    p = path;
+    while (*p == '/')
+        p++;
+    while (*p && n < 218)
+        cand[n++] = *p++;
+    cand[n] = 0;
+    if (ext4_lookup(cand, ino, type, size) == 0)
+        return 0;
+
+    /* /lib64/... 在盘上常常只建了 lib/... */
+    if (path[0] == '/' && path[1] == 'l' && path[2] == 'i' &&
+        path[3] == 'b' && path[4] == '6' && path[5] == '4' &&
+        path[6] == '/') {
+        n = 0;
+        while (la_test_root[n] && n < 100) {
+            cand[n] = la_test_root[n];
+            n++;
+        }
+        if (n < 210)
+            cand[n++] = '/';
+        cand[n++] = 'l';
+        cand[n++] = 'i';
+        cand[n++] = 'b';
+        cand[n++] = '/';
+        p = path + 7;
+        while (*p && n < 218)
+            cand[n++] = *p++;
+        cand[n] = 0;
+        if (ext4_lookup(cand, ino, type, size) == 0)
+            return 0;
+    }
+
+    /*
+     * 动态链接器的默认搜索路径可能是 /usr/lib64、/usr/lib64/tls 等，
+     * 而测试盘把库平铺在 <root>/lib。按 basename 再试一次。
+     */
+    if ((path[0] == '/' && path[1] == 'l' && path[2] == 'i' &&
+         path[3] == 'b') ||
+        (path[0] == '/' && path[1] == 'u' && path[2] == 's' &&
+         path[3] == 'r' && path[4] == '/' && path[5] == 'l' &&
+         path[6] == 'i' && path[7] == 'b')) {
+        const char *b = path;
+
+        for (p = path; *p; p++)
+            if (*p == '/')
+                b = p + 1;
+        n = 0;
+        while (la_test_root[n] && n < 100) {
+            cand[n] = la_test_root[n];
+            n++;
+        }
+        if (n < 210)
+            cand[n++] = '/';
+        cand[n++] = 'l';
+        cand[n++] = 'i';
+        cand[n++] = 'b';
+        cand[n++] = '/';
+        while (*b && n < 218)
+            cand[n++] = *b++;
+        cand[n] = 0;
+        if (ext4_lookup(cand, ino, type, size) == 0)
+            return 0;
+    }
+    return -1;
 }
 
 static void close_fd_entry(volatile struct la_fd *f, int fd);
@@ -460,7 +568,7 @@ long fs_la_openat(int dirfd, uint64 path_uva, int flags, int mode)
 
     m = mem_find(path);
     if (!m) {
-        if (ext4_present() && ext4_lookup(path, &ino, &type, &size) == 0) {
+        if (ext4_present() && ext4_lookup_mapped(path, &ino, &type, &size) == 0) {
             fd = alloc_fd();
             if (fd < 0)
                 return -24;
@@ -850,7 +958,7 @@ long fs_la_statx(int dirfd, uint64 path_uva, int flags, uint32 mask,
     if (m)
         return put_statx(stx_uva, (uint32)(m - mems) + 1000, m->isdir,
                          m->size);
-    if (ext4_present() && ext4_lookup(path, &ino, &type, &size) == 0)
+    if (ext4_present() && ext4_lookup_mapped(path, &ino, &type, &size) == 0)
         return put_statx(stx_uva, ino, type == EXT4_FT_DIR, size);
     if (is_bin_applet(path))
         return put_statx(stx_uva, 4242, 0, 0);
@@ -869,7 +977,7 @@ long fs_la_access(uint64 path_uva, int mode)
     resolve_path(path, sizeof(path), raw);
     if (mem_find(path))
         return 0;
-    if (ext4_present() && ext4_lookup(path, &ino, &type, &size) == 0)
+    if (ext4_present() && ext4_lookup_mapped(path, &ino, &type, &size) == 0)
         return 0;
     if (is_bin_applet(path))
         return 0;
@@ -1158,7 +1266,8 @@ long fs_la_chdir(uint64 path_uva)
     if (m && !m->isdir)
         return -20;
     if (!m) {
-        if (!ext4_present() || ext4_lookup(path, &ino, &type, &size) != 0 ||
+        if (!ext4_present() ||
+            ext4_lookup_mapped(path, &ino, &type, &size) != 0 ||
             type != EXT4_FT_DIR)
             return -2;
     }
@@ -1230,7 +1339,7 @@ long fs_la_rename(uint64 old_uva, uint64 new_uva)
         uint64 size;
 
         if (ext4_present() &&
-            ext4_lookup(op, &ino, &type, &size) == 0)
+            ext4_lookup_mapped(op, &ino, &type, &size) == 0)
             return -30;                /* ext4 只读 */
         return -2;
     }

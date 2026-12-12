@@ -324,29 +324,42 @@ int proc_exec(volatile uint64 *tf, uint64 path_uva, uint64 argv_uva,
         argc = 1;
     }
 
-    if (la_load_elf_ext4(rpath, &root, &entry, &phdr_va, &phnum, &phent,
-                         &brk_end, &at_base, &at_entry) != 0) {
-        /* /bin/<applet> 不存在时回退到 busybox（argv[0] 仍是 applet 名） */
-        const char *p = path + 1;
+    {
+        int err = la_load_elf_ext4(rpath, &root, &entry, &phdr_va, &phnum,
+                                   &phent, &brk_end, &at_base, &at_entry);
 
-        while (*p && *p != '/')
-            p++;
-        if (path[0] == '/' && *p == '/' && p[1] && strchr2(p + 1) == 0) {
-            {
+        if (err != 0) {
+            /* /bin/<applet> 不存在时回退到 busybox（argv[0] 仍是 applet 名） */
+            const char *p = path + 1;
+
+            while (*p && *p != '/')
+                p++;
+            if (path[0] == '/' && *p == '/' && p[1] &&
+                strchr2(p + 1) == 0) {
                 const char *bb = "/bin/busybox";
                 int bi;
 
                 for (bi = 0; bi < 127 && bb[bi]; bi++)
                     path[bi] = bb[bi];
                 path[bi] = 0;
+                err = la_load_elf_ext4(path, &root, &entry, &phdr_va,
+                                       &phnum, &phent, &brk_end, &at_base,
+                                       &at_entry);
             }
-            if (la_load_elf_ext4(path, &root, &entry, &phdr_va, &phnum,
-                                 &phent, &brk_end, &at_base, &at_entry) != 0)
-                return -1;
-        } else {
-            return -1;
+            if (err != 0) {
+                /* 串口直接留一行，runner 的 stdout 丢了也能定位 */
+                uart_puts("[exec] fail ");
+                uart_puts(rpath);
+                uart_puts(" err=");
+                uart_puthex((uint64)(-err));
+                uart_puts("\n");
+                return err;
+            }
         }
     }
+
+    /* /glibc/xxx 或 /musl/xxx：动态链接器之后打开的 /lib/... 需要映射 */
+    fs_la_set_root(rpath);
 
     old_root = procs[current].root;
     procs[current].root = root;

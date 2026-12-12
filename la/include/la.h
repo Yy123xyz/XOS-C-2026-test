@@ -97,6 +97,8 @@ typedef int int32;
 #define LA_MAX_FDS   32
 int proc_index(void);
 void fs_la_init(void);
+/* 当前测例变体根（"glibc"/"musl"）：动态链接器打开 /lib/... 时映射到 <root>/lib/... */
+void fs_la_set_root(const char *path);
 void fs_la_set_brk(uint64 v);
 void fs_la_after_fork(int parent, int child);
 void fs_la_on_exec(void);

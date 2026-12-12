@@ -412,11 +412,14 @@ static void do_syscall(volatile uint64 *tf)
         else
             ret = -12;
         break;
-    case SYS_execve:
-        if (proc_exec(tf, a0, a1, a2) == 0)
+    case SYS_execve: {
+        int e = proc_exec(tf, a0, a1, a2);
+
+        if (e == 0)
             return;
-        ret = -2;
+        ret = e;
         break;
+    }
     case SYS_wait4: {
         int r = proc_wait(tf, (int)a0, a1);
 

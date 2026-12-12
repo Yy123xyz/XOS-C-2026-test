@@ -1,5 +1,6 @@
 #include "la.h"
 #include "ext4.h"
+#include "string.h"
 
 #define USER_STACK_TOP 0x30000000UL
 
@@ -21,6 +22,139 @@ struct elf_phdr {
 
 static struct elf_ehdr exec_ehdr;
 static struct elf_phdr exec_phdrs[EXEC_MAX_PH];
+
+/*
+ * 官方 sdcard-la.img 的库放在 <variant>/lib 下：glibc 的
+ * PT_INTERP 写的是绝对路径 /lib/ld-linux-loongarch-lp64d.so.1，
+ * musl 写的是 /lib/ld-musl-loongarch-lp64d.so.1 但盘上只提供
+ * libc.so。RV 侧早就有这套回退，LA 之前只有 ext4_lookup(interp)，
+ * 于是所有动态链接的测例（basic 整组）都 exec failed。
+ */
+static int la_path_prefix(const char *s, const char *p)
+{
+    while (*p) {
+        if (*s++ != *p++)
+            return 0;
+    }
+    return 1;
+}
+
+static void la_path_copy(char *d, const char *s, int max)
+{
+    int n = 0;
+
+    while (s[n] && n < max - 1) {
+        d[n] = s[n];
+        n++;
+    }
+    d[n] = 0;
+}
+
+/* dir 为空时直接返回 rel；否则拼 dir + "/" + rel */
+static void la_path_build(char *out, int max, const char *dir,
+                          const char *rel)
+{
+    int n = 0;
+
+    if (dir && dir[0]) {
+        while (dir[n] && n < max - 1) {
+            out[n] = dir[n];
+            n++;
+        }
+        if (n < max - 1)
+            out[n++] = '/';
+    }
+    while (*rel && n < max - 1)
+        out[n++] = *rel++;
+    out[n] = 0;
+}
+
+/*
+ * 把 /lib64/... 改写成 /lib/...（有的工具链 PT_INTERP 用 lib64，
+ * 而测试盘只建了 lib）。
+ */
+static void la_path_lib64_to_lib(char *out, int max, const char *rel)
+{
+    if (la_path_prefix(rel, "lib64/")) {
+        la_path_build(out, max, "lib", rel + 6);
+        return;
+    }
+    la_path_copy(out, rel, max);
+}
+
+static int la_lookup_interp(const char *prog, const char *interp,
+                            uint32 *ino, uint8 *type, uint64 *size)
+{
+    char root[16], other[16], rel[160], cand[220], alt[220];
+    const char *v = interp;
+    int n = 0;
+
+    if (ext4_lookup(interp, ino, type, size) == 0)
+        return 0;
+
+    /* 程序的变体根目录（glibc / musl） */
+    while (*prog == '/')
+        prog++;
+    while (*prog && *prog != '/' && n < (int)sizeof(root) - 1)
+        root[n++] = *prog++;
+    root[n] = 0;
+    if (strcmp(root, "glibc") != 0 && strcmp(root, "musl") != 0)
+        root[0] = 0;
+    la_path_copy(other, strcmp(root, "musl") == 0 ? "glibc" : "musl",
+                 sizeof(other));
+
+    while (*v == '/')
+        v++;
+    la_path_copy(rel, v, sizeof(rel));
+
+    if (root[0]) {
+        la_path_build(cand, sizeof(cand), root, rel);
+        if (ext4_lookup(cand, ino, type, size) == 0)
+            return 0;
+        la_path_lib64_to_lib(alt, sizeof(alt), rel);
+        la_path_build(cand, sizeof(cand), root, alt);
+        if (ext4_lookup(cand, ino, type, size) == 0)
+            return 0;
+
+        /* 官方盘的 /musl/basic 里可能放的是 glibc 编的二进制 */
+        la_path_build(cand, sizeof(cand), other, rel);
+        if (ext4_lookup(cand, ino, type, size) == 0)
+            return 0;
+        la_path_build(cand, sizeof(cand), other, alt);
+        if (ext4_lookup(cand, ino, type, size) == 0)
+            return 0;
+    }
+
+    /* 磁盘根 */
+    if (ext4_lookup(rel, ino, type, size) == 0)
+        return 0;
+    if (ext4_lookup(alt, ino, type, size) == 0)
+        return 0;
+
+    /* musl 的动态链接器就是 libc.so */
+    {
+        const char *b = rel;
+        int slash = -1, i;
+
+        for (i = 0; rel[i]; i++)
+            if (rel[i] == '/')
+                slash = i;
+        b = (slash >= 0) ? rel + slash + 1 : rel;
+        if (la_path_prefix(b, "ld-musl")) {
+            if (root[0]) {
+                la_path_build(cand, sizeof(cand), root, "lib/libc.so");
+                if (ext4_lookup(cand, ino, type, size) == 0)
+                    return 0;
+                la_path_build(cand, sizeof(cand), other, "lib/libc.so");
+                if (ext4_lookup(cand, ino, type, size) == 0)
+                    return 0;
+            }
+            if (ext4_lookup("lib/libc.so", ino, type, size) == 0)
+                return 0;
+        }
+    }
+    return -1;
+}
 
 static void page_zero(uint64 pa)
 {
@@ -432,8 +566,8 @@ static int load_ext4_segments(uint64 root, uint32 ino, uint64 base,
     for (i = 0; i < exec_ehdr.phnum; i++) {
         struct elf_phdr *ph = &exec_phdrs[i];
 
-        if (ph->type == 1 && phdr_va == 0 && base == 0)
-            phdr_va = ph->vaddr - ph->offset + exec_ehdr.phoff;
+        if (ph->type == 1 && phdr_va == 0)
+            phdr_va = ph->vaddr + base - ph->offset + exec_ehdr.phoff;
         if (ph->type != 1 || ph->memsz == 0)
             continue;
         if (ph->vaddr + ph->memsz + base > brk_end)
@@ -476,27 +610,31 @@ int la_load_elf_ext4(const char *path, uint64 *out_root, uint64 *out_entry,
     uint8 type, itype;
     uint64 size, isize, entry, root, brk_end = 0, phdr_va = 0;
     uint64 at_base = 0, main_entry = 0, interp_entry = 0;
+    uint64 main_base = 0;
     int phnum = 0, phent = 0;
     char interp[160];
 
     interp[0] = 0;
     if (!ext4_present() || ext4_lookup(path, &ino, &type, &size) != 0)
-        return -1;
+        return -2;                     /* ENOENT */
     if (ext4_read(ino, 0, &exec_ehdr, sizeof(exec_ehdr)) !=
         (int)sizeof(exec_ehdr))
-        return -1;
+        return -8;                     /* ENOEXEC */
     if (exec_ehdr.machine != 258 || exec_ehdr.phnum == 0 ||
         exec_ehdr.phnum > EXEC_MAX_PH)
-        return -1;
+        return -8;
     {
         int n = exec_ehdr.phnum * exec_ehdr.phentsize;
 
         if (n > (int)sizeof(exec_phdrs))
-            return -1;
+            return -8;
         if (ext4_read(ino, exec_ehdr.phoff, exec_phdrs, n) != n)
-            return -1;
+            return -8;
     }
-    main_entry = exec_ehdr.entry;
+    /* ET_DYN(3)：PIE 主程序给一个固定基址，避免映射页 0 */
+    if (exec_ehdr.type == 3)
+        main_base = 0x10000UL;
+    main_entry = main_base + exec_ehdr.entry;
 
     /* 找 PT_INTERP 并读出解释器路径（在覆盖 exec_* 之前做） */
     for (int k = 0; k < exec_ehdr.phnum; k++) {
@@ -506,37 +644,41 @@ int la_load_elf_ext4(const char *path, uint64 *out_root, uint64 *out_entry,
 
             if (ext4_read(ino, exec_phdrs[k].offset, interp, len) !=
                 (int)len)
-                return -1;
+                return -8;
             interp[len] = 0;
             break;
         }
     }
 
     root = new_table();
-    if (load_ext4_segments(root, ino, 0, &brk_end, &phdr_va, &entry,
-                           &phnum, &phent) != 0)
-        return -1;
+    if (load_ext4_segments(root, ino, main_base, &brk_end, &phdr_va,
+                           &entry, &phnum, &phent) != 0)
+        return -8;
 
     if (interp[0]) {
         uint64 ibase = INTERP_BASE;
         uint64 main_brk = brk_end;
         uint64 dummy;
 
-        if (ext4_lookup(interp, &iino, &itype, &isize) != 0)
-            return -1;
+        /*
+         * PT_INTERP 是 /lib/...，但官方测试盘把库放在
+         * <variant>/lib 下，且 musl 只提供 libc.so。
+         */
+        if (la_lookup_interp(path, interp, &iino, &itype, &isize) != 0)
+            return -2;
         /* 解释器若是 ET_DYN，加一个固定基址；ET_EXEC 则按链接地址 */
         {
             struct elf_ehdr tmp;
 
             if (ext4_read(iino, 0, &tmp, sizeof(tmp)) != (int)sizeof(tmp))
-                return -1;
+                return -8;
             /* ET_EXEC(2) 按链接地址加载；ET_DYN(3) 才加基址 */
             if (tmp.type == 2)
                 ibase = 0;
         }
         if (load_ext4_segments(root, iino, ibase, &dummy, &phdr_va,
                                &interp_entry, &phnum, &phent) != 0)
-            return -1;
+            return -8;
         at_base = ibase;
         entry = interp_entry;
         brk_end = main_brk;            /* 程序 break 仍以主程序为界 */
@@ -551,7 +693,7 @@ int la_load_elf_ext4(const char *path, uint64 *out_root, uint64 *out_entry,
                 phdr_va = 0;
                 for (int k = 0; k < exec_ehdr.phnum; k++) {
                     if (exec_phdrs[k].type == 1) {
-                        phdr_va = exec_phdrs[k].vaddr -
+                        phdr_va = exec_phdrs[k].vaddr + main_base -
                                   exec_phdrs[k].offset + exec_ehdr.phoff;
                         break;
                     }
