@@ -54,6 +54,36 @@ static long sys_faccessat(const char *p)
     return sc5(48, -100, (long)p, 0, 0);
 }
 
+static long sys_openat(int dirfd, const char *p, int flags, int mode)
+{
+    return sc5(56, dirfd, (long)p, flags, mode);
+}
+
+static long sys_close(int fd)
+{
+    return sc5(57, fd, 0, 0, 0);
+}
+
+static long sys_getdents64(int fd, void *buf, long len)
+{
+    return sc5(61, fd, (long)buf, len, 0);
+}
+
+static long sys_kill(long pid, long sig)
+{
+    return sc5(129, pid, sig, 0, 0);
+}
+
+static long sys_sigtimedwait(unsigned long *set, void *info, long *ts)
+{
+    return sc5(137, (long)set, (long)info, (long)ts, 8);
+}
+
+static long sys_gettimeofday(long *tv)
+{
+    return sc5(169, (long)tv, 0, 0, 0);
+}
+
 /*
  * 内核看门狗：seconds 秒后强制 poweroff。第二个参数 0=本组预算，
  * 1=整轮兜底预算。LA 没有信号，卡死的测例只能靠内核定时器收尸。
@@ -313,6 +343,128 @@ static void run_group_script(const char *root, const char *name, long budget_sec
     puts("\n");
 }
 
+/*
+ * LTP 组：官方 ltp_testcode.sh 是 `for f in ltp/testcases/bin/*; do $f; done`，
+ * 但 LA 没有信号投递，LTP 用例自带的 alarm 超时不会触发，任何一个
+ * 卡死的用例都会吃掉整组时间。这里在 runner 里自己遍历目录，每个
+ * 用例用 sigtimedwait(SIGCHLD, 20s) 限时，超时就 kill 掉再继续。
+ */
+struct la_dirent64 {
+    u64 d_ino;
+    long d_off;
+    unsigned short d_reclen;
+    unsigned char d_type;
+    char d_name[];
+};
+
+static long now_sec(void)
+{
+    long tv[2];
+
+    tv[0] = 0;
+    tv[1] = 0;
+    sys_gettimeofday(tv);
+    return tv[0];
+}
+
+static void ltp_run_one(const char *root, const char *name)
+{
+    char path2[200], a0[200], proot[80];
+    char *argv[2];
+    char *envs[3];
+    int pid, st = 0;
+    unsigned long set = 1UL << 16;   /* SIGCHLD = 17 */
+    long ts[2];
+
+    app(path2, root);
+    app(path2 + slen(path2), "/ltp/testcases/bin/");
+    app(path2 + slen(path2), name);
+
+    /* LTP 数据文件通过 LTPROOT 定位；LA 没有 chroot，用物理路径 */
+    app(proot, "LTPROOT=");
+    app(proot + slen(proot), root);
+    app(proot + slen(proot), "/ltp");
+    envs[0] = (char *)"PATH=/bin:/sbin:/usr/bin:/usr/sbin";
+    envs[1] = proot;
+    envs[2] = 0;
+
+    pid = (int)sys_clone();
+    if (pid == 0) {
+        app(a0, path2);
+        argv[0] = a0;
+        argv[1] = 0;
+        sys_execve(path2, argv, envs);
+        sys_exit(127);
+    }
+    if (pid <= 0)
+        return;
+
+    ts[0] = 20;
+    ts[1] = 0;
+    if (sys_sigtimedwait(&set, 0, ts) != 17)
+        sys_kill(pid, 9);
+    sys_wait4(pid, &st);
+}
+
+static void run_ltp_dir(const char *root, long budget_sec)
+{
+    static char dbuf[4096];
+    char dir[160], name[128];
+    long fd, n, start;
+    unsigned int off;
+
+    app(dir, root);
+    app(dir + slen(dir), "/ltp/testcases/bin");
+    if (sys_chdir(root) < 0)
+        return;
+    fd = sys_openat(-100, dir, 0x10000, 0);   /* O_RDONLY|O_DIRECTORY */
+    if (fd < 0)
+        return;
+
+    sys_watchdog(budget_sec + 120, 0);
+    puts("[ltp] enter ");
+    puts(root);
+    puts("\n");
+    start = now_sec();
+
+    for (;;) {
+        n = sys_getdents64(fd, dbuf, (long)sizeof(dbuf));
+        if (n <= 0)
+            break;
+        off = 0;
+        while (off < (unsigned int)n) {
+            struct la_dirent64 *d = (struct la_dirent64 *)(dbuf + off);
+
+            if (d->d_reclen == 0)
+                break;
+            if ((d->d_type == 8 || d->d_type == 0) && d->d_name[0]) {
+                int k = 0;
+
+                while (d->d_name[k] && k < 127) {
+                    name[k] = d->d_name[k];
+                    k++;
+                }
+                name[k] = 0;
+                if (name[0] != '.' ||
+                    (name[1] && (name[1] != '.' || name[2])))
+                    ltp_run_one(root, name);
+            }
+            off += d->d_reclen;
+            if (now_sec() - start > budget_sec) {
+                puts("[ltp] budget ");
+                puts(root);
+                puts("\n");
+                sys_close(fd);
+                return;
+            }
+        }
+    }
+    sys_close(fd);
+    puts("[ltp] leave ");
+    puts(root);
+    puts("\n");
+}
+
 void _start(void)
 {
     /*
@@ -320,7 +472,7 @@ void _start(void)
      * 也不会把评测机的 LA 轮拖到超时（超时会把整轮判 0）。
      */
     puts("LA RUNNER START\n");
-    sys_watchdog(2700, 1);
+    sys_watchdog(6000, 1);
 
     /* 与官方 run-all.sh 一致：每组先 glibc 再 musl，保证一组出问题
      * 时另一列的基础组已经拿到分。 */
@@ -338,11 +490,18 @@ void _start(void)
      * 全部没跑到；因此把 libcbench 放到最后，即使它把内核弄挂，
      * libctest/iozone 的输出也已经落盘。
      */
-    run_group_script("/musl", "libctest_testcode.sh", 900);
+    run_group_script("/musl", "libctest_testcode.sh", 1800);
     run_group_script("/glibc", "iozone_testcode.sh", 600);
     run_group_script("/musl", "iozone_testcode.sh", 600);
     run_group_script("/glibc", "libcbench_testcode.sh", 300);
     run_group_script("/musl", "libcbench_testcode.sh", 300);
+
+    /*
+     * LTP 放在最后：LA 缺信号/线程/socket，很多用例会卡到 20s 超时，
+     * 单列预算 1200s。LTP 目录不存在（本地小镜像）就直接跳过。
+     */
+    run_ltp_dir("/glibc", 900);
+    run_ltp_dir("/musl", 900);
 
     /*
      * lmbench / cyclictest 暂时不跑：

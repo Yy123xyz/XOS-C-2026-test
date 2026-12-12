@@ -88,6 +88,121 @@ void proc_wake_blocked(void)
             procs[i].state = P_READY;
 }
 
+/*
+ * 定时器中断里的时间片轮转。只有存在其它 READY 进程时才抢占，
+ * 避免空闲时来回切换。被抢占进程的 trapframe 仍是中断入口保存的
+ * 用户态现场，trap.S 返回时会从 CSR_SAVE1 选中的 tf 恢复。
+ */
+void proc_tick(void)
+{
+    int i;
+
+    if (procs[current].state != P_RUNNING)
+        return;
+    for (i = 0; i < MAX_PROCS; i++) {
+        if (i != current && procs[i].state == P_READY) {
+            procs[current].state = P_READY;
+            proc_schedule();
+            return;
+        }
+    }
+}
+
+/*
+ * 可重启 syscall 的让出：当前进程保持 READY，调用者不前进 ERA。
+ * 恢复后 CPU 会重新执行同一条 ecall。
+ */
+void proc_yield_ready(void)
+{
+    procs[current].state = P_READY;
+    proc_schedule();
+}
+
+int proc_has_zombie_child(void)
+{
+    int i;
+
+    for (i = 0; i < MAX_PROCS; i++)
+        if (procs[i].state == P_ZOMBIE &&
+            procs[i].parent == procs[current].pid)
+            return 1;
+    return 0;
+}
+
+/*
+ * kill(2)：实现 SIGKILL。libc-test 的 runtest 在 5s 超时后用它
+ * 终止卡死的子测试；此前 kill 恒返回 0，子进程继续占着 CPU，
+ * 整个 libctest 组就永远停在第一个卡死的用例。
+ */
+static void kill_descendants(int pid)
+{
+    int k;
+
+    for (k = 0; k < MAX_PROCS; k++) {
+        if (procs[k].state != P_FREE && procs[k].parent == pid) {
+            int cpid = procs[k].pid;
+
+            kill_descendants(cpid);
+            fs_la_kill_proc(k);
+            if (procs[k].root) {
+                uint64 r = procs[k].root;
+
+                procs[k].root = 0;
+                la_free_user_root(r);
+            }
+            procs[k].state = P_FREE;
+            procs[k].pid = 0;
+        }
+    }
+}
+
+int proc_kill(int pid, int sig)
+{
+    int i, pp;
+
+    if (sig != 9 || pid <= 0)
+        return 0;
+    i = -1;
+    for (int k = 0; k < MAX_PROCS; k++)
+        if (procs[k].state != P_FREE && procs[k].pid == pid)
+            i = k;
+    if (i < 0)
+        return -3;                     /* ESRCH */
+    if (i == current)
+        return 0;
+
+    /* 子进程可能又 fork 了：整棵子树一起收掉，避免孤儿卡死后续用例 */
+    kill_descendants(procs[i].pid);
+    fs_la_kill_proc(i);
+    if (procs[i].root) {
+        uint64 r = procs[i].root;
+
+        procs[i].root = 0;
+        la_free_user_root(r);
+    }
+    procs[i].state = P_ZOMBIE;
+    procs[i].status = 137;             /* 128 + SIGKILL，wait4 报退出码 */
+
+    pp = pid_index(procs[i].parent);
+    if (pp >= 0 && procs[pp].state == P_BLOCKED) {
+        volatile uint64 *ptf = tf_slot(pp);
+
+        ptf[TF_A0] = (uint64)procs[i].pid;
+        if (procs[pp].wait_uptr) {
+            uint64 save_root = la_pgd_root;
+
+            la_pgd_root = procs[pp].root;
+            la_put_user(procs[pp].wait_uptr,
+                        (uint64)(procs[i].status << 8), 4);
+            la_pgd_root = save_root;
+        }
+        procs[pp].wait_uptr = 0;
+        procs[pp].block_wait = 0;
+        procs[pp].state = P_READY;
+    }
+    return 0;
+}
+
 void proc_schedule(void)
 {
     int i;
@@ -154,6 +269,15 @@ static int strchr2(const char *p)
 #define EXEC_MAX_ARGS 8
 static char argbuf[EXEC_MAX_ARGS][256];
 static char envbuf[EXEC_MAX_ARGS][256];
+
+static void kstr_copy(char *dst, const char *src, int max)
+{
+    int i;
+
+    for (i = 0; i < max - 1 && src[i]; i++)
+        dst[i] = src[i];
+    dst[i] = 0;
+}
 
 static int copy_str_u64(char *dst, uint64 uva, int max)
 {
@@ -324,9 +448,104 @@ int proc_exec(volatile uint64 *tf, uint64 path_uva, uint64 argv_uva,
         argc = 1;
     }
 
+    /* 正常情况下直接用调用者的 argv；脚本回退会换成 ["sh", 脚本, ...] */
+    char (*xargs)[256] = argbuf;
+    int xargc = argc;
+
     {
         int err = la_load_elf_ext4(rpath, &root, &entry, &phdr_va, &phnum,
                                    &phent, &brk_end, &at_base, &at_entry);
+
+        /*
+         * 无 shebang 的文本脚本（官方 libctest 的 run-static.sh 等）：
+         * busybox ash 收到 ENOEXEC 后会去 exec /bin/sh，而测试根下
+         * 没有 /bin。内核直接改跑 <variant>/busybox，参数为
+         * ["sh", 脚本, 原参数...]，等价于 `busybox sh 脚本`。
+         */
+        if (err == -8) {
+            uint32 sino;
+            uint8 stype;
+            uint64 ssize;
+
+            if (ext4_lookup(rpath, &sino, &stype, &ssize) == 0 &&
+                stype == EXT4_FT_REG_FILE && ssize > 0) {
+                char hdr[128];
+                int hn = ext4_read(sino, 0, hdr, sizeof(hdr) - 1);
+                int run_sh = 0;
+
+                if (hn > 0) {
+                    hdr[hn] = 0;
+                    if (hn >= 4 && hdr[0] == 0x7f && hdr[1] == 'E' &&
+                        hdr[2] == 'L' && hdr[3] == 'F') {
+                        run_sh = 0;          /* 合法 ELF 的其它加载错误 */
+                    } else if (hdr[0] == '#' && hdr[1] == '!') {
+                        char *q = hdr + 2, *b;
+
+                        while (*q == ' ' || *q == '\t')
+                            q++;
+                        b = q;
+                        while (*q && *q != ' ' && *q != '\t' &&
+                               *q != '\n')
+                            q++;
+                        for (char *t = b; t < q; t++)
+                            if (*t == '/')
+                                b = t + 1;
+                        if ((q - b == 2 && b[0] == 's' && b[1] == 'h') ||
+                            (q - b == 3 && b[0] == 'a' && b[1] == 's' &&
+                             b[2] == 'h') ||
+                            (q - b == 4 && b[0] == 'b' && b[1] == 'a' &&
+                             b[2] == 's' && b[3] == 'h') ||
+                            (q - b == 4 && b[0] == 'd' && b[1] == 'a' &&
+                             b[2] == 's' && b[3] == 'h'))
+                            run_sh = 1;
+                    } else {
+                        run_sh = 1;          /* 无 shebang 的文本脚本 */
+                    }
+                }
+
+                if (run_sh) {
+                    static char sargs[EXEC_MAX_ARGS][256];
+                    char bb[160];
+                    const char *rt = fs_la_root();
+                    uint32 bi;
+                    uint8 bt;
+                    uint64 bs;
+                    int have = 0, k, na = 0;
+
+                    if (rt[0]) {
+                        int n = 0;
+
+                        while (rt[n] && n < 140) {
+                            bb[n] = rt[n];
+                            n++;
+                        }
+                        kstr_copy(bb + n, "/busybox",
+                                  (int)sizeof(bb) - n);
+                        if (ext4_lookup(bb, &bi, &bt, &bs) == 0)
+                            have = 1;
+                    }
+                    if (!have) {
+                        kstr_copy(bb, "/bin/busybox", (int)sizeof(bb));
+                        if (ext4_lookup(bb, &bi, &bt, &bs) == 0)
+                            have = 1;
+                    }
+                    if (have) {
+                        kstr_copy(sargs[0], "sh", 256);
+                        kstr_copy(sargs[1], rpath, 256);
+                        na = 2;
+                        for (k = 1; k < argc && na < EXEC_MAX_ARGS; k++)
+                            kstr_copy(sargs[na++], argbuf[k], 256);
+                        err = la_load_elf_ext4(bb, &root, &entry, &phdr_va,
+                                               &phnum, &phent, &brk_end,
+                                               &at_base, &at_entry);
+                        if (err == 0) {
+                            xargs = sargs;
+                            xargc = na;
+                        }
+                    }
+                }
+            }
+        }
 
         if (err != 0) {
             /* /bin/<applet> 不存在时回退到 busybox（argv[0] 仍是 applet 名） */
@@ -336,15 +555,33 @@ int proc_exec(volatile uint64 *tf, uint64 path_uva, uint64 argv_uva,
                 p++;
             if (path[0] == '/' && *p == '/' && p[1] &&
                 strchr2(p + 1) == 0) {
-                const char *bb = "/bin/busybox";
-                int bi;
+                char bb[160];
+                const char *rt = fs_la_root();
+                uint32 bi;
+                uint8 bt;
+                uint64 bs;
+                int have = 0;
 
-                for (bi = 0; bi < 127 && bb[bi]; bi++)
-                    path[bi] = bb[bi];
-                path[bi] = 0;
-                err = la_load_elf_ext4(path, &root, &entry, &phdr_va,
-                                       &phnum, &phent, &brk_end, &at_base,
-                                       &at_entry);
+                if (rt[0]) {
+                    int n = 0;
+
+                    while (rt[n] && n < 140) {
+                        bb[n] = rt[n];
+                        n++;
+                    }
+                    kstr_copy(bb + n, "/busybox", (int)sizeof(bb) - n);
+                    if (ext4_lookup(bb, &bi, &bt, &bs) == 0)
+                        have = 1;
+                }
+                if (!have) {
+                    kstr_copy(bb, "/bin/busybox", (int)sizeof(bb));
+                    if (ext4_lookup(bb, &bi, &bt, &bs) == 0)
+                        have = 1;
+                }
+                if (have)
+                    err = la_load_elf_ext4(bb, &root, &entry, &phdr_va,
+                                           &phnum, &phent, &brk_end,
+                                           &at_base, &at_entry);
             }
             if (err != 0) {
                 /* 串口直接留一行，runner 的 stdout 丢了也能定位 */
@@ -366,7 +603,7 @@ int proc_exec(volatile uint64 *tf, uint64 path_uva, uint64 argv_uva,
     fs_la_set_brk(brk_end);
     {
         uint64 sp = build_user_stack(root, entry, phdr_va, phnum, phent,
-                                     at_base, at_entry, argbuf, argc,
+                                     at_base, at_entry, xargs, xargc,
                                      envbuf, envc);
 
         csr_write(CSR_PGDL, root);

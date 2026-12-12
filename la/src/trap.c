@@ -54,6 +54,8 @@ static uint64 wd_global_deadline;
 #define SYS_rt_sigreturn     139
 #define SYS_rt_sigaction     134
 #define SYS_rt_sigprocmask   135
+#define SYS_rt_sigtimedwait  137
+#define SIGCHLD_NO           17
 #define SYS_uname            160
 #define SYS_gettimeofday     169
 #define SYS_getuid           174
@@ -145,6 +147,52 @@ static uint64 rdtime(void)
 
     __asm__ volatile("rdtime.d %0, $zero" : "=r"(v));
     return v;
+}
+
+uint64 la_now_sec(void)
+{
+    return rdtime() / 100000000UL;
+}
+
+/*
+ * rt_sigtimedwait：libc-test 的 runtest 驱动靠它等待 SIGCHLD，
+ * 超时（5s）后 kill 掉卡死的子测试。LA 没有信号投递，这里用
+ * "僵尸子进程 == SIGCHLD 已到达" 的最小语义：
+ *   - 有僵尸子进程 -> 返回 SIGCHLD；
+ *   - 超时 -> -EAGAIN；
+ *   - 否则返回 SIGWAIT_RESTART，调用者让出 CPU 且不前进 ERA，
+ *     恢复后重新执行本条 ecall。
+ */
+#define SIGWAIT_RESTART 0x7ffe
+static uint64 sigwait_dl[LA_MAX_PROCS];
+static int sigwait_pid[LA_MAX_PROCS];
+
+static long do_sigtimedwait(uint64 uset, uint64 uts)
+{
+    uint64 set = uset ? la_get_user(uset, 8) : 0;
+    uint64 sec = 0, nsec = 0;
+    int ci = proc_index();
+    int pid = proc_getpid();
+
+    if (sigwait_pid[ci] != pid) {
+        sigwait_pid[ci] = pid;
+        sigwait_dl[ci] = 0;
+    }
+    if (uts) {
+        sec = la_get_user(uts, 8);
+        nsec = la_get_user(uts + 8, 8);
+    }
+    if ((set & (1ULL << (SIGCHLD_NO - 1))) && proc_has_zombie_child()) {
+        sigwait_dl[ci] = 0;
+        return SIGCHLD_NO;
+    }
+    if (sigwait_dl[ci] == 0)
+        sigwait_dl[ci] = rdtime() + sec * 100000000UL + nsec / 10;
+    if (uts && rdtime() >= sigwait_dl[ci]) {
+        sigwait_dl[ci] = 0;
+        return -11;                    /* EAGAIN */
+    }
+    return SIGWAIT_RESTART;
 }
 
 /*
@@ -402,6 +450,21 @@ static void do_syscall(volatile uint64 *tf)
     case SYS_rt_sigprocmask:
         ret = 0;
         break;
+    case SYS_rt_sigtimedwait: {
+        long r = do_sigtimedwait(a0, a2);
+
+        if (r == SIGWAIT_RESTART) {
+            /* 不前进 ERA：恢复后重新执行本 ecall */
+            proc_yield_ready();
+            return;
+        }
+        if (r > 0 && a1) {
+            la_put_user(a1, (uint64)r, 4);      /* si_signo */
+            la_put_user(a1 + 8, (uint64)(-1), 4); /* si_code */
+        }
+        ret = r;
+        break;
+    }
     case SYS_clone:
         if (a0 & CLONE_VM) {
             ret = -38;
@@ -501,9 +564,19 @@ static void do_syscall(volatile uint64 *tf)
         break;
     }
     case SYS_prlimit64: {
+        /* prlimit64(pid, resource, new_limit, old_limit) */
         uint64 cur = 1024, max = 1024;
+        int res = (int)a1;
 
-        if (a0 == 3) {                 /* RLIMIT_STACK */
+        if (res == 7) {                /* RLIMIT_NOFILE（rlimit-open-files） */
+            if (a2) {
+                uint64 nc = la_get_user(a2, 8);
+
+                if (nc > 0)
+                    fs_la_set_nofile((int)nc);
+            }
+            cur = max = (uint64)fs_la_get_nofile();
+        } else if (res == 3) {         /* RLIMIT_STACK */
             cur = 8 * 1024 * 1024;
             max = cur;
         }
@@ -550,10 +623,10 @@ static void do_syscall(volatile uint64 *tf)
         ret = do_syslog((int)a0, a1, (int)a2);
         break;
     case SYS_utimensat:
-        ret = 0;
+        ret = fs_la_utimensat((int)a0, a1, a2, (int)a3);
         break;
     case SYS_kill:
-        ret = 0;
+        ret = proc_kill((int)a0, (int)a1);
         break;
     default:
         ret = -38;                     /* ENOSYS */
@@ -577,6 +650,14 @@ void la_trap_c(void)
             __asm__ volatile("csrwr %0, 0x44" : "+r"(one));
             ticks++;
 
+            /*
+             * 时间片轮转：用户态被定时器打断时，若有其它 READY
+             * 进程就抢占。之前 LA 只有 syscall 里显式让出，用户态
+             * 死循环（如 sem_wait 空转）会把整机卡死。
+             */
+            if ((tf[TF_PRMD] & 3) == 3)
+                proc_tick();
+
             if ((wd_global_deadline && rdtime() >= wd_global_deadline) ||
                 (wd_group_deadline && rdtime() >= wd_group_deadline)) {
                 uart_puts((wd_global_deadline &&
@@ -592,6 +673,35 @@ void la_trap_c(void)
     if (ecode == 0xb) {
         do_syscall(tf);
         return;
+    }
+
+    /*
+     * 用户栈按需分页：exec 时只预映射了栈顶 4 页，libc-test 里
+     * qsort/mkstemp 这类用栈较多的用例会踩到下面未映射的页。
+     * 与 Linux 一样在缺页时补一页，然后重试原指令。
+     */
+    if ((tf[TF_PRMD] & 3) == 3 &&
+        (ecode == 1 || ecode == 2 || ecode == 3)) {
+        uint64 badv = tf[TF_BADV];
+        uint64 va = badv & ~(PAGE_SIZE - 1);
+
+        if (badv < USER_STACK_TOP &&
+            badv + 8 * 1024 * 1024ULL >= USER_STACK_TOP &&
+            la_pte_lookup(la_pgd_root, va) == 0) {
+            uint64 pa = pmm_alloc_page();
+
+            if (pa) {
+                unsigned char *q = (unsigned char *)pa;
+                uint64 i;
+
+                for (i = 0; i < PAGE_SIZE; i++)
+                    q[i] = 0;
+                la_map_page(la_pgd_root, va, pa, 3, ecode == 3);
+                __asm__ volatile("invtlb 0, $zero, $zero" ::: "memory");
+                la_tlb_prefill_kernel();
+                return;                /* 不前进 ERA：重试原指令 */
+            }
+        }
     }
 
     uart_puts("[exception] estat=");

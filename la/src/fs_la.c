@@ -3,7 +3,7 @@
 #include "string.h"
 
 enum { LA_FD_FREE, LA_FD_CONSOLE, LA_FD_EXT4, LA_FD_PIPE_R, LA_FD_PIPE_W,
-       LA_FD_MEM };
+       LA_FD_MEM, LA_FD_NULL, LA_FD_ZERO };
 
 #define LA_MAX_PIPES 64
 #define PIPE_SIZE    4096
@@ -33,11 +33,15 @@ struct mem_node {
     char path[128];
     uint64 pa;         /* 文件数据物理地址（连续 16 页） */
     uint32 size;
+    uint64 atime_sec, atime_nsec;
+    uint64 mtime_sec, mtime_nsec;
 };
 
 static struct la_fd fdtab[LA_MAX_PROCS][LA_MAX_FDS];
 static struct pipe_s pipes[LA_MAX_PIPES];
 static struct mem_node mems[MEM_MAX];
+/* RLIMIT_NOFILE：0 表示用 fd 表上限（rlimit-open-files 用例） */
+static int fd_limit[LA_MAX_PROCS];
 static char cwd[LA_MAX_PROCS][128];
 static uint64 brk_cur[LA_MAX_PROCS];
 static uint64 mmap_top[LA_MAX_PROCS];
@@ -107,6 +111,11 @@ void fs_la_set_root(const char *path)
     if (strcmp(la_test_root, "glibc") != 0 &&
         strcmp(la_test_root, "musl") != 0)
         la_test_root[0] = 0;
+}
+
+const char *fs_la_root(void)
+{
+    return la_test_root;
 }
 
 /* 先按物理路径查；不存在且进程在某个变体根下时，映射成
@@ -246,6 +255,7 @@ void fs_la_after_fork(int parent, int child)
     }
     brk_cur[child] = brk_cur[parent];
     mmap_top[child] = mmap_top[parent];
+    fd_limit[child] = fd_limit[parent];
     str_copy(cwd[child], cwd[parent], 128);
 }
 
@@ -279,6 +289,33 @@ void fs_la_on_exit(void)
         }
         f[i].used = 0;
     }
+}
+
+/* 别的进程被 SIGKILL：清它的 fd 表，避免管道读者/写者计数泄漏 */
+void fs_la_kill_proc(int idx)
+{
+    int i;
+
+    if (idx < 0 || idx >= LA_MAX_PROCS)
+        return;
+    for (i = 0; i < LA_MAX_FDS; i++) {
+        volatile struct la_fd *f = &fdtab[idx][i];
+
+        if (f->used && f->kind >= LA_FD_PIPE_R) {
+            int pi = f->ino;
+
+            if (pi < LA_MAX_PIPES) {
+                if (f->kind == LA_FD_PIPE_R && pipes[pi].readers > 0)
+                    pipes[pi].readers--;
+                if (f->kind == LA_FD_PIPE_W && pipes[pi].writers > 0)
+                    pipes[pi].writers--;
+                if (!pipes[pi].readers && !pipes[pi].writers)
+                    pipes[pi].used = 0;
+            }
+        }
+        f->used = 0;
+    }
+    cwd[idx][0] = 0;
 }
 
 static void copy_raw(char *dst, uint64 uva, int max)
@@ -414,6 +451,10 @@ static struct mem_node *mem_create(const char *path, int isdir)
             mems[i].isdir = isdir;
             mems[i].size = 0;
             mems[i].pa = 0;
+            mems[i].atime_sec = 0;
+            mems[i].atime_nsec = 0;
+            mems[i].mtime_sec = 0;
+            mems[i].mtime_nsec = 0;
             for (k = 0; k < 127 && path[k]; k++)
                 mems[i].path[k] = path[k];
             mems[i].path[k] = 0;
@@ -475,6 +516,9 @@ static void mem_bootstrap(void)
         mem_create("/dev", 1);
     if (!mem_find("/dev/misc"))
         mem_create("/dev/misc", 1);
+    /* 临时目录：glibc tmpfile/mkstemp、LTP 都要用 */
+    if (!mem_find("/tmp"))
+        mem_create("/tmp", 1);
 
     if (!mem_find("/proc/meminfo"))
         mem_mkfile("/proc/meminfo",
@@ -522,12 +566,28 @@ static int mem_parent_is(const struct mem_node *m, const char *dir)
 
 /* ---------- 文件描述符 ---------- */
 
+void fs_la_set_nofile(int lim)
+{
+    if (lim > 0)
+        fd_limit[proc_index()] = lim;
+}
+
+int fs_la_get_nofile(void)
+{
+    int lim = fd_limit[proc_index()];
+
+    return lim > 0 ? lim : 1024;
+}
+
 static int alloc_fd(void)
 {
     volatile struct la_fd *f = cur_fds();
+    int max = fd_limit[proc_index()];
     int i;
 
-    for (i = 0; i < LA_MAX_FDS; i++)
+    if (max <= 0 || max > LA_MAX_FDS)
+        max = LA_MAX_FDS;
+    for (i = 0; i < max; i++)
         if (!f[i].used) {
             f[i].used = 1;
             return i;
@@ -566,7 +626,70 @@ long fs_la_openat(int dirfd, uint64 path_uva, int flags, int mode)
     copy_raw(raw, path_uva, sizeof(raw));
     resolve_path(path, sizeof(path), raw);
 
-    m = mem_find(path);
+    /*
+     * /dev/null、/dev/zero：基本测例、libc-test、busybox 都会用到。
+     * 盘上没有这两个节点，之前 open 直接 ENOENT（libc-test 的
+     * syscall_sign_extend 就读 /dev/zero）。
+     */
+    if (strcmp(path, "/dev/null") == 0 ||
+        strcmp(path, "/dev/zero") == 0) {
+        fd = alloc_fd();
+        if (fd < 0)
+            return -24;
+        {
+            volatile struct la_fd *f = cur_fds();
+
+            f[fd].kind = (path[5] == 'z') ? LA_FD_ZERO : LA_FD_NULL;
+            f[fd].ino = 0;
+            f[fd].off = 0;
+            f[fd].size = 0;
+            f[fd].isdir = 0;
+            f[fd].flags = flags;
+        }
+        return fd;
+    }
+
+    /*
+     * O_TMPFILE（glibc tmpfile 的首选路径）：在目标目录里造一个
+     * 匿名内存文件。之前这里按 ENOENT 失败，glibc 的 tmpfile()
+     * 直接返回 NULL（libc-test 的 fscanf/lseek_large 等一串用例
+     * 都依赖它）。
+     */
+    if (flags & 0x400000) {
+        static int tmp_seq;
+        char tp[160];
+        int n = 0, k;
+
+        while (path[n] && n < 120) {
+            tp[n] = path[n];
+            n++;
+        }
+        if (n > 0 && tp[n - 1] != '/')
+            tp[n++] = '/';
+        tp[n++] = '.';
+        tp[n++] = 'o';
+        tp[n++] = 't';
+        tp[n++] = 'm';
+        tp[n++] = 'p';
+        {
+            char num[12];
+            int d = 0, v = ++tmp_seq;
+
+            do {
+                num[d++] = (char)('0' + v % 10);
+                v /= 10;
+            } while (v && d < 11);
+            while (d > 0 && n < 150)
+                tp[n++] = num[--d];
+        }
+        tp[n] = 0;
+        m = mem_create(tp, 0);
+        if (!m)
+            return -28;
+        flags = (flags & ~0x400000) | 0x40;   /* 当作 O_CREAT 走后续流程 */
+    } else {
+        m = mem_find(path);
+    }
     if (!m) {
         if (ext4_present() && ext4_lookup_mapped(path, &ino, &type, &size) == 0) {
             fd = alloc_fd();
@@ -623,8 +746,10 @@ long fs_la_close(int fd)
 
     if (fd < 0 || fd >= LA_MAX_FDS)
         return -9;
-    if (fd <= 2)
-        return 0;
+    /*
+     * close(0/1/2) 也要真正释放：libc-test 的 fflush_exit/rewind
+     * 用例关闭 fd 1/0 后要求 dup() 返回最低空闲描述符。
+     */
     if (!f[fd].used)
         return -9;
     close_fd_entry(f, fd);
@@ -676,6 +801,15 @@ long fs_la_read(int fd, uint64 buf_uva, uint64 len)
         return -9;
     if (f[fd].kind == LA_FD_CONSOLE)
         return 0;                      /* 控制台 stdin：EOF */
+    if (f[fd].kind == LA_FD_NULL)
+        return 0;
+    if (f[fd].kind == LA_FD_ZERO) {
+        if (len > sizeof(bounce))
+            len = sizeof(bounce);
+        for (i = 0; i < len; i++)
+            la_put_user(buf_uva + i, 0, 1);
+        return (long)len;
+    }
 
     if (f[fd].kind == LA_FD_PIPE_R) {
         struct pipe_s *pp = &pipes[f[fd].ino];
@@ -744,6 +878,8 @@ long fs_la_write(int fd, uint64 buf_uva, uint64 len)
             uart_putc((char)la_get_user(buf_uva + i, 1));
         return (long)len;
     }
+    if (f[fd].kind == LA_FD_NULL || f[fd].kind == LA_FD_ZERO)
+        return (long)len;              /* 丢弃写入 */
 
     if (f[fd].kind == LA_FD_PIPE_W) {
         struct pipe_s *pp = &pipes[f[fd].ino];
@@ -831,6 +967,19 @@ static void fill_stat(struct kstat_la *st, uint32 ino, int isdir, uint64 size)
     st->st_blocks = (int64)((size + 511) / 512);
 }
 
+/* 内存节点的时间戳（utimensat/futimens + libc-test utime） */
+static void fill_stat_mem(struct kstat_la *st, uint32 ino, int isdir,
+                          uint64 size, const struct mem_node *m)
+{
+    fill_stat(st, ino, isdir, size);
+    if (m) {
+        st->st_atime = (int64)m->atime_sec;
+        st->st_atime_nsec = (uint64)m->atime_nsec;
+        st->st_mtime = (int64)m->mtime_sec;
+        st->st_mtime_nsec = (uint64)m->mtime_nsec;
+    }
+}
+
 static void put_stat(uint64 uva, struct kstat_la *st)
 {
     unsigned char *p = (unsigned char *)st;
@@ -848,9 +997,14 @@ long fs_la_fstat(int fd, uint64 st_uva)
     if (fd < 0 || fd >= LA_MAX_FDS || !f[fd].used)
         return -9;
     if (f[fd].kind == LA_FD_EXT4 || f[fd].kind == LA_FD_MEM) {
-        fill_stat(&st, f[fd].ino, f[fd].isdir, f[fd].size);
-        if (f[fd].kind == LA_FD_MEM && !f[fd].isdir)
-            st.st_mode = 0100644;
+        if (f[fd].kind == LA_FD_MEM) {
+            fill_stat_mem(&st, f[fd].ino, f[fd].isdir, f[fd].size,
+                          &mems[f[fd].ino]);
+            if (!f[fd].isdir)
+                st.st_mode = 0100644;
+        } else {
+            fill_stat(&st, f[fd].ino, f[fd].isdir, f[fd].size);
+        }
     } else if (f[fd].kind == LA_FD_PIPE_R || f[fd].kind == LA_FD_PIPE_W) {
         memset(&st, 0, sizeof(st));
         st.st_mode = 0010600;          /* FIFO */
@@ -954,6 +1108,23 @@ long fs_la_statx(int dirfd, uint64 path_uva, int flags, uint32 mask,
     }
 
     resolve_path(path, sizeof(path), raw);
+    /* /dev/null、/dev/zero 是字符设备（libc-test 的 stat 用例） */
+    if (strcmp(path, "/dev/null") == 0 ||
+        strcmp(path, "/dev/zero") == 0) {
+        struct statx_la st;
+        unsigned char *p = (unsigned char *)&st;
+        uint64 i;
+
+        memset(&st, 0, sizeof(st));
+        st.stx_mask = STATX_BASIC_STATS;
+        st.stx_blksize = 4096;
+        st.stx_nlink = 1;
+        st.stx_mode = 0020666;
+        st.stx_ino = 1;
+        for (i = 0; i < sizeof(st); i++)
+            la_put_user(stx_uva + i, p[i], 1);
+        return 0;
+    }
     m = mem_find(path);
     if (m)
         return put_statx(stx_uva, (uint32)(m - mems) + 1000, m->isdir,
@@ -998,9 +1169,21 @@ long fs_la_statat(int dirfd, uint64 path_uva, uint64 st_uva, int flags)
     copy_raw(raw, path_uva, sizeof(raw));
     resolve_path(path, sizeof(path), raw);
 
+    if (strcmp(path, "/dev/null") == 0 ||
+        strcmp(path, "/dev/zero") == 0) {
+        memset(&st, 0, sizeof(st));
+        st.st_dev = 1;
+        st.st_ino = 1;
+        st.st_mode = 0020666;
+        st.st_nlink = 1;
+        st.st_blksize = 4096;
+        put_stat(st_uva, &st);
+        return 0;
+    }
+
     m = mem_find(path);
     if (m) {
-        fill_stat(&st, (uint32)(m - mems) + 1000, m->isdir, m->size);
+        fill_stat_mem(&st, (uint32)(m - mems) + 1000, m->isdir, m->size, m);
         put_stat(st_uva, &st);
         return 0;
     }
@@ -1298,6 +1481,86 @@ long fs_la_mkdirat(uint64 path_uva)
         return -17;
     if (!mem_create(path, 1))
         return -28;
+    return 0;
+}
+
+long fs_la_utimensat(int dirfd, uint64 path_uva, uint64 times_uva, int flags)
+{
+    char raw[160], path[160];
+    struct mem_node *m = 0;
+    uint64 as = 0, an = 0, ms = 0, mn = 0;
+    int set_a = 1, set_m = 1;
+
+    (void)flags;
+    if (times_uva) {
+        uint64 asec = la_get_user(times_uva, 8);
+        uint64 ansec = la_get_user(times_uva + 8, 8);
+        uint64 msec = la_get_user(times_uva + 16, 8);
+        uint64 mnsec = la_get_user(times_uva + 24, 8);
+
+        if (ansec == 0x3ffffffeULL) {          /* UTIME_OMIT */
+            set_a = 0;
+        } else if (ansec == 0x3fffffffULL) {   /* UTIME_NOW */
+            as = la_now_sec();
+            an = 0;
+        } else {
+            as = asec;
+            an = ansec;
+        }
+        if (mnsec == 0x3ffffffeULL) {
+            set_m = 0;
+        } else if (mnsec == 0x3fffffffULL) {
+            ms = la_now_sec();
+            mn = 0;
+        } else {
+            ms = msec;
+            mn = mnsec;
+        }
+    } else {
+        as = ms = la_now_sec();
+        an = mn = 0;
+    }
+
+    if (path_uva == 0) {                       /* futimens(fd) */
+        volatile struct la_fd *f = cur_fds();
+
+        if (dirfd < 0 || dirfd >= LA_MAX_FDS || !f[dirfd].used)
+            return -9;
+        if (f[dirfd].kind == LA_FD_MEM)
+            m = &mems[f[dirfd].ino];
+        else
+            return 0;                          /* 只读盘/设备：接受 */
+    } else {
+        copy_raw(raw, path_uva, sizeof(raw));
+        resolve_path(path, sizeof(path), raw);
+        if (strcmp(path, "/dev/null") == 0 ||
+            strcmp(path, "/dev/zero") == 0)
+            return 0;
+        if (strncmp(path, "/dev/null/", 10) == 0 ||
+            strncmp(path, "/dev/zero/", 10) == 0)
+            return -20;                        /* ENOTDIR（utime 用例） */
+        m = mem_find(path);
+        if (!m) {
+            uint32 ino;
+            uint8 type;
+            uint64 size;
+
+            if (ext4_present() &&
+                ext4_lookup_mapped(path, &ino, &type, &size) == 0)
+                return 0;                      /* EXT4 只读盘：接受 */
+            return -2;
+        }
+    }
+    if (!m)
+        return 0;
+    if (set_a) {
+        m->atime_sec = as;
+        m->atime_nsec = an;
+    }
+    if (set_m) {
+        m->mtime_sec = ms;
+        m->mtime_nsec = mn;
+    }
     return 0;
 }
 

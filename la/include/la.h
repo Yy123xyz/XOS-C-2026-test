@@ -94,15 +94,19 @@ typedef int int32;
 
 /* fs_la.c */
 #define LA_MAX_PROCS 8
-#define LA_MAX_FDS   32
+#define LA_MAX_FDS   64
 int proc_index(void);
 void fs_la_init(void);
 /* 当前测例变体根（"glibc"/"musl"）：动态链接器打开 /lib/... 时映射到 <root>/lib/... */
 void fs_la_set_root(const char *path);
+/* 返回当前变体根（"" 表示未设置）；exec 无 shebang 脚本时用它找 <root>/busybox */
+const char *fs_la_root(void);
 void fs_la_set_brk(uint64 v);
 void fs_la_after_fork(int parent, int child);
 void fs_la_on_exec(void);
 void fs_la_on_exit(void);
+/* SIGKILL 掉别的进程时清掉它的 fd 表（管道引用计数） */
+void fs_la_kill_proc(int idx);
 uint64 fs_la_brk(uint64 addr);
 uint64 fs_la_mmap(uint64 addr, uint64 len, uint64 prot, uint64 flags,
                   int fd, uint64 off);
@@ -126,6 +130,13 @@ long fs_la_getcwd(uint64 buf_uva, uint64 len);
 long fs_la_mkdirat(uint64 path_uva);
 long fs_la_unlinkat(uint64 path_uva, int flags);
 long fs_la_rename(uint64 old_uva, uint64 new_uva);
+/* utimensat(dirfd, path, times, flags)；path_uva==0 表示 futimens(fd) */
+long fs_la_utimensat(int dirfd, uint64 path_uva, uint64 times_uva, int flags);
+/* RLIMIT_NOFILE（rlimit-open-files 用例） */
+void fs_la_set_nofile(int lim);
+int fs_la_get_nofile(void);
+/* rdtime 秒（utimensat 的 UTIME_NOW） */
+uint64 la_now_sec(void);
 #define LA_BLOCK 0x5a5a
 #define PMM_START_ADDR     0x400000UL
 #define TRAP_ENTRY_ADDR    0x201000UL
@@ -215,6 +226,14 @@ int proc_wait(volatile uint64 *tf, int pid, uint64 status_uptr);
 void proc_schedule(void);
 void proc_block_current(void);
 void proc_wake_blocked(void);
+/* 时间片轮转：定时器中断里调用，有其它 READY 进程时抢占当前进程 */
+void proc_tick(void);
+/* 让出 CPU 但保持 READY（可重启的 syscall 用），恢复后重新执行 ecall */
+void proc_yield_ready(void);
+/* 是否有僵尸子进程（rt_sigtimedwait 的 SIGCHLD 语义） */
+int proc_has_zombie_child(void);
+/* kill(pid, sig)：目前只实现 SIGKILL，用于 libc-test 的 per-test 超时 */
+int proc_kill(int pid, int sig);
 void la_enter_user(uint64 root, uint64 entry, uint64 sp);
 /* invltlb 之后重新填内核恒等映射的 TLB 项，避免 TLBR 入口嵌套缺页 */
 void la_tlb_prefill_kernel(void);
