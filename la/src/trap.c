@@ -21,6 +21,8 @@ static uint64 wd_global_deadline;
 #define SYS_statfs           43
 #define SYS_utimensat        88
 #define SYS_kill             129
+#define SYS_tkill            130
+#define SYS_tgkill           131
 #define SYS_syslog           116
 #define SYS_dup              23
 #define SYS_dup3             24
@@ -654,7 +656,13 @@ static void do_syscall(volatile uint64 *tf)
         ret = fs_la_access(a1, (int)a2);
         break;
     case SYS_readlinkat:
-        ret = -2;
+        ret = fs_la_readlinkat((int)a0, a1, a2, a3);
+        break;
+    case 36:                            /* symlinkat */
+        ret = fs_la_symlinkat(a0, (int)a1, a2);
+        break;
+    case 33:                            /* mknodat */
+        ret = fs_la_mknodat((int)a0, a1, (int)a2, (int)a3);
         break;
     case SYS_mkdirat:
         ret = fs_la_mkdirat((int)a0, a1, (int)a2);
@@ -742,7 +750,51 @@ static void do_syscall(volatile uint64 *tf)
         ret = 0;
         break;
     case SYS_kill:
-        ret = proc_kill((int)a0, (int)a1);
+        ret = proc_kill(tf, (int)a0, (int)a1);
+        break;
+    case SYS_tkill:
+        ret = proc_kill(tf, (int)a0, (int)a1);
+        break;
+    case SYS_tgkill:
+        /* tgkill(tgid, tid, sig)：LA 单线程，tid == pid */
+        ret = proc_kill(tf, (int)a1, (int)a2);
+        break;
+    case 178:                           /* gettid */
+        ret = proc_getpid();
+        break;
+    case 158: {                         /* getgroups */
+        if (a0 == 0)
+            ret = 1;
+        else {
+            la_put_user(a1, (uint64)proc_egid(), 4);
+            ret = 1;
+        }
+        break;
+    }
+    case 159:                           /* setgroups */
+        ret = 0;
+        break;
+    case 92:                            /* personality */
+        ret = 0;
+        break;
+    case 90:                            /* capget：返回 v3 头 + 空能力集 */
+        if (a0) {
+            la_put_user(a0, 0x20080522, 4);
+            la_put_user(a0 + 4, (uint64)(int)proc_getpid(), 4);
+        }
+        if (a1) {
+            la_put_user(a1, 0, 4);
+            la_put_user(a1 + 4, 0, 4);
+        }
+        ret = 0;
+        break;
+    case 91:                            /* capset */
+        ret = 0;
+        break;
+    case 89:                            /* acct：接受并假装已开启 */
+    case 171:                           /* adjtimex：TIME_OK */
+    case 266:                           /* clock_adjtime */
+        ret = 0;
         break;
     /* SysV 共享内存：iozone -t 4 用 shmget/shmat 汇总子进程结果 */
     case SYS_shmget:

@@ -179,11 +179,11 @@ static void kill_descendants(int pid)
     }
 }
 
-int proc_kill(int pid, int sig)
+int proc_kill(volatile uint64 *tf, int pid, int sig)
 {
-    int i, pp;
+    int i, pp, core;
 
-    if (sig != 9 || pid <= 0)
+    if (pid <= 0)
         return 0;
     i = -1;
     for (int k = 0; k < MAX_PROCS; k++)
@@ -191,8 +191,17 @@ int proc_kill(int pid, int sig)
             i = k;
     if (i < 0)
         return -3;                     /* ESRCH */
-    if (i == current)
+    if (sig == 0)
         return 0;
+    /* 只处理默认动作就是终止进程的信号；其它信号的 handler 语义
+     * LA 尚未实现，直接忽略比错误杀进程安全。 */
+    if (sig != 4 && sig != 6 && sig != 7 && sig != 8 && sig != 9 &&
+        sig != 11 && sig != 15)
+        return 0;
+    if (i == current) {
+        proc_self_signal(tf, sig);    /* 不返回 */
+        return 0;
+    }
 
     /* 子进程可能又 fork 了：整棵子树一起收掉，避免孤儿卡死后续用例 */
     kill_descendants(procs[i].pid);
@@ -204,7 +213,8 @@ int proc_kill(int pid, int sig)
         la_free_user_root(r);
     }
     procs[i].state = P_ZOMBIE;
-    procs[i].status = 137;             /* 128 + SIGKILL，wait4 报退出码 */
+    core = (sig == 4 || sig == 6 || sig == 7 || sig == 8 || sig == 11);
+    procs[i].status = (sig & 0x7f) | (core ? 0x80 : 0);
 
     pp = pid_index(procs[i].parent);
     if (pp >= 0 && procs[pp].state == P_BLOCKED) {
@@ -216,7 +226,7 @@ int proc_kill(int pid, int sig)
 
             la_pgd_root = procs[pp].root;
             la_put_user(procs[pp].wait_uptr,
-                        (uint64)(procs[i].status << 8), 4);
+                        (uint64)procs[i].status, 4);
             la_pgd_root = save_root;
         }
         procs[pp].wait_uptr = 0;
@@ -666,7 +676,8 @@ int proc_exec(volatile uint64 *tf, uint64 path_uva, uint64 argv_uva,
     return 0;
 }
 
-void proc_exit(volatile uint64 *tf, int status)
+/* raw 是 wait4 原始状态字：正常退出 (code<<8)，信号死亡 sig|0x80 */
+static void proc_do_exit(volatile uint64 *tf, int raw)
 {
     int pp;
 
@@ -678,7 +689,7 @@ void proc_exit(volatile uint64 *tf, int status)
         la_poweroff();
 
     procs[current].state = P_ZOMBIE;
-    procs[current].status = status & 0xff;
+    procs[current].status = raw;
 
     pp = pid_index(procs[current].parent);
     if (pp >= 0 && procs[pp].state == P_BLOCKED &&
@@ -698,7 +709,7 @@ void proc_exit(volatile uint64 *tf, int status)
 
             la_pgd_root = procs[pp].root;
             la_put_user(procs[pp].wait_uptr,
-                        (uint64)(procs[current].status << 8), 4);
+                        (uint64)procs[current].status, 4);
             la_pgd_root = save_root;
         }
         procs[pp].wait_uptr = 0;
@@ -733,6 +744,23 @@ void proc_exit(volatile uint64 *tf, int status)
     proc_schedule();
 }
 
+void proc_exit(volatile uint64 *tf, int status)
+{
+    proc_do_exit(tf, (status & 0xff) << 8);
+}
+
+/*
+ * 进程被信号杀死（abort() 的 SIGABRT 等）：wait4 的原始状态字是
+ * sig | 0x80（WCOREDUMP）。abort01 要 WIFSIGNALED + WTERMSIG==SIGIOT
+ * + core，普通 exit(139) 过不了。
+ */
+void proc_self_signal(volatile uint64 *tf, int sig)
+{
+    int core = (sig == 4 || sig == 6 || sig == 7 || sig == 8 || sig == 11);
+
+    proc_do_exit(tf, (sig & 0x7f) | (core ? 0x80 : 0));
+}
+
 /* 返回 pid、-ECHILD，或 WAIT_BLOCK 表示已标记 BLOCKED、调用者负责调度 */
 int proc_wait(volatile uint64 *tf, int pid, uint64 uptr, int options)
 {
@@ -748,7 +776,7 @@ int proc_wait(volatile uint64 *tf, int pid, uint64 uptr, int options)
 
             procs[i].state = P_FREE;
             if (uptr)
-                la_put_user(uptr, (uint64)(st << 8), 4);
+                la_put_user(uptr, (uint64)st, 4);
             return c;
         }
     }

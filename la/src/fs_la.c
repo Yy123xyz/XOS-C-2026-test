@@ -42,7 +42,9 @@ struct mem_node {
     uint64 atime_sec, atime_nsec;
     uint64 mtime_sec, mtime_nsec;
     uint16 mode;       /* 权限位；LTP access/chmod 依赖 */
+    uint16 ftype;      /* 0120000=symlink、0010000=FIFO 等；0 表示普通文件/目录 */
     uint32 uid, gid;
+    char target[128];  /* symlink 目标 */
 };
 
 static struct la_fd fdtab[LA_MAX_PROCS][LA_MAX_FDS];
@@ -237,6 +239,7 @@ void fs_la_set_brk(uint64 v)
 }
 
 static void mem_bootstrap(void);
+static struct mem_node *mem_find(const char *path);
 
 void fs_la_init(void)
 {
@@ -396,6 +399,91 @@ static void normalize_path(const char *src, char *dst, int max)
 }
 
 /* 相对路径按进程 cwd 解析 */
+/*
+ * 展开路径里的 symlink。follow_last=0 保留最后一个组件（lstat/readlink/
+ * unlink 语义）。所有路径在进入这里之前已 normalize 成绝对路径。
+ */
+static int mem_resolve_links(char *path, int follow_last)
+{
+    int hop;
+
+    for (hop = 0; hop < 10; hop++) {
+        char prefix[200];
+        char *p = path;
+        int pl = 0;
+        int changed = 0;
+
+        while (*p) {
+            char comp[128];
+            int cl = 0, is_last;
+            struct mem_node *m;
+
+            while (*p == '/')
+                p++;
+            if (!*p)
+                break;
+            while (*p && *p != '/' && cl < 127)
+                comp[cl++] = *p++;
+            comp[cl] = 0;
+            is_last = (*p == 0);
+
+            prefix[pl++] = '/';
+            for (int i = 0; i < cl && pl < 190; i++)
+                prefix[pl++] = comp[i];
+            prefix[pl] = 0;
+
+            m = mem_find(prefix);
+            if (m && m->ftype == 0120000 && (!is_last || follow_last)) {
+                char rest[160], np[256], parent[200];
+                int rl = 0, k, n = 0;
+                const char *src;
+
+                while (*p == '/')
+                    p++;
+                while (*p && rl < 150)
+                    rest[rl++] = *p++;
+                rest[rl] = 0;
+
+                k = pl - 1;
+                while (k > 0 && prefix[k] != '/')
+                    k--;
+                if (k <= 0) {
+                    parent[0] = '/';
+                    parent[1] = 0;
+                } else {
+                    for (int i = 0; i < k && i < 190; i++)
+                        parent[i] = prefix[i];
+                    parent[k] = 0;
+                }
+
+                if (m->target[0] == '/') {
+                    src = m->target;
+                } else {
+                    src = parent;
+                    while (*src && n < 150)
+                        np[n++] = *src++;
+                    np[n++] = '/';
+                    src = m->target;
+                }
+                while (*src && n < 230)
+                    np[n++] = *src++;
+                if (rest[0]) {
+                    np[n++] = '/';
+                    for (int i = 0; rest[i] && n < 250; i++)
+                        np[n++] = rest[i];
+                }
+                np[n] = 0;
+                normalize_path(np, path, 160);
+                changed = 1;
+                break;
+            }
+        }
+        if (!changed)
+            return 0;
+    }
+    return -40;                        /* ELOOP */
+}
+
 static void resolve_path(char *dst, int max, const char *raw)
 {
     char joined[256];
@@ -474,6 +562,8 @@ static struct mem_node *mem_create(const char *path, int isdir)
             mems[i].mtime_sec = 0;
             mems[i].mtime_nsec = 0;
             mems[i].mode = isdir ? 0755 : 0644;
+            mems[i].ftype = 0;
+            mems[i].target[0] = 0;
             mems[i].uid = proc_euid();
             mems[i].gid = proc_egid();
             for (k = 0; k < 127 && path[k]; k++)
@@ -583,10 +673,12 @@ static void mem_bootstrap(void)
     if (!mem_find("/etc/passwd"))
         mem_mkfile("/etc/passwd",
                    "root:x:0:0:root:/root:/bin/sh\n"
+                   "daemon:x:2:2:daemon:/sbin:/bin/false\n"
                    "nobody:x:65534:65534:nobody:/:/bin/false\n");
     if (!mem_find("/etc/group"))
         mem_mkfile("/etc/group",
                    "root:x:0:root\n"
+                   "daemon:x:2:daemon\n"
                    "nogroup:x:65534:nobody\n");
     if (!mem_find("/etc/protocols"))
         mem_mkfile("/etc/protocols",
@@ -624,6 +716,74 @@ static void mem_bootstrap(void)
                    "1 (xos) S 0 1 1 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n");
     if (!mem_find("/dev/misc/rtc"))
         mem_mkfile("/dev/misc/rtc", "");
+
+    /*
+     * tst_test/tst_memutils 会读这些 /proc 文件，缺一个就 TBROK，
+     * 整个用例一条断言都跑不到。
+     */
+    if (!mem_find("/proc/sys"))
+        mem_create("/proc/sys", 1);
+    if (!mem_find("/proc/sys/kernel"))
+        mem_create("/proc/sys/kernel", 1);
+    if (!mem_find("/proc/sys/kernel/pid_max"))
+        mem_mkfile("/proc/sys/kernel/pid_max", "32768\n");
+    if (!mem_find("/proc/sys/kernel/tainted"))
+        mem_mkfile("/proc/sys/kernel/tainted", "0\n");
+    if (!mem_find("/proc/sys/kernel/ostype"))
+        mem_mkfile("/proc/sys/kernel/ostype", "Linux\n");
+    if (!mem_find("/proc/sys/kernel/osrelease"))
+        mem_mkfile("/proc/sys/kernel/osrelease", "6.1.0-xos\n");
+    if (!mem_find("/proc/self/status"))
+        mem_mkfile("/proc/self/status",
+                   "Name:\txos\n"
+                   "State:\tS (sleeping)\n"
+                   "Tgid:\t1\n"
+                   "Pid:\t1\n"
+                   "PPid:\t0\n"
+                   "Uid:\t0\t0\t0\t0\n"
+                   "Gid:\t0\t0\t0\t0\n"
+                   "VmSize:\t  65536 kB\n"
+                   "VmRSS:\t   4096 kB\n"
+                   "VmPeak:\t  65536 kB\n"
+                   "Threads:\t1\n");
+    if (!mem_find("/proc/version"))
+        mem_mkfile("/proc/version",
+                   "Linux version 6.1.0-xos (xos@oscomp) "
+                   "(gcc) #1 SMP loongarch64\n");
+    if (!mem_find("/proc/uptime"))
+        mem_mkfile("/proc/uptime", "1.00 1.00\n");
+    if (!mem_find("/proc/loadavg"))
+        mem_mkfile("/proc/loadavg", "0.00 0.00 0.00 1/1 1\n");
+
+    /*
+     * tst_kconfig 读 /proc/config.gz 或 /boot/config-<uname -r>；
+     * 两处都没有就 TBROK。给一份文本配置。
+     */
+    if (!mem_find("/boot"))
+        mem_create("/boot", 1);
+    if (!mem_find("/boot/config-6.1.0-xos"))
+        mem_mkfile("/boot/config-6.1.0-xos",
+                   "CONFIG_64BIT=y\n"
+                   "CONFIG_SMP=y\n"
+                   "CONFIG_MMU=y\n"
+                   "CONFIG_PROC_FS=y\n"
+                   "CONFIG_SYSFS=y\n"
+                   "CONFIG_TMPFS=y\n"
+                   "CONFIG_SHMEM=y\n"
+                   "CONFIG_EXT4_FS=y\n"
+                   "CONFIG_SYSVIPC=y\n"
+                   "CONFIG_FUTEX=y\n"
+                   "CONFIG_AIO=y\n"
+                   "CONFIG_NET=y\n"
+                   "CONFIG_INET=y\n"
+                   "CONFIG_UNIX=y\n"
+                   "CONFIG_KEYS=y\n"
+                   "CONFIG_SECCOMP=y\n"
+                   "CONFIG_CHECKPOINT_RESTORE=y\n"
+                   "CONFIG_BPF_SYSCALL=y\n"
+                   "CONFIG_TRACEPOINTS=y\n"
+                   "CONFIG_KALLSYMS=y\n"
+                   "CONFIG_MODULES=y\n");
 }
 
 static int mem_parent_is(const struct mem_node *m, const char *dir)
@@ -708,6 +868,8 @@ long fs_la_openat(int dirfd, uint64 path_uva, int flags, int mode)
     (void)dirfd;
     copy_raw(raw, path_uva, sizeof(raw));
     resolve_path(path, sizeof(path), raw);
+    if (mem_resolve_links(path, 1) < 0)
+        return -40;
 
     /*
      * /dev/null、/dev/zero：基本测例、libc-test、busybox 都会用到。
@@ -1091,7 +1253,8 @@ static void fill_stat_mem(struct kstat_la *st, uint32 ino, int isdir,
 {
     fill_stat(st, ino, isdir, size);
     if (m) {
-        st->st_mode = (isdir ? 0040000 : 0100000) | (m->mode & 07777);
+        st->st_mode = (m->ftype ? m->ftype :
+                       (isdir ? 0040000 : 0100000)) | (m->mode & 07777);
         st->st_uid = m->uid;
         st->st_gid = m->gid;
         st->st_atime = (int64)m->atime_sec;
@@ -1227,6 +1390,8 @@ long fs_la_statx(int dirfd, uint64 path_uva, int flags, uint32 mask,
     }
 
     resolve_path(path, sizeof(path), raw);
+    if (mem_resolve_links(path, !(flags & 0x100)) < 0)
+        return -40;
     /* /dev/null、/dev/zero 是字符设备（libc-test 的 stat 用例） */
     if (strcmp(path, "/dev/null") == 0 ||
         strcmp(path, "/dev/zero") == 0) {
@@ -1352,6 +1517,8 @@ long fs_la_access(uint64 path_uva, int mode)
 
     copy_raw(raw, path_uva, sizeof(raw));
     resolve_path(path, sizeof(path), raw);
+    if (mem_resolve_links(path, 1) < 0)
+        return -40;
     if (mode & ~7)
         return -22;
     uid = proc_uid();
@@ -1370,9 +1537,10 @@ long fs_la_statat(int dirfd, uint64 path_uva, uint64 st_uva, int flags)
     struct kstat_la st;
 
     (void)dirfd;
-    (void)flags;
     copy_raw(raw, path_uva, sizeof(raw));
     resolve_path(path, sizeof(path), raw);
+    if (mem_resolve_links(path, !(flags & 0x100)) < 0)
+        return -40;
 
     if (strcmp(path, "/dev/null") == 0 ||
         strcmp(path, "/dev/zero") == 0) {
@@ -1650,6 +1818,8 @@ long fs_la_chdir(uint64 path_uva)
 
     copy_raw(raw, path_uva, sizeof(raw));
     resolve_path(path, sizeof(path), raw);
+    if (mem_resolve_links(path, 1) < 0)
+        return -40;
     m = mem_find(path);
     if (m && !m->isdir)
         return -20;
@@ -1684,6 +1854,8 @@ long fs_la_mkdirat(int dirfd, uint64 path_uva, int mode)
     (void)dirfd;
     copy_raw(raw, path_uva, sizeof(raw));
     resolve_path(path, sizeof(path), raw);
+    if (mem_resolve_links(path, 0) < 0)
+        return -40;
     if (mem_find(path))
         return -17;
     m = mem_create(path, 1);
@@ -1691,6 +1863,77 @@ long fs_la_mkdirat(int dirfd, uint64 path_uva, int mode)
         return -28;
     m->mode = (uint16)((mode & 07777) & ~la_umask_cur());
     return 0;
+}
+
+/* mknodat：LTP 的 mknod01 和部分夹具用它建 FIFO/普通文件 */
+long fs_la_mknodat(int dirfd, uint64 path_uva, int mode, int dev)
+{
+    char raw[160], path[160];
+    struct mem_node *m;
+
+    (void)dirfd;
+    (void)dev;
+    copy_raw(raw, path_uva, sizeof(raw));
+    resolve_path(path, sizeof(path), raw);
+    if (mem_resolve_links(path, 0) < 0)
+        return -40;
+    if (mem_find(path))
+        return -17;
+    m = mem_create(path, (mode & 0170000) == 0040000);
+    if (!m)
+        return -28;
+    /* 记住文件类型位（FIFO/CHR/BLK/SOCK），stat 时原样上报 */
+    m->ftype = (uint16)(mode & 0170000);
+    m->mode = (uint16)(mode & 07777);
+    return 0;
+}
+
+/* symlinkat：LTP 的 symlink01-03、readlink、access02 都依赖符号链接 */
+long fs_la_symlinkat(uint64 target_uva, int dirfd, uint64 path_uva)
+{
+    char tgt[128], raw[160], path[160];
+    struct mem_node *m;
+
+    (void)dirfd;
+    copy_raw(tgt, target_uva, sizeof(tgt));
+    copy_raw(raw, path_uva, sizeof(raw));
+    resolve_path(path, sizeof(path), raw);
+    if (mem_resolve_links(path, 0) < 0)
+        return -40;
+    if (mem_find(path))
+        return -17;
+    if (!tgt[0])
+        return -2;
+    m = mem_create(path, 0);
+    if (!m)
+        return -28;
+    m->ftype = 0120000;
+    m->mode = 0777;
+    str_copy(m->target, tgt, sizeof(m->target));
+    return 0;
+}
+
+long fs_la_readlinkat(int dirfd, uint64 path_uva, uint64 buf_uva, uint64 len)
+{
+    char raw[160], path[160];
+    struct mem_node *m;
+    int n;
+
+    (void)dirfd;
+    copy_raw(raw, path_uva, sizeof(raw));
+    resolve_path(path, sizeof(path), raw);
+    if (mem_resolve_links(path, 0) < 0)
+        return -40;
+    m = mem_find(path);
+    if (!m)
+        return -2;
+    if (m->ftype != 0120000)
+        return -22;
+    n = (int)strlen(m->target);
+    if ((uint64)n > len)
+        n = (int)len;
+    la_put_user_buf(buf_uva, m->target, (uint64)n);
+    return n;
 }
 
 long fs_la_ftruncate(int fd, int64 len)
@@ -1722,6 +1965,8 @@ long fs_la_truncate(uint64 path_uva, int64 len)
 
     copy_raw(raw, path_uva, sizeof(raw));
     resolve_path(path, sizeof(path), raw);
+    if (mem_resolve_links(path, 1) < 0)
+        return -40;
     if (len < 0)
         return -22;
     if (len > MEM_FILE_CAP)
@@ -1759,6 +2004,8 @@ long fs_la_fchmodat(int dirfd, uint64 path_uva, int mode)
     (void)dirfd;
     copy_raw(raw, path_uva, sizeof(raw));
     resolve_path(path, sizeof(path), raw);
+    if (mem_resolve_links(path, 1) < 0)
+        return -40;
     if (strcmp(path, "/dev/null") == 0 || strcmp(path, "/dev/zero") == 0)
         return 0;
     m = mem_find(path);
@@ -1800,9 +2047,10 @@ long fs_la_fchownat(int dirfd, uint64 path_uva, int uid, int gid, int flags)
     uint64 size;
 
     (void)dirfd;
-    (void)flags;
     copy_raw(raw, path_uva, sizeof(raw));
     resolve_path(path, sizeof(path), raw);
+    if (mem_resolve_links(path, !(flags & 0x100)) < 0)
+        return -40;
     if (strcmp(path, "/dev/null") == 0 || strcmp(path, "/dev/zero") == 0)
         return 0;
     m = mem_find(path);
@@ -1838,7 +2086,6 @@ long fs_la_utimensat(int dirfd, uint64 path_uva, uint64 times_uva, int flags)
     uint64 as = 0, an = 0, ms = 0, mn = 0;
     int set_a = 1, set_m = 1;
 
-    (void)flags;
     if (times_uva) {
         uint64 asec = la_get_user(times_uva, 8);
         uint64 ansec = la_get_user(times_uva + 8, 8);
@@ -1880,6 +2127,8 @@ long fs_la_utimensat(int dirfd, uint64 path_uva, uint64 times_uva, int flags)
     } else {
         copy_raw(raw, path_uva, sizeof(raw));
         resolve_path(path, sizeof(path), raw);
+        if (mem_resolve_links(path, !(flags & 0x100)) < 0)
+            return -40;
         if (strcmp(path, "/dev/null") == 0 ||
             strcmp(path, "/dev/zero") == 0)
             return 0;
@@ -1918,6 +2167,8 @@ long fs_la_unlinkat(uint64 path_uva, int flags)
 
     copy_raw(raw, path_uva, sizeof(raw));
     resolve_path(path, sizeof(path), raw);
+    if (mem_resolve_links(path, 0) < 0)
+        return -40;
     m = mem_find(path);
     if (!m)
         return -30;                    /* ext4 只读 */

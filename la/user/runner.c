@@ -69,6 +69,11 @@ static long sys_getdents64(int fd, void *buf, long len)
     return sc5(61, fd, (long)buf, len, 0);
 }
 
+static long sys_lseek(int fd, long off, int whence)
+{
+    return sc5(62, fd, off, whence, 0);
+}
+
 static long sys_kill(long pid, long sig)
 {
     return sc5(129, pid, sig, 0, 0);
@@ -369,9 +374,9 @@ static long now_sec(void)
 
 static void ltp_run_one(const char *root, const char *name)
 {
-    char path2[200], a0[200], proot[80];
+    char path2[200], a0[200], proot[80], ppath[240];
     char *argv[2];
-    char *envs[3];
+    char *envs[4];
     int pid, st = 0;
     unsigned long set = 1UL << 16;   /* SIGCHLD = 17 */
     long ts[2];
@@ -384,9 +389,16 @@ static void ltp_run_one(const char *root, const char *name)
     app(proot, "LTPROOT=");
     app(proot + slen(proot), root);
     app(proot + slen(proot), "/ltp");
-    envs[0] = (char *)"PATH=/bin:/sbin:/usr/bin:/usr/sbin";
+    /* 官方脚本会把 testcases/bin 放进 PATH，用例间会互相 exec 辅助程序 */
+    app(ppath, "PATH=");
+    app(ppath + slen(ppath), root);
+    app(ppath + slen(ppath), "/ltp/testcases/bin:");
+    app(ppath + slen(ppath), root);
+    app(ppath + slen(ppath), "/bin:/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin");
+    envs[0] = ppath;
     envs[1] = proot;
-    envs[2] = 0;
+    envs[2] = (char *)"TMPDIR=/tmp";
+    envs[3] = 0;
 
     pid = (int)sys_clone();
     if (pid == 0) {
@@ -418,12 +430,72 @@ static void ltp_run_one(const char *root, const char *name)
         ;
 }
 
-static void run_ltp_dir(const char *root, long budget_sec)
+static int name_cmp(const char *a, const char *b)
+{
+    while (*a && *a == *b) {
+        a++;
+        b++;
+    }
+    return (int)(unsigned char)*a - (int)(unsigned char)*b;
+}
+
+static void name_copy(char *dst, const char *src)
+{
+    int k = 0;
+
+    while (src[k] && k < 127) {
+        dst[k] = src[k];
+        k++;
+    }
+    dst[k] = 0;
+}
+
+/*
+ * ext4 的 getdents 返回哈希序，而官方脚本 `for f in bin/*` 是字典序。
+ * 每轮全目录扫描挑出比 last 大的最小名字，保证预算优先花在字典序
+ * 靠前的用例上（access/dup/stat 这些断言多的都在前面）。
+ */
+static int ltp_pick_next(long fd, char *last)
 {
     static char dbuf[4096];
+    char best[128];
+    int found = 0;
+    long n;
+
+    sys_lseek(fd, 0, 0);
+    for (;;) {
+        unsigned int off = 0;
+
+        n = sys_getdents64(fd, dbuf, (long)sizeof(dbuf));
+        if (n <= 0)
+            break;
+        while (off < (unsigned int)n) {
+            struct la_dirent64 *d = (struct la_dirent64 *)(dbuf + off);
+            char nm[128];
+
+            if (d->d_reclen == 0)
+                break;
+            if ((d->d_type == 8 || d->d_type == 0) && d->d_name[0]) {
+                name_copy(nm, d->d_name);
+                if (name_cmp(nm, ".") && name_cmp(nm, "..") &&
+                    name_cmp(nm, last) > 0 &&
+                    (!found || name_cmp(nm, best) < 0)) {
+                    name_copy(best, nm);
+                    found = 1;
+                }
+            }
+            off += d->d_reclen;
+        }
+    }
+    if (found)
+        name_copy(last, best);
+    return found;
+}
+
+static void run_ltp_dir(const char *root, long budget_sec)
+{
     char dir[160], name[128];
-    long fd, n, start;
-    unsigned int off;
+    long fd, start;
 
     app(dir, root);
     app(dir + slen(dir), "/ltp/testcases/bin");
@@ -438,37 +510,16 @@ static void run_ltp_dir(const char *root, long budget_sec)
     puts(root);
     puts("\n");
     start = now_sec();
+    name[0] = 0;
 
-    for (;;) {
-        n = sys_getdents64(fd, dbuf, (long)sizeof(dbuf));
-        if (n <= 0)
-            break;
-        off = 0;
-        while (off < (unsigned int)n) {
-            struct la_dirent64 *d = (struct la_dirent64 *)(dbuf + off);
-
-            if (d->d_reclen == 0)
-                break;
-            if ((d->d_type == 8 || d->d_type == 0) && d->d_name[0]) {
-                int k = 0;
-
-                while (d->d_name[k] && k < 127) {
-                    name[k] = d->d_name[k];
-                    k++;
-                }
-                name[k] = 0;
-                if (name[0] != '.' ||
-                    (name[1] && (name[1] != '.' || name[2])))
-                    ltp_run_one(root, name);
-            }
-            off += d->d_reclen;
-            if (now_sec() - start > budget_sec) {
-                puts("[ltp] budget ");
-                puts(root);
-                puts("\n");
-                sys_close(fd);
-                return;
-            }
+    while (ltp_pick_next(fd, name)) {
+        ltp_run_one(root, name);
+        if (now_sec() - start > budget_sec) {
+            puts("[ltp] budget ");
+            puts(root);
+            puts("\n");
+            sys_close(fd);
+            return;
         }
     }
     sys_close(fd);

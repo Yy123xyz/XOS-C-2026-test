@@ -129,6 +129,10 @@ long fs_la_fcntl(int fd, int cmd, int arg);
 long fs_la_chdir(uint64 path_uva);
 long fs_la_getcwd(uint64 buf_uva, uint64 len);
 long fs_la_mkdirat(int dirfd, uint64 path_uva, int mode);
+long fs_la_mknodat(int dirfd, uint64 path_uva, int mode, int dev);
+/* 符号链接：symlink01-03/readlink/access02 等依赖 */
+long fs_la_symlinkat(uint64 target_uva, int dirfd, uint64 path_uva);
+long fs_la_readlinkat(int dirfd, uint64 path_uva, uint64 buf_uva, uint64 len);
 long fs_la_unlinkat(uint64 path_uva, int flags);
 long fs_la_rename(uint64 old_uva, uint64 new_uva);
 /* truncate/ftruncate：LTP tst_test 初始化文件时会 ftruncate(fd, 4096) */
@@ -251,8 +255,10 @@ void proc_tick(void);
 void proc_yield_ready(void);
 /* 是否有僵尸子进程（rt_sigtimedwait 的 SIGCHLD 语义） */
 int proc_has_zombie_child(void);
-/* kill(pid, sig)：目前只实现 SIGKILL，用于 libc-test 的 per-test 超时 */
-int proc_kill(int pid, int sig);
+/* kill/tkill/tgkill：默认动作为终止的信号会杀死目标进程（abort 的 SIGABRT） */
+int proc_kill(volatile uint64 *tf, int pid, int sig);
+/* 当前进程被信号杀死（wait4 报 WIFSIGNALED），不返回 */
+void proc_self_signal(volatile uint64 *tf, int sig);
 void la_enter_user(uint64 root, uint64 entry, uint64 sp);
 /* invltlb 之后重新填内核恒等映射的 TLB 项，避免 TLBR 入口嵌套缺页 */
 void la_tlb_prefill_kernel(void);
