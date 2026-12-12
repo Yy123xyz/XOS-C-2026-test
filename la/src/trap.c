@@ -331,6 +331,75 @@ static long do_poll(uint64 ufds, int nfds, int timeout_ms)
     return LA_BLOCK;
 }
 
+/*
+ * 信号投递：返回用户态前检查 pending。用户栈上放
+ * [288B trapframe 副本 + 8B 旧屏蔽字]，ra=sa_restorer，
+ * ERA=handler；handler 返回后 restorer 执行 rt_sigreturn。
+ */
+static void deliver_one(volatile uint64 *tf, int sig, int allow_default)
+{
+    uint64 h = proc_sighand(sig);
+
+    proc_clear_pending(sig);
+    if (h == 1)
+        return;                        /* SIG_IGN */
+    if (h == 0) {
+        if (allow_default && proc_sig_fatal(sig))
+            proc_self_signal(tf, sig);
+        return;
+    }
+    {
+        uint64 sp = tf[TF_SP] - 512;
+        uint64 flags = proc_sigflags(sig);
+
+        if (!la_pte_lookup(la_pgd_root, sp))
+            return;
+        la_put_user_buf(sp, (const void *)tf, TF_BYTES);
+        la_put_user(sp + TF_BYTES, proc_sigmask(), 8);
+        /*
+         * SA_SIGINFO：在帧后面放一个最小 siginfo（si_signo/si_code），
+         * a1 指向它；ucontext 传 0（多数 handler 只读 si_signo）。
+         */
+        for (int i = 0; i < 128; i++)
+            la_put_user(sp + 384 + (uint64)i, 0, 1);
+        la_put_user(sp + 384, (uint64)sig, 4);
+        la_put_user(sp + 392, 0, 4);   /* SI_USER */
+        tf[TF_SP] = sp;
+        tf[1] = LA_SIGTRAMP_ADDR;      /* ra = 内核 sigreturn 跳板 */
+        tf[TF_A0] = (uint64)sig;
+        if (flags & 0x4) {
+            tf[TF_A1] = sp + 384;      /* siginfo_t * */
+            tf[TF_A2] = 0;             /* ucontext_t * */
+        }
+        tf[TF_ERA] = h;
+        if (flags & 0x80000000UL) {    /* SA_RESETHAND：恢复默认动作 */
+            proc_set_sighand(sig, 0);
+            proc_set_sigflags(sig, 0);
+        }
+        if (!(flags & 0x40000000UL)) {   /* SA_NODEFER */
+            proc_set_sigmask(proc_sigmask() | (1UL << (sig - 1)) |
+                             proc_sigamask(sig));
+        }
+        proc_set_sigmask(proc_sigmask() & ~((1UL << 8) | (1UL << 18)));
+    }
+}
+
+static void maybe_deliver(volatile uint64 *tf, int allow_default)
+{
+    uint64 p;
+    int sig;
+
+    if (tf != proc_cur_tf())
+        return;                        /* 调度已切走，别改错进程 */
+    p = proc_pending() & ~proc_sigmask();
+    for (sig = 1; sig <= 64; sig++) {
+        if (p & (1UL << (sig - 1))) {
+            deliver_one(tf, sig, allow_default);
+            return;
+        }
+    }
+}
+
 static void do_syscall(volatile uint64 *tf)
 {
     unsigned long long nr = tf[TF_A7];
@@ -501,17 +570,23 @@ static void do_syscall(volatile uint64 *tf)
         ret = 0;
         break;
     case SYS_rt_sigaction: {
-        uint64 old;
+        int sig = (int)a0;
 
-        if (a0 == 0 || a0 >= 65 || a3 < 8) {
+        if (sig == 0 || sig >= 65 || a3 < 8 ||
+            ((sig == 9 || sig == 19) && a1)) {
             ret = -22;
             break;
         }
-        old = proc_sighand((int)a0);
-        if (a2)
-            la_put_user(a2, old, 8);
-        if (a1)
-            proc_set_sighand((int)a0, la_get_user(a1, 8));
+        if (a2) {
+            la_put_user(a2, proc_sighand(sig), 8);
+            la_put_user(a2 + 8, proc_sigflags(sig), 8);
+            la_put_user(a2 + 16, proc_sigamask(sig), 8);
+        }
+        if (a1) {
+            proc_set_sighand(sig, la_get_user(a1, 8));
+            proc_set_sigflags(sig, la_get_user(a1 + 8, 8));
+            proc_set_sigamask(sig, la_get_user(a1 + 16, 8));
+        }
         ret = 0;
         break;
     }
@@ -555,6 +630,66 @@ static void do_syscall(volatile uint64 *tf)
             la_put_user(a1 + 8, (uint64)(-1), 4); /* si_code */
         }
         ret = r;
+        break;
+    }
+    case 136:                          /* rt_sigpending */
+        if (a0 && a1 >= 8)
+            la_put_user(a0, proc_pending() & proc_sigmask(), 8);
+        ret = 0;
+        break;
+    case 139: {                        /* rt_sigreturn */
+        uint64 sp = tf[TF_SP];
+        unsigned char *dst = (unsigned char *)tf;
+        uint64 i;
+
+        for (i = 0; i < TF_BYTES; i++)
+            dst[i] = (unsigned char)la_get_user(sp + i, 1);
+        proc_set_sigmask(la_get_user(sp + TF_BYTES, 8));
+        return;                        /* 不写 A0、不前进 ERA */
+    }
+    case 102: {                        /* getitimer */
+        uint64 dl, iv, now = rdtime();
+        uint64 rem = 0;
+
+        proc_itimer_get(&dl, &iv);
+        if (dl && dl > now)
+            rem = dl - now;
+        if (a1 && la_user_ok(a1)) {
+            la_put_user(a1, iv / 100000000UL, 8);
+            la_put_user(a1 + 8, (iv % 100000000UL) / 100, 8);
+            la_put_user(a1 + 16, rem / 100000000UL, 8);
+            la_put_user(a1 + 24, (rem % 100000000UL) / 100, 8);
+        }
+        ret = 0;
+        break;
+    }
+    case 103: {                        /* setitimer */
+        uint64 now = rdtime();
+
+        if (a2 && la_user_ok(a2)) {
+            uint64 dl, iv;
+            uint64 rem = 0;
+
+            proc_itimer_get(&dl, &iv);
+            if (dl && dl > now)
+                rem = dl - now;
+            la_put_user(a2, iv / 100000000UL, 8);
+            la_put_user(a2 + 8, (iv % 100000000UL) / 100, 8);
+            la_put_user(a2 + 16, rem / 100000000UL, 8);
+            la_put_user(a2 + 24, (rem % 100000000UL) / 100, 8);
+        }
+        if (a1 && la_user_ok(a1)) {
+            uint64 isec = la_get_user(a1, 8);
+            uint64 iusec = la_get_user(a1 + 8, 8);
+            uint64 vsec = la_get_user(a1 + 16, 8);
+            uint64 vusec = la_get_user(a1 + 24, 8);
+            uint64 iv = isec * 100000000UL + iusec * 100;
+            uint64 dl = (vsec || vusec) ?
+                        now + vsec * 100000000UL + vusec * 100 : 0;
+
+            proc_itimer_set(dl, iv);
+        }
+        ret = 0;
         break;
     }
     case SYS_clone:
@@ -939,6 +1074,7 @@ static void do_syscall(volatile uint64 *tf)
 
     tf[TF_A0] = (unsigned long long)ret;
     tf[TF_ERA] += 4;
+    maybe_deliver(tf, 1);
 }
 
 void la_trap_c(void)
@@ -959,8 +1095,11 @@ void la_trap_c(void)
              * 进程就抢占。之前 LA 只有 syscall 里显式让出，用户态
              * 死循环（如 sem_wait 空转）会把整机卡死。
              */
-            if ((tf[TF_PRMD] & 3) == 3)
+            proc_timer_tick(rdtime());
+            if ((tf[TF_PRMD] & 3) == 3) {
+                maybe_deliver(tf, 0);
                 proc_tick();
+            }
 
             if ((wd_global_deadline && rdtime() >= wd_global_deadline) ||
                 (wd_group_deadline && rdtime() >= wd_group_deadline)) {

@@ -349,6 +349,24 @@ void la_map_user_stack(uint64 root)
 {
     uint64 v;
 
+    /*
+     * sigreturn 跳板：asm-generic 的 rt_sigaction 没有 sa_restorer，
+     * 内核投递信号时把 handler 的 ra 指向这一页（两条指令：
+     * a7=139; syscall）。放在用户栈顶之上，不会被栈增长踩到。
+     */
+    {
+        uint64 pa = pmm_alloc_page();
+        uint32 *q = (uint32 *)pa;
+
+        if (pa) {
+            for (int i = 0; i < (int)(PAGE_SIZE / 4); i++)
+                q[i] = 0;
+            q[0] = 0x03822c0b;         /* ori $r11,$r0,0x8b (a7=139) */
+            q[1] = 0x002b0000;         /* syscall 0 */
+            la_map_page(root, LA_SIGTRAMP_ADDR, pa, 3, 1);
+        }
+    }
+
     for (v = USER_STACK_TOP - 4 * PAGE_SIZE; v < USER_STACK_TOP;
          v += PAGE_SIZE) {
         uint64 pa = pmm_alloc_page();

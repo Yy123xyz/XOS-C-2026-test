@@ -76,6 +76,7 @@ typedef int int32;
 #define USERBIN_MAX        0x10000UL
 #define BOOT_STACK_TOP     0x240000UL
 #define USER_STACK_TOP     0x30000000UL
+#define LA_SIGTRAMP_ADDR   0x30000000UL   /* 内核 sigreturn 跳板页 */
 
 /* trapframe 槽位（trap.S 布局）*/
 #define TF_A0      4
@@ -300,6 +301,22 @@ uint64 proc_sigmask(void);
 void proc_set_sigmask(uint64 m);
 uint64 proc_sighand(int sig);
 void proc_set_sighand(int sig, uint64 h);
+/* 信号 pending / action 细节 / ITIMER_REAL */
+void proc_signal_self(int sig);
+uint64 proc_pending(void);
+void proc_clear_pending(int sig);
+uint64 proc_sigrest(int sig);
+uint64 proc_sigflags(int sig);
+uint64 proc_sigamask(int sig);
+void proc_set_sigrest(int sig, uint64 v);
+void proc_set_sigflags(int sig, uint64 v);
+void proc_set_sigamask(int sig, uint64 v);
+void proc_itimer_get(uint64 *dl, uint64 *iv);
+void proc_itimer_set(uint64 dl, uint64 iv);
+void proc_timer_tick(uint64 now);
+void proc_clear_handlers(void);
+int proc_sig_fatal(int sig);
+volatile uint64 *proc_cur_tf(void);
 void la_tlb_refill_c(void);
 
 #endif

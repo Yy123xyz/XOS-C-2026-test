@@ -20,7 +20,13 @@ struct proc {
     uint32 uid, euid, suid;            /* 凭据：LTP access01 会 setuid(65534) */
     uint32 gid, egid, sgid;
     uint64 sigmask;                    /* rt_sigprocmask 的当前屏蔽字 */
+    uint64 pending;                    /* 待投递信号位图（sig-1） */
     uint64 sighand[65];                /* rt_sigaction 的 handler 指针 */
+    uint64 sigrest[65];                /* sa_restorer（sigreturn 跳板） */
+    uint64 sigflags[65];               /* sa_flags */
+    uint64 sigamask[65];               /* sa_mask（暂存） */
+    uint64 it_deadline;                /* setitimer(ITIMER_REAL) 到期 tick */
+    uint64 it_interval;
 };
 
 static struct proc procs[MAX_PROCS];
@@ -64,6 +70,9 @@ void proc_init(uint64 root, uint64 entry)
     procs[0].uid = procs[0].euid = procs[0].suid = 0;
     procs[0].gid = procs[0].egid = procs[0].sgid = 0;
     procs[0].sigmask = 0;
+    procs[0].pending = 0;
+    procs[0].it_deadline = 0;
+    procs[0].it_interval = 0;
     current = 0;
     fs_la_init();
     la_pgd_root = root;
@@ -182,6 +191,23 @@ static void kill_descendants(int pid)
     }
 }
 
+volatile uint64 *proc_cur_tf(void)
+{
+    return tf_slot(current);
+}
+
+int proc_sig_fatal(int sig)
+{
+    switch (sig) {
+    case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 8:
+    case 9: case 10: case 11: case 12: case 13: case 14: case 15:
+    case 24: case 25: case 26: case 27: case 29: case 30: case 31:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 int proc_kill(volatile uint64 *tf, int pid, int sig)
 {
     int i, pp, core;
@@ -194,13 +220,32 @@ int proc_kill(volatile uint64 *tf, int pid, int sig)
             i = k;
     if (i < 0)
         return -3;                     /* ESRCH */
-    if (sig == 0)
+    if (sig <= 0 || sig >= 65)
+        return sig == 0 ? 0 : -22;
+
+    /* 目标装了 handler：排队，返回用户态时投递（SIGKILL 除外） */
+    if (sig != 9 && procs[i].sighand[sig] > 1) {
+        procs[i].pending |= 1UL << (sig - 1);
+        if (procs[i].state == P_BLOCKED) {
+            if (procs[i].block_wait) {
+                /* SA_RESTART：Linux 会重启 wait4，保持阻塞只排队 */
+                if (procs[i].sigflags[sig] & 0x10000000UL)
+                    return 0;
+                {
+                    volatile uint64 *ptf = tf_slot(i);
+
+                    ptf[TF_A0] = (uint64)-4;   /* wait4 返回 EINTR */
+                    procs[i].wait_uptr = 0;
+                    procs[i].wait_pid = 0;
+                    procs[i].block_wait = 0;
+                }
+            }
+            procs[i].state = P_READY;
+        }
         return 0;
-    /* 只处理默认动作就是终止进程的信号；其它信号的 handler 语义
-     * LA 尚未实现，直接忽略比错误杀进程安全。 */
-    if (sig != 4 && sig != 6 && sig != 7 && sig != 8 && sig != 9 &&
-        sig != 11 && sig != 15)
-        return 0;
+    }
+    if (!proc_sig_fatal(sig))
+        return 0;                      /* 默认忽略（SIGCHLD/SIGURG/...） */
     if (i == current) {
         proc_self_signal(tf, sig);    /* 不返回 */
         return 0;
@@ -283,8 +328,15 @@ int proc_fork(volatile uint64 *tf, uint64 stack)
     procs[i].egid = procs[current].egid;
     procs[i].sgid = procs[current].sgid;
     procs[i].sigmask = procs[current].sigmask;
-    for (int h = 0; h < 65; h++)
+    procs[i].pending = 0;
+    procs[i].it_deadline = 0;
+    procs[i].it_interval = 0;
+    for (int h = 0; h < 65; h++) {
         procs[i].sighand[h] = procs[current].sighand[h];
+        procs[i].sigrest[h] = procs[current].sigrest[h];
+        procs[i].sigflags[h] = procs[current].sigflags[h];
+        procs[i].sigamask[h] = procs[current].sigamask[h];
+    }
     fs_la_after_fork(current, i);
     {
         volatile uint64 *ctf = tf_slot(i);
@@ -679,6 +731,7 @@ int proc_exec(volatile uint64 *tf, uint64 path_uva, uint64 argv_uva,
         tf[TF_SP] = sp;
     }
     fs_la_on_exec();
+    proc_clear_handlers();            /* exec 复位自定义 handler，mask 保留 */
     return 0;
 }
 
@@ -724,6 +777,10 @@ static void proc_do_exit(volatile uint64 *tf, int raw)
         procs[pp].state = P_READY;
         procs[current].state = P_FREE;
     }
+    /* SIGCHLD 只在父进程装了 handler 时才排队：常驻 SIGCHLD pending
+     * 会打乱 busybox ash 的作业控制/等待逻辑（本地 busybox 组卡死）。 */
+    if (pp >= 0 && procs[pp].sighand[17] > 1)
+        procs[pp].pending |= 1UL << 16;
 
     /*
      * 子进程 reparent 到 1 号进程（Linux 语义）：LTP 用例经常
@@ -944,4 +1001,95 @@ void proc_set_sighand(int sig, uint64 h)
     if (sig < 0 || sig >= 65)
         return;
     procs[current].sighand[sig] = h;
+}
+
+/* ---------------- 信号 pending / 定时器状态 ---------------- */
+
+void proc_signal_self(int sig)
+{
+    if (sig > 0 && sig < 65)
+        procs[current].pending |= 1UL << (sig - 1);
+}
+
+uint64 proc_pending(void)
+{
+    return procs[current].pending;
+}
+
+void proc_clear_pending(int sig)
+{
+    if (sig > 0 && sig < 65)
+        procs[current].pending &= ~(1UL << (sig - 1));
+}
+
+uint64 proc_sigrest(int sig)
+{
+    return (sig > 0 && sig < 65) ? procs[current].sigrest[sig] : 0;
+}
+
+uint64 proc_sigflags(int sig)
+{
+    return (sig > 0 && sig < 65) ? procs[current].sigflags[sig] : 0;
+}
+
+uint64 proc_sigamask(int sig)
+{
+    return (sig > 0 && sig < 65) ? procs[current].sigamask[sig] : 0;
+}
+
+void proc_set_sigrest(int sig, uint64 v)
+{
+    if (sig > 0 && sig < 65)
+        procs[current].sigrest[sig] = v;
+}
+
+void proc_set_sigflags(int sig, uint64 v)
+{
+    if (sig > 0 && sig < 65)
+        procs[current].sigflags[sig] = v;
+}
+
+void proc_set_sigamask(int sig, uint64 v)
+{
+    if (sig > 0 && sig < 65)
+        procs[current].sigamask[sig] = v;
+}
+
+void proc_itimer_get(uint64 *dl, uint64 *iv)
+{
+    *dl = procs[current].it_deadline;
+    *iv = procs[current].it_interval;
+}
+
+void proc_itimer_set(uint64 dl, uint64 iv)
+{
+    procs[current].it_deadline = dl;
+    procs[current].it_interval = iv;
+}
+
+/* 定时器中断里对所有进程检查 ITIMER_REAL，到期投递 SIGALRM（14） */
+void proc_timer_tick(uint64 now)
+{
+    for (int i = 0; i < MAX_PROCS; i++) {
+        if (procs[i].state == P_FREE || !procs[i].it_deadline)
+            continue;
+        if (now >= procs[i].it_deadline) {
+            procs[i].pending |= 1UL << 13;
+            if (procs[i].it_interval)
+                procs[i].it_deadline += procs[i].it_interval;
+            else
+                procs[i].it_deadline = 0;
+        }
+    }
+}
+
+/* exec 后自定义 handler 复位（mask 保留），Linux 语义 */
+void proc_clear_handlers(void)
+{
+    for (int h = 1; h < 65; h++) {
+        procs[current].sighand[h] = 0;
+        procs[current].sigrest[h] = 0;
+        procs[current].sigflags[h] = 0;
+        procs[current].sigamask[h] = 0;
+    }
 }
