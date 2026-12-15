@@ -27,7 +27,7 @@ USER_OBJ = $(BUILDDIR)/userbin.o
 OBJS += $(USER_OBJ)
 
 $(USER_ELFS): %: %.c
-	$(CC) -nostdlib -static -O1 -e _start -o $@ $<
+	$(CC) -nostdlib -static -O1 -e _start -Wl,-z,max-page-size=0x1000 -o $@ $<
 
 $(USER_OBJ): $(USER_ELF)
 	$(OBJCOPY) -I binary -O elf64-loongarch -B loongarch64 --rename-section .data=.userbin $< $@

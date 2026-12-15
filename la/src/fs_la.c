@@ -171,6 +171,15 @@ static int ext4_lookup_mapped(const char *path, uint32 *ino, uint8 *type,
     if (ext4_lookup(cand, ino, type, size) == 0)
         return 0;
 
+    /* 官方测试盘把运行库平铺在根 /lib、/lib64，没有 /usr；
+     * glibc 动态加载器的默认搜索目录却是 /usr/lib64（LoongArch），
+     * 不重定向的话 iozone/LTP 这类动态链接程序会报
+     * "libc.so.6: cannot open shared object file"。 */
+    if (strncmp(path, "/usr/lib", 8) == 0) {
+        if (ext4_lookup(path + 4, ino, type, size) == 0)
+            return 0;
+    }
+
     /* /lib64/... 在盘上常常只建了 lib/... */
     if (path[0] == '/' && path[1] == 'l' && path[2] == 'i' &&
         path[3] == 'b' && path[4] == '6' && path[5] == '4' &&
@@ -295,6 +304,9 @@ void fs_la_on_exec(void)
     int pi = proc_index();
 
     la_vm_clear_prot_none();
+    /* 新程序重新从 MMAP_BASE 起分配，避免同一进程槽反复 exec 后
+     * mmap_top 一路涨到栈/共享内存区。 */
+    mmap_top[pi] = 0;
 
     for (i = 3; i < LA_MAX_FDS; i++)
         if (fdtab[pi][i].used)
@@ -517,6 +529,33 @@ static int mem_resolve_links(char *path, int follow_last)
     return -40;                        /* ELOOP */
 }
 
+/* /proc/<数字>/xxx -> /proc/self/xxx：LTP 会读自己 pid 的 stat/status/maps */
+static void proc_pid_rewrite(char *path, int max)
+{
+    int i = 0, d0;
+
+    if (strncmp(path, "/proc/", 6) != 0)
+        return;
+    d0 = i = 6;
+    while (path[i] >= '0' && path[i] <= '9')
+        i++;
+    if (i == d0 || path[i] != '/')
+        return;
+    {
+        char np[200];
+        int n = 0, k;
+
+        for (k = 0; k < 6 && n < 190; k++)
+            np[n++] = path[k];
+        np[n++] = 's'; np[n++] = 'e'; np[n++] = 'l'; np[n++] = 'f';
+        for (k = i; path[k] && n < 198; k++)
+            np[n++] = path[k];
+        np[n] = 0;
+        for (k = 0; k <= n && k < max; k++)
+            path[k] = np[k];
+    }
+}
+
 static void resolve_path(char *dst, int max, const char *raw)
 {
     char joined[256];
@@ -525,6 +564,7 @@ static void resolve_path(char *dst, int max, const char *raw)
 
     if (raw[0] == '/') {
         normalize_path(raw, dst, max);
+        proc_pid_rewrite(dst, max);
         return;
     }
     c = cur_cwd();
@@ -536,6 +576,7 @@ static void resolve_path(char *dst, int max, const char *raw)
         joined[n++] = *c++;
     joined[n] = 0;
     normalize_path(joined, dst, max);
+    proc_pid_rewrite(dst, max);
 }
 
 /* execve 用：把用户给的相对路径按当前 cwd 解析成 EXT4 绝对路径 */
@@ -695,6 +736,11 @@ static void mem_bootstrap(void)
     /* 临时目录：glibc tmpfile/mkstemp、LTP 都要用 */
     if (!mem_find("/tmp"))
         mem_create("/tmp", 1);
+    /* lmbench 的脚本用 /var/tmp/{lmbench,XXX} 做 stat/mmap/fs 测试 */
+    if (!mem_find("/var"))
+        mem_create("/var", 1);
+    if (!mem_find("/var/tmp"))
+        mem_create("/var/tmp", 1);
     {
         struct mem_node *tp = mem_find("/tmp");
 
@@ -793,6 +839,18 @@ static void mem_bootstrap(void)
         mem_mkfile("/proc/version",
                    "Linux version 6.1.0-xos (xos@oscomp) "
                    "(gcc) #1 SMP loongarch64\n");
+    if (!mem_find("/proc/self/maps"))
+        mem_mkfile("/proc/self/maps",
+                   "120000000-120100000 r-xp 00000000 00:00 0 [elf]\n"
+                   "2ffff000-30000000 rw-p 00000000 00:00 0 [stack]\n");
+    if (!mem_find("/proc/self/cmdline"))
+        mem_mkfile("/proc/self/cmdline", "");
+    if (!mem_find("/proc/self/comm"))
+        mem_mkfile("/proc/self/comm", "xos\n");
+    if (!mem_find("/proc/self/statm"))
+        mem_mkfile("/proc/self/statm", "4096 1024 512 1 0 0 0\n");
+    if (!mem_find("/proc/self/limits"))
+        mem_mkfile("/proc/self/limits", "");
     if (!mem_find("/proc/uptime"))
         mem_mkfile("/proc/uptime", "1.00 1.00\n");
     if (!mem_find("/proc/loadavg"))
@@ -2678,6 +2736,16 @@ uint64 fs_la_mmap(uint64 addr, uint64 len, uint64 prot, uint64 flags,
         mmap_top[pi] += (len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
     }
 
+    /* MAP_FIXED 必须替换已有映射：glibc 加载器先用 PROT_NONE 预留整个
+     * 对象范围，再用 MAP_FIXED 把代码/数据段和 BSS 覆盖上去。之前
+     * map_anon_pages 会跳过“已映射”的页，BSS 区域保留了预留时从文件
+     * 尾部拷贝进来的垃圾数据（锁字变成 2），libc 启动后在 futex 上
+     * 永久等待。 */
+    if ((flags & 0x10) && addr) {
+        la_vm_unmap_range(va, len);
+        __asm__ volatile("invtlb 0, $zero, $zero" ::: "memory");
+        la_tlb_prefill_kernel();
+    }
     map_anon_pages(va, len);
 
     /*
@@ -2733,6 +2801,16 @@ uint64 fs_la_mmap(uint64 addr, uint64 len, uint64 prot, uint64 flags,
         }
     }
     return va;
+}
+
+long fs_la_munmap(uint64 addr, uint64 len)
+{
+    if (!addr || !len)
+        return -22;
+    la_vm_unmap_range(addr, len);
+    __asm__ volatile("invtlb 0, $zero, $zero" ::: "memory");
+    la_tlb_prefill_kernel();
+    return 0;
 }
 
 /* ---------------- SysV 共享内存（iozone -t 4 需要） ---------------- */

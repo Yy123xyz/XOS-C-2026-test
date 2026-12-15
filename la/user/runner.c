@@ -304,6 +304,8 @@ static void run_busybox(const char *root, const char *suffix)
         sys_wait4(pid, &st, 0);
 }
 
+static long now_sec(void);
+
 /*
  * 跑官方镜像里的整组脚本（libctest/libcbench/lmbench/iozone/
  * cyclictest）。脚本自己打印 GROUP START/END 和 testcase 行。
@@ -313,7 +315,9 @@ static void run_group_script(const char *root, const char *name, long budget_sec
 {
     int pid, st = 0;
 
-    sys_watchdog(budget_sec, 0);
+    /* 内核看门狗只做兜底：比 runner 自己的超时晚 30s，避免在 runner
+     * 准备 kill 掉卡死子进程时先整体 poweroff，把下一组也带走。 */
+    sys_watchdog(budget_sec + 30, 0);
     if (sys_chdir(root) < 0)
         return;
     if (sys_faccessat(name) < 0)
@@ -328,6 +332,20 @@ static void run_group_script(const char *root, const char *name, long budget_sec
 
     pid = (int)sys_clone();
     if (pid == 0) {
+        /* 官方脚本里有些命令直接写 `busybox`（lmbench 的 mkdir/touch/cp），
+         * 必须把测试根放进 PATH，否则 ash 在 /bin 下找不到 busybox。
+         * ENOUGH=10000 让 lmbench 跳过 TCG 下每次长达数秒的自动校准
+         * （与 RV 08-Syscall 内核注入的环境一致）。 */
+        static char pathenv[200];
+        char *envs[4];
+
+        app(pathenv, "PATH=");
+        app(pathenv + slen(pathenv), root);
+        app(pathenv + slen(pathenv), ":/bin:/sbin:/usr/bin:/usr/sbin");
+        envs[0] = pathenv;
+        envs[1] = (char *)"ENOUGH=10000";
+        envs[2] = (char *)"HOME=/";
+        envs[3] = 0;
         app(path, root);
         app(path + slen(path), "/busybox");
         app(argv0, "busybox");
@@ -335,11 +353,35 @@ static void run_group_script(const char *root, const char *name, long budget_sec
         argv[1] = (char *)"sh";
         argv[2] = (char *)name;
         argv[3] = 0;
-        sys_execve(path, argv, envp);
+        sys_execve(path, argv, envs);
         sys_exit(127);
     }
-    if (pid > 0)
-        sys_wait4(pid, &st, 0);
+    if (pid > 0) {
+        /*
+         * 组内超时后 kill 掉整棵子进程树并继续下一组，而不是靠内核
+         * 看门狗 poweroff。官方镜像里 iozone/lmbench 任一条卡死时，
+         * 这样至少还能拿到后面另一变体/其它组的分。
+         */
+        unsigned long set = 1UL << 16;   /* SIGCHLD */
+        long start = now_sec();
+
+        for (;;) {
+            long ts[2];
+
+            if (sys_wait4(pid, &st, 1) == pid)   /* WNOHANG */
+                break;
+            if (now_sec() - start >= budget_sec) {
+                sys_kill(pid, 9);
+                sys_wait4(pid, &st, 0);
+                break;
+            }
+            ts[0] = 1;
+            ts[1] = 0;
+            sys_sigtimedwait(&set, 0, ts);
+        }
+        while (sys_wait4(-1, &st, 1) > 0)
+            ;
+    }
 
     puts("[grp] leave ");
     puts(root);
@@ -377,13 +419,19 @@ static void ltp_run_one(const char *root, const char *name)
     char path2[200], a0[200], proot[80], ppath[240];
     char *argv[2];
     char *envs[4];
-    int pid, st = 0;
+    int pid, st = 0, code;
     unsigned long set = 1UL << 16;   /* SIGCHLD = 17 */
     long ts[2];
 
     app(path2, root);
     app(path2 + slen(path2), "/ltp/testcases/bin/");
     app(path2 + slen(path2), name);
+
+    /* 与官方 ltp_testcode.sh 相同的用例标记，平台按它把 Summary 归属
+     * 到具体用例；必须打印在用例输出之前。 */
+    puts("RUN LTP CASE ");
+    puts(name);
+    puts("\n");
 
     /* LTP 数据文件通过 LTPROOT 定位；LA 没有 chroot，用物理路径 */
     app(proot, "LTPROOT=");
@@ -408,8 +456,12 @@ static void ltp_run_one(const char *root, const char *name)
         sys_execve(path2, argv, envs);
         sys_exit(127);
     }
-    if (pid <= 0)
+    if (pid <= 0) {
+        puts("FAIL LTP CASE ");
+        puts(name);
+        puts(" : 125\n");
         return;
+    }
 
     /*
      * 5 秒足够正常 LTP 用例（多在 1s 内结束，access01 的 199 条
@@ -422,6 +474,17 @@ static void ltp_run_one(const char *root, const char *name)
     if (sys_sigtimedwait(&set, 0, ts) != 17)
         sys_kill(pid, 9);
     sys_wait4(pid, &st, 0);
+
+    /* 官方脚本打印 `<test>` 的退出码；被 SIGKILL 超时收掉时为 137。 */
+    if ((st & 0x7f) == 0)
+        code = (st >> 8) & 0xff;
+    else
+        code = 128 + (st & 0x7f);
+    puts("FAIL LTP CASE ");
+    puts(name);
+    puts(" : ");
+    put_uint((unsigned long)code);
+    puts("\n");
 
     /*
      * LTP 用例可能留下被 reparent 到 runner 的子进程：非阻塞地把
@@ -510,6 +573,9 @@ static void run_ltp_dir(const char *root, long budget_sec)
     puts("[ltp] enter ");
     puts(root);
     puts("\n");
+    puts("#### OS COMP TEST GROUP START ltp-");
+    puts(root + (root[0] == '/' ? 1 : 0));
+    puts(" ####\n");
     start = now_sec();
     name[0] = 0;
 
@@ -519,14 +585,17 @@ static void run_ltp_dir(const char *root, long budget_sec)
             puts("[ltp] budget ");
             puts(root);
             puts("\n");
-            sys_close(fd);
-            return;
+            break;
         }
     }
     sys_close(fd);
     puts("[ltp] leave ");
     puts(root);
     puts("\n");
+    /* 即使预算耗尽也必须输出 END，否则平台会丢弃整组结果。 */
+    puts("#### OS COMP TEST GROUP END ltp-");
+    puts(root + (root[0] == '/' ? 1 : 0));
+    puts(" ####\n");
 }
 
 void _start(void)
@@ -536,7 +605,9 @@ void _start(void)
      * 也不会把评测机的 LA 轮拖到超时（超时会把整轮判 0）。
      */
     puts("LA RUNNER START\n");
-    sys_watchdog(6600, 1);
+    /* 各组预算之和 6480s；全局兜底留到 6900s（平台 QEMU 超时 7200s），
+     * 保证不会因全局看门狗提前 poweroff 把最后一组 lmbench 带走。 */
+    sys_watchdog(6900, 1);
 
     /* 与官方 run-all.sh 一致：每组先 glibc 再 musl，保证一组出问题
      * 时另一列的基础组已经拿到分。 */
@@ -550,34 +621,28 @@ void _start(void)
     /*
      * 重负载组按“分值/危险度”排序：
      *   1. libctest-musl（215 分）
-     *   2. LTP glibc/musl（各 ~340 分，runner 内部每个用例 20s 超时）
+     *   2. LTP glibc/musl（各 ~340 分，runner 内每个用例 5s 超时）
      *   3. libcbench / iozone
-     * 上一轮 LA 在 iozone 组一开始就触发内核异常并关机，把后面
-     * 所有组都带走了；现在把最危险的 iozone 放到最后，LTP 这种
-     * 高分大组排在它前面。lmbench/cyclictest 仍不跑（需要信号和
-     * 线程，打开了会卡住整轮）。
+     *   4. lmbench（benchmp 依赖 setitimer+SIGALRM；放在最后，卡死时
+     *      只损失本组，前面已经输出的组标记都保留）
+     * cyclictest 不跑：依赖 pthread(CLONE_VM)，LA 暂不支持线程。
      */
-    run_group_script("/musl", "libctest_testcode.sh", 1800);
+    run_group_script("/musl", "libctest_testcode.sh", 1200);
     run_ltp_dir("/glibc", 1200);
     run_ltp_dir("/musl", 1200);
-    run_group_script("/glibc", "libcbench_testcode.sh", 300);
-    run_group_script("/musl", "libcbench_testcode.sh", 300);
+    run_group_script("/glibc", "libcbench_testcode.sh", 240);
+    run_group_script("/musl", "libcbench_testcode.sh", 240);
     run_group_script("/glibc", "iozone_testcode.sh", 600);
     run_group_script("/musl", "iozone_testcode.sh", 600);
 
     /*
-     * lmbench / cyclictest 暂时不跑：
-     *  - lmbench 的 benchmp 靠 setitimer+SIGALRM 停止子进程，LA 既没有
-     *    信号投递也没有 setitimer，会永久等待（上一轮就卡在这里）；
-     *  - cyclictest 依赖 pthread(CLONE_VM)，LA 的 clone 还不支持线程。
-     * 等这两块内核设施补齐再打开，避免再拖死整轮。
+     * lmbench 放在最后：benchmp 依赖 setitimer+SIGALRM，信号投递
+     * 已实现；万一某条 benchmark 卡死，runner 自己的组超时会杀掉
+     * 子进程树（内核看门狗晚 30s 兜底），前面所有组结果不受影响。
+     * cyclictest 仍不跑：它依赖 pthread(CLONE_VM)。
      */
-#if 0
     run_group_script("/glibc", "lmbench_testcode.sh", 600);
     run_group_script("/musl", "lmbench_testcode.sh", 600);
-    run_group_script("/glibc", "cyclictest_testcode.sh", 300);
-    run_group_script("/musl", "cyclictest_testcode.sh", 300);
-#endif
 
     puts("LA RUNNER DONE\n");
     sys_exit(0);

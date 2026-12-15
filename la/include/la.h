@@ -110,6 +110,7 @@ void fs_la_on_exit(void);
 /* SIGKILL 掉别的进程时清掉它的 fd 表（管道引用计数） */
 void fs_la_kill_proc(int idx);
 uint64 fs_la_brk(uint64 addr);
+long fs_la_munmap(uint64 addr, uint64 len);
 uint64 fs_la_mmap(uint64 addr, uint64 len, uint64 prot, uint64 flags,
                   int fd, uint64 off);
 long fs_la_openat(int dirfd, uint64 path_uva, int flags, int mode);
@@ -224,6 +225,8 @@ void la_free_user_root(uint64 root);
 /* vm.c */
 void la_copy_user(void *dst, uint64 uva, uint64 len);
 uint64 la_map_page(uint64 root, uint64 va, uint64 pa, uint64 plv, int exec);
+uint64 la_unmap_page(uint64 root, uint64 va);
+void la_vm_unmap_range(uint64 va, uint64 len);
 uint64 la_pte_lookup(uint64 root, uint64 va);
 uint64 la_va_to_pa(uint64 va);
 void la_run_user(const void *img, uint64 size);
@@ -265,6 +268,7 @@ void proc_exit(volatile uint64 *tf, int status);
 int proc_wait(volatile uint64 *tf, int pid, uint64 status_uptr, int options);
 void proc_schedule(void);
 void proc_block_current(void);
+void proc_block_current_sigwait(void);
 void proc_wake_blocked(void);
 /* 时间片轮转：定时器中断里调用，有其它 READY 进程时抢占当前进程 */
 void proc_tick(void);
@@ -283,6 +287,12 @@ uint64 proc_boot_stack(uint64 root, uint64 entry, uint64 phdr_va,
                        int phnum, int phent, uint64 at_base,
                        uint64 at_entry, const char *path);
 int proc_getpid(void);
+void proc_clear_block_deadline(void);
+uint64 proc_block_deadline(void);
+void proc_set_block_deadline_ms(long ms);
+void proc_set_block_deadline_abs(uint64 dl);
+int proc_wake_expired(uint64 now);
+void la_watchdog_poll(uint64 now);
 int proc_getppid(void);
 uint32 proc_uid(void);
 uint32 proc_euid(void);

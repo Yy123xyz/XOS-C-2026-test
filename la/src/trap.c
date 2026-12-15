@@ -14,6 +14,7 @@ static uint64 wd_global_deadline;
 #define SYS_xos_watchdog     1023
 
 #define SYS_poll             7
+#define SYS_pselect6         72
 #define SYS_ppoll            73
 #define SYS_getcwd           17
 #define SYS_renameat         38
@@ -53,6 +54,7 @@ static uint64 wd_global_deadline;
 #define SYS_clock_nanosleep  115
 #define SYS_sched_yield      124
 #define SYS_times            153
+#define SYS_getrusage        165
 #define SYS_statx            291
 #define SYS_rt_sigreturn     139
 #define SYS_rt_sigaction     134
@@ -211,14 +213,19 @@ static long do_sigtimedwait(uint64 uset, uint64 uts)
     }
     if ((set & (1ULL << (SIGCHLD_NO - 1))) && proc_has_zombie_child()) {
         sigwait_dl[ci] = 0;
+        proc_clear_block_deadline();
         return SIGCHLD_NO;
     }
     if (sigwait_dl[ci] == 0)
         sigwait_dl[ci] = rdtime() + sec * 100000000UL + nsec / 10;
     if (uts && rdtime() >= sigwait_dl[ci]) {
         sigwait_dl[ci] = 0;
+        proc_clear_block_deadline();
         return -11;                    /* EAGAIN */
     }
+    /* 真正阻塞到 SIGCHLD 或超时：不能忙等让出，否则 runner 在整个
+     * iozone/lmbench 组期间和被测进程抢 CPU，性能数据全被带偏。 */
+    proc_set_block_deadline_abs(sigwait_dl[ci]);
     return SIGWAIT_RESTART;
 }
 
@@ -324,10 +331,130 @@ static long do_poll(uint64 ufds, int nfds, int timeout_ms)
         if (revents)
             ready++;
     }
-    if (ready)
+    if (ready) {
+        proc_clear_block_deadline();
         return ready;
-    if (timeout_ms == 0)
+    }
+    if (timeout_ms == 0) {
+        proc_clear_block_deadline();
         return 0;
+    }
+    if (timeout_ms < 0) {
+        proc_clear_block_deadline();       /* 永久阻塞 */
+        return LA_BLOCK;
+    }
+    {
+        uint64 dl = proc_block_deadline();
+
+        if (dl) {
+            if (rdtime() >= dl) {          /* 超时：本次返回 0 */
+                proc_clear_block_deadline();
+                return 0;
+            }
+        } else {
+            proc_set_block_deadline_ms(timeout_ms);
+        }
+    }
+    return LA_BLOCK;
+}
+
+/*
+ * pselect6：lmbench 的 benchmp 用 select() 在父子进程间同步
+ * （子进程跑循环，父进程等管道/超时后发信号停止）。没有这个
+ * syscall 时 select 返回 ENOSYS，benchmp 会卡在 gettimeofday
+ * 忙等里，整组 lmbench 卡死。fd_set 最多 128 个 fd 就够用。
+ */
+static int fdset_bit(uint64 uset, int fd)
+{
+    if (!uset || fd < 0)
+        return 0;
+    return (int)((la_get_user(uset + (uint64)(fd / 64) * 8, 8) >>
+                  (fd % 64)) & 1);
+}
+
+static void fdset_store(uint64 uset, int nfds, const uint64 *words)
+{
+    int wi;
+
+    if (!uset)
+        return;
+    for (wi = 0; wi < (nfds + 63) / 64 && wi < 2; wi++)
+        la_put_user(uset + (uint64)wi * 8, words[wi], 8);
+}
+
+static long do_pselect6(uint64 a0, uint64 a1, uint64 a2, uint64 a3,
+                        uint64 a4, uint64 a5)
+{
+    int nfds = (int)a0;
+    uint64 rwords[2] = {0, 0}, wwords[2] = {0, 0}, ewords[2] = {0, 0};
+    int ready = 0, fd;
+
+    (void)a5;                            /* sigmask 结构，忽略 */
+    if (nfds < 0 || nfds > 128)
+        return -22;
+    for (fd = 0; fd < nfds && fd < LA_MAX_FDS; fd++) {
+        int want_r = fdset_bit(a1, fd);
+        int want_w = fdset_bit(a2, fd);
+        int rev;
+
+        if (!want_r && !want_w && !fdset_bit(a3, fd))
+            continue;
+        rev = fs_la_poll(fd, 0);
+        if ((want_r && (rev & 0x1)) || (want_w && (rev & 0x4)) ||
+            (rev & 0x38)) {              /* ERR|HUP|NVAL */
+            if (want_r || (rev & 0x38))
+                rwords[fd / 64] |= 1UL << (fd % 64);
+            if (want_w)
+                wwords[fd / 64] |= 1UL << (fd % 64);
+            ready++;
+        }
+    }
+    if (ready) {
+        fdset_store(a1, nfds, rwords);
+        fdset_store(a2, nfds, wwords);
+        fdset_store(a3, nfds, ewords);
+        proc_clear_block_deadline();
+        return ready;
+    }
+    if (a4) {
+        uint64 sec = la_get_user(a4, 8);
+        uint64 nsec = la_get_user(a4 + 8, 8);
+        long ms;
+
+        if (sec == 0 && nsec == 0) {
+            /* 必须把 fd_set 结果清零：glibc/lmbench 的 select 在返回 0
+             * 后会直接检查 fd_set 位。之前不清零时，输入位原样留着，
+             * 调用者误以为 fd 就绪，去 read 一个没有数据的管道，
+             * 永久阻塞（lmbench benchmp 的 warmup 握手死锁）。 */
+            fdset_store(a1, nfds, rwords);
+            fdset_store(a2, nfds, wwords);
+            fdset_store(a3, nfds, ewords);
+            proc_clear_block_deadline();
+            return 0;                    /* 非阻塞轮询 */
+        }
+        ms = (long)(sec * 1000 + nsec / 1000000);
+        if (ms == 0)
+            ms = 1;              /* 亚毫秒超时按 1ms 计，不能当成永久阻塞 */
+        if (ms > 3600000)
+            ms = 3600000;
+        {
+            uint64 dl = proc_block_deadline();
+
+            if (dl) {
+                if (rdtime() >= dl) {
+                    fdset_store(a1, nfds, rwords);
+                    fdset_store(a2, nfds, wwords);
+                    fdset_store(a3, nfds, ewords);
+                    proc_clear_block_deadline();
+                    return 0;
+                }
+            } else {
+                proc_set_block_deadline_ms(ms);
+            }
+        }
+    } else {
+        proc_clear_block_deadline();
+    }
     return LA_BLOCK;
 }
 
@@ -411,6 +538,17 @@ static void do_syscall(volatile uint64 *tf)
     unsigned long long a5 = tf[TF_A5];
     long ret;
 
+    /* 被信号唤醒后重跑阻塞 syscall 时，先把 pending 信号投递掉，
+     * 否则进程会再次阻塞，handler 永远得不到执行（lmbench 的
+     * SIGALRM 停止子进程、LTP 的 alarm 都依赖这一点）。 */
+    {
+        uint64 old_era = tf[TF_ERA];
+
+        maybe_deliver(tf, 1);
+        if (tf[TF_ERA] != old_era)
+            return;
+    }
+
     switch (nr) {
     case SYS_poll:
         ret = do_poll(a0, (int)a1, (int)a2);
@@ -437,6 +575,14 @@ static void do_syscall(volatile uint64 *tf)
         }
         break;
     }
+    case SYS_pselect6:
+        ret = do_pselect6(a0, a1, a2, a3, a4, a5);
+        if (ret == LA_BLOCK) {
+            proc_block_current();
+            proc_schedule();
+            return;
+        }
+        break;
     case SYS_write:
         ret = fs_la_write((int)a0, a1, a2);
         if (ret == LA_BLOCK) {
@@ -536,6 +682,8 @@ static void do_syscall(volatile uint64 *tf)
         ret = (long)fs_la_mmap(a0, a1, a2, a3, (int)a4, a5);
         break;
     case SYS_munmap:
+        ret = fs_la_munmap(a0, a1);
+        break;
     case SYS_mprotect:
     case SYS_madvise:
         ret = 0;
@@ -621,8 +769,9 @@ static void do_syscall(volatile uint64 *tf)
         long r = do_sigtimedwait(a0, a2);
 
         if (r == SIGWAIT_RESTART) {
-            /* 不前进 ERA：恢复后重新执行本 ecall */
-            proc_yield_ready();
+            /* 不前进 ERA：阻塞到 SIGCHLD/超时后重新执行本 ecall */
+            proc_block_current_sigwait();
+            proc_schedule();
             return;
         }
         if (r > 0 && a1) {
@@ -740,6 +889,23 @@ static void do_syscall(volatile uint64 *tf)
         }
         ret = (long)ticks;
         break;
+    case SYS_getrusage: {
+        /* lmbench benchmp 用 getrusage 的 CPU 时间判断测量时长；
+         * 没有这个 syscall 时它在校准/停止条件上永远等不到结果。 */
+        uint64 u = a1;
+        int k;
+
+        if (a1) {
+            put64(u + 0, ticks / 100);           /* ru_utime.sec */
+            put64(u + 8, (ticks % 100) * 10000); /* ru_utime.usec */
+            put64(u + 16, 0);                    /* ru_stime.sec */
+            put64(u + 24, 0);                    /* ru_stime.usec */
+            for (k = 4; k < 18; k++)
+                put64(u + (uint64)k * 8, 0);
+        }
+        ret = 0;
+        break;
+    }
     case SYS_statx:
         ret = fs_la_statx((int)a0, a1, (int)a2, (uint32)a3, a4);
         break;
@@ -1077,6 +1243,19 @@ static void do_syscall(volatile uint64 *tf)
     maybe_deliver(tf, 1);
 }
 
+/* 空闲轮询/时钟路径共用的看门狗检查：到点直接关机，让评测机收到
+ * 已经输出的组标记，而不是整轮挂到外部超时。 */
+void la_watchdog_poll(uint64 now)
+{
+    if ((wd_global_deadline && now >= wd_global_deadline) ||
+        (wd_group_deadline && now >= wd_group_deadline)) {
+        uart_puts((wd_global_deadline && now >= wd_global_deadline)
+                      ? "[watchdog] global timeout, poweroff\n"
+                      : "[watchdog] group timeout, poweroff\n");
+        la_poweroff();
+    }
+}
+
 void la_trap_c(void)
 {
     volatile uint64 *tf = (volatile uint64 *)csr_read(CSR_SAVE1);
@@ -1095,20 +1274,21 @@ void la_trap_c(void)
              * 进程就抢占。之前 LA 只有 syscall 里显式让出，用户态
              * 死循环（如 sem_wait 空转）会把整机卡死。
              */
+            /*
+             * 时钟中断里也要唤醒超时的阻塞进程：如果另一个进程正在
+             * 用户态忙等/循环 syscall，proc_schedule 不会进入空闲轮询
+             * 分支，之前只有全部进程阻塞时才会调用 proc_wake_expired，
+             * 导致 runner 的 sigtimedwait(5s) 超时和 poll/pselect6 超时
+             * 在子进程空转时永远不生效。
+             */
             proc_timer_tick(rdtime());
+            proc_wake_expired(rdtime());
             if ((tf[TF_PRMD] & 3) == 3) {
                 maybe_deliver(tf, 0);
                 proc_tick();
             }
 
-            if ((wd_global_deadline && rdtime() >= wd_global_deadline) ||
-                (wd_group_deadline && rdtime() >= wd_group_deadline)) {
-                uart_puts((wd_global_deadline &&
-                           rdtime() >= wd_global_deadline)
-                              ? "[watchdog] global timeout, poweroff\n"
-                              : "[watchdog] group timeout, poweroff\n");
-                la_poweroff();
-            }
+            la_watchdog_poll(rdtime());
         }
         return;
     }

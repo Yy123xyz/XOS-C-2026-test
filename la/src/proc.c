@@ -17,6 +17,7 @@ struct proc {
     uint64 wait_uptr;
     int wait_pid;                      /* 正在 wait4 的目标 pid；0=任意 */
     int block_wait;                    /* 1=阻塞在 wait4，别被管道唤醒 */
+    int block_sigwait;                 /* 1=阻塞在 rt_sigtimedwait */
     uint32 uid, euid, suid;            /* 凭据：LTP access01 会 setuid(65534) */
     uint32 gid, egid, sgid;
     uint64 sigmask;                    /* rt_sigprocmask 的当前屏蔽字 */
@@ -27,6 +28,7 @@ struct proc {
     uint64 sigamask[65];               /* sa_mask（暂存） */
     uint64 it_deadline;                /* setitimer(ITIMER_REAL) 到期 tick */
     uint64 it_interval;
+    uint64 block_deadline;             /* poll/pselect6 超时（rdtime tick） */
 };
 
 static struct proc procs[MAX_PROCS];
@@ -94,7 +96,19 @@ static void switch_to(int i)
 void proc_block_current(void)
 {
     procs[current].state = P_BLOCKED;
+    procs[current].wait_uptr = 0;
+    procs[current].wait_pid = 0;
     procs[current].block_wait = 0;
+    procs[current].block_sigwait = 0;
+}
+
+void proc_block_current_sigwait(void)
+{
+    procs[current].state = P_BLOCKED;
+    procs[current].wait_uptr = 0;
+    procs[current].wait_pid = 0;
+    procs[current].block_wait = 0;
+    procs[current].block_sigwait = 1;
 }
 
 void proc_wake_blocked(void)
@@ -265,24 +279,104 @@ int proc_kill(volatile uint64 *tf, int pid, int sig)
     procs[i].status = (sig & 0x7f) | (core ? 0x80 : 0);
 
     pp = pid_index(procs[i].parent);
-    if (pp >= 0 && procs[pp].state == P_BLOCKED) {
-        volatile uint64 *ptf = tf_slot(pp);
+    if (pp >= 0 && procs[pp].state == P_BLOCKED &&
+        (procs[pp].wait_pid == 0 || procs[pp].wait_pid == procs[i].pid)) {
+        if (procs[pp].block_sigwait) {
+            /* sigtimedwait：保留僵尸给 SIGCHLD 判定，只唤醒父进程重试 */
+            procs[pp].block_sigwait = 0;
+            procs[pp].state = P_READY;
+        } else if (procs[pp].block_wait) {
+            volatile uint64 *ptf = tf_slot(pp);
 
-        ptf[TF_A0] = (uint64)procs[i].pid;
-        if (procs[pp].wait_uptr) {
-            uint64 save_root = la_pgd_root;
+            ptf[TF_A0] = (uint64)procs[i].pid;
+            if (procs[pp].wait_uptr) {
+                uint64 save_root = la_pgd_root;
 
-            la_pgd_root = procs[pp].root;
-            la_put_user(procs[pp].wait_uptr,
-                        (uint64)procs[i].status, 4);
-            la_pgd_root = save_root;
+                la_pgd_root = procs[pp].root;
+                la_put_user(procs[pp].wait_uptr,
+                            (uint64)procs[i].status, 4);
+                la_pgd_root = save_root;
+            }
+            procs[pp].wait_uptr = 0;
+            procs[pp].wait_pid = 0;
+            procs[pp].block_wait = 0;
+            procs[pp].state = P_READY;
+            procs[i].state = P_FREE;
         }
-        procs[pp].wait_uptr = 0;
-        procs[pp].wait_pid = 0;
-        procs[pp].block_wait = 0;
-        procs[pp].state = P_READY;
     }
     return 0;
+}
+
+static uint64 proc_rdtime(void)
+{
+    uint64 v;
+
+    __asm__ volatile("rdtime.d %0, $zero" : "=r"(v));
+    return v;
+}
+
+/* poll/ppoll/pselect6 的超时：返回 0 表示不设超时（永久阻塞）。
+ * 重启同一条被信号/调度打断的 syscall 时沿用原 deadline，避免每次
+ * 重试都重新计时永远不超时。 */
+void proc_clear_block_deadline(void)
+{
+    procs[current].block_deadline = 0;
+}
+
+uint64 proc_block_deadline(void)
+{
+    return procs[current].block_deadline;
+}
+
+void proc_set_block_deadline_ms(long ms)
+{
+    if (ms <= 0) {
+        procs[current].block_deadline = 0;
+        return;
+    }
+    procs[current].block_deadline = proc_rdtime() + (uint64)ms * 100000UL;
+}
+
+/* sigtimedwait 用：deadline 已经是绝对 rdtime tick */
+void proc_set_block_deadline_abs(uint64 dl)
+{
+    procs[current].block_deadline = dl;
+}
+
+/* 空闲/看门狗路径调用：唤醒超时的阻塞进程，以及有待处理信号的
+ * 阻塞进程。返回被唤醒的个数。 */
+int proc_wake_expired(uint64 now)
+{
+    int woke = 0;
+
+    for (int i = 0; i < MAX_PROCS; i++) {
+        uint64 p;
+        int wake = 0;
+
+        if (procs[i].state != P_BLOCKED)
+            continue;
+        if (procs[i].block_deadline && now >= procs[i].block_deadline) {
+            /* 不清 deadline：poll/pselect6 重入时靠它判断“已经超时，
+             * 应返回 0”。清掉会让 syscall 重新 arm 一个完整超时，
+             * 永远醒不来（iozone -t 4 的子进程 select 睡眠卡死）。 */
+            procs[i].state = P_READY;
+            woke++;
+            continue;
+        }
+        p = procs[i].pending & ~procs[i].sigmask;
+        for (int sig = 1; sig <= 64 && p; sig++, p >>= 1) {
+            if ((p & 1) &&
+                (procs[i].sighand[sig] > 1 || proc_sig_fatal(sig))) {
+                wake = 1;              /* 让进程重跑 syscall，入口投递 */
+                break;
+            }
+        }
+        if (wake) {
+            procs[i].state = P_READY;
+            woke++;
+        }
+    }
+    return woke;
 }
 
 void proc_schedule(void)
@@ -301,7 +395,15 @@ void proc_schedule(void)
             switch_to(t);
             return;
         }
-        __asm__ volatile("idle 0");
+        /*
+         * 不能直接 idle：trap 入口会把 CRMD.IE 清掉，内核里没有其它
+         * 代码再打开它，一旦所有进程都阻塞（lmbench 的 select 超时、
+         * 父子管道同步），时钟中断永远不会到来，idle 就永久卡死。
+         * 这里用 rdtime 轮询：检查 select 超时、ITIMER、全局看门狗。
+         */
+        proc_timer_tick(proc_rdtime());
+        proc_wake_expired(proc_rdtime());
+        la_watchdog_poll(proc_rdtime());
     }
 }
 
@@ -331,6 +433,11 @@ int proc_fork(volatile uint64 *tf, uint64 stack)
     procs[i].pending = 0;
     procs[i].it_deadline = 0;
     procs[i].it_interval = 0;
+    procs[i].block_deadline = 0;
+    procs[i].wait_uptr = 0;
+    procs[i].wait_pid = 0;
+    procs[i].block_wait = 0;
+    procs[i].block_sigwait = 0;
     for (int h = 0; h < 65; h++) {
         procs[i].sighand[h] = procs[current].sighand[h];
         procs[i].sigrest[h] = procs[current].sigrest[h];
@@ -567,7 +674,10 @@ int proc_exec(volatile uint64 *tf, uint64 path_uva, uint64 argv_uva,
                                    &phent, &brk_end, &at_base, &at_entry);
 
         /*
-         * 无 shebang 的文本脚本（官方 libctest 的 run-static.sh 等）：
+         * 文本脚本（官方 libctest 的 run-static.sh 等）：
+         *  - 没有 shebang；或
+         *  - shebang 是 sh/ash/bash/dash；或
+         *  - shebang 是 "#!/./busybox sh"（v0.2 镜像里的写法）。
          * busybox ash 收到 ENOEXEC 后会去 exec /bin/sh，而测试根下
          * 没有 /bin。内核直接改跑 <variant>/busybox，参数为
          * ["sh", 脚本, 原参数...]，等价于 `busybox sh 脚本`。
@@ -606,7 +716,11 @@ int proc_exec(volatile uint64 *tf, uint64 path_uva, uint64 argv_uva,
                             (q - b == 4 && b[0] == 'b' && b[1] == 'a' &&
                              b[2] == 's' && b[3] == 'h') ||
                             (q - b == 4 && b[0] == 'd' && b[1] == 'a' &&
-                             b[2] == 's' && b[3] == 'h'))
+                             b[2] == 's' && b[3] == 'h') ||
+                            /* 官方 libctest 脚本用 "#!/./busybox sh" */
+                            (q - b == 7 && b[0] == 'b' && b[1] == 'u' &&
+                             b[2] == 's' && b[3] == 'y' && b[4] == 'b' &&
+                             b[5] == 'o' && b[6] == 'x'))
                             run_sh = 1;
                     } else {
                         run_sh = 1;          /* 无 shebang 的文本脚本 */
@@ -754,28 +868,39 @@ static void proc_do_exit(volatile uint64 *tf, int raw)
     if (pp >= 0 && procs[pp].state == P_BLOCKED &&
         (procs[pp].wait_pid == 0 ||
          procs[pp].wait_pid == procs[current].pid)) {
-        volatile uint64 *ptf = tf_slot(pp);
-
-        ptf[TF_A0] = (uint64)procs[current].pid;
-        if (procs[pp].wait_uptr) {
+        if (procs[pp].block_sigwait) {
             /*
-             * 此时 la_pgd_root 还是退出子进程的地址空间。wait4 的
-             * status 必须写进父进程的栈，否则只有子进程那份 fork
-             * 拷贝被改到，父进程读到的仍是栈上的旧值，waitpid 判定
-             * 失败。临时切到父进程的页表根再写。
+             * 父进程阻塞在 rt_sigtimedwait：不能动 trapframe 的 A0
+             * （重跑 ecall 还需要原 set 指针），也不能把子进程直接
+             * 收掉（后面的 wait4 需要读退出状态）。保留 P_ZOMBIE，
+             * 唤醒父进程重试 sigtimedwait 看到僵尸返回 SIGCHLD。
              */
-            uint64 save_root = la_pgd_root;
+            procs[pp].block_sigwait = 0;
+            procs[pp].state = P_READY;
+        } else if (procs[pp].block_wait) {
+            volatile uint64 *ptf = tf_slot(pp);
 
-            la_pgd_root = procs[pp].root;
-            la_put_user(procs[pp].wait_uptr,
-                        (uint64)procs[current].status, 4);
-            la_pgd_root = save_root;
+            ptf[TF_A0] = (uint64)procs[current].pid;
+            if (procs[pp].wait_uptr) {
+                /*
+                 * 此时 la_pgd_root 还是退出子进程的地址空间。wait4 的
+                 * status 必须写进父进程的栈，否则只有子进程那份 fork
+                 * 拷贝被改到，父进程读到的仍是栈上的旧值，waitpid 判定
+                 * 失败。临时切到父进程的页表根再写。
+                 */
+                uint64 save_root = la_pgd_root;
+
+                la_pgd_root = procs[pp].root;
+                la_put_user(procs[pp].wait_uptr,
+                            (uint64)procs[current].status, 4);
+                la_pgd_root = save_root;
+            }
+            procs[pp].wait_uptr = 0;
+            procs[pp].wait_pid = 0;
+            procs[pp].block_wait = 0;
+            procs[pp].state = P_READY;
+            procs[current].state = P_FREE;
         }
-        procs[pp].wait_uptr = 0;
-        procs[pp].wait_pid = 0;
-        procs[pp].block_wait = 0;
-        procs[pp].state = P_READY;
-        procs[current].state = P_FREE;
     }
     /* SIGCHLD 只在父进程装了 handler 时才排队：常驻 SIGCHLD pending
      * 会打乱 busybox ash 的作业控制/等待逻辑（本地 busybox 组卡死）。 */

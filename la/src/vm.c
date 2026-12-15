@@ -476,6 +476,41 @@ uint64 la_vm_copy_root(uint64 src_root)
     return dst;
 }
 
+uint64 la_unmap_page(uint64 root, uint64 va)
+{
+    uint64 i2 = (va >> 30) & 0x1ff;
+    uint64 i1 = (va >> 21) & 0x1ff;
+    uint64 i0 = (va >> 12) & 0x1ff;
+    uint64 *t2 = (uint64 *)root;
+    uint64 *t1, *t0;
+    uint64 pte;
+
+    if (!(t2[i2] & PTE_V))
+        return 0;
+    t1 = (uint64 *)(t2[i2] & ~(PAGE_SIZE - 1));
+    if (!(t1[i1] & PTE_V))
+        return 0;
+    t0 = (uint64 *)(t1[i1] & ~(PAGE_SIZE - 1));
+    pte = t0[i0];
+    if (!(pte & PTE_V))
+        return 0;
+    t0[i0] = 0;
+    return pte & 0x0000fffffffff000ULL;
+}
+
+/* MAP_FIXED / munmap：解除 [va,va+len) 映射并归还物理页（shm 页除外） */
+void la_vm_unmap_range(uint64 va, uint64 len)
+{
+    uint64 v;
+
+    for (v = va & ~(PAGE_SIZE - 1); v < va + len; v += PAGE_SIZE) {
+        uint64 pa = la_unmap_page(la_pgd_root, v);
+
+        if (pa && !la_va_is_shared(v))
+            pmm_free_page(pa);
+    }
+}
+
 void la_put_user(uint64 uva, uint64 val, int len)
 {
     int i;
@@ -747,9 +782,14 @@ int la_load_elf_ext4(const char *path, uint64 *out_root, uint64 *out_entry,
         if (ext4_read(ino, exec_ehdr.phoff, exec_phdrs, n) != n)
             return -8;
     }
-    /* ET_DYN(3)：PIE 主程序给一个固定基址，避免映射页 0 */
+    /* ET_DYN(3)：PIE 主程序给一个固定高基址。不能放在 0x10000：
+     * 内核把 trapframe/页表/栈固定在 0x218000~0x240000，而用户程序
+     * 的 .bss 可能有好几 MB（iozone 的 BSS 就有 3.6MB），会覆盖到
+     * 0x200000+。TLB refill 发现用户页表里有 0x200000 的映射时会把
+     * 内核 EENTRY 页(0x201000)也填成用户物理页，下一次时钟中断取指
+     * 就变成执行用户数据，整机死循环。 */
     if (exec_ehdr.type == 3)
-        main_base = 0x10000UL;
+        main_base = 0x120000000UL;
     main_entry = main_base + exec_ehdr.entry;
 
     /* 找 PT_INTERP 并读出解释器路径（在覆盖 exec_* 之前做） */
