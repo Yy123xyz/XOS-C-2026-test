@@ -129,16 +129,20 @@ static void str_copy(char *dst, const char *src, int max)
 
 void fs_la_set_root(const char *path)
 {
+    char comp[16];
     int n = 0;
 
     while (*path == '/')
         path++;
-    while (*path && *path != '/' && n < (int)sizeof(la_test_root) - 1)
-        la_test_root[n++] = *path++;
-    la_test_root[n] = 0;
-    if (strcmp(la_test_root, "glibc") != 0 &&
-        strcmp(la_test_root, "musl") != 0)
-        la_test_root[0] = 0;
+    while (*path && *path != '/' && n < (int)sizeof(comp) - 1)
+        comp[n++] = *path++;
+    comp[n] = 0;
+    /* 只有显式进入 glibc//musl/ 根才切换；exec /bin/xxx（applet）
+     * 或 /tmp/xxx 不能把当前变体根清空，否则后面的 /bin/cat 等
+     * 回退会去 /busybox 找而失败。 */
+    if (strcmp(comp, "glibc") == 0 || strcmp(comp, "musl") == 0) {
+        str_copy(la_test_root, comp, sizeof(la_test_root));
+    }
 }
 
 const char *fs_la_root(void)
@@ -593,26 +597,108 @@ void fs_la_resolve(const char *in, char *out, int max)
     resolve_path(out, max, in);
 }
 
+/*
+ * 返回 path 是否为可执行 applet 路径（/bin/ls、/usr/bin/tr，以及
+ * 变体根下的 /glibc/bin/cat、/musl/usr/bin/awk）。*base 指向 applet
+ * 名。官方盘只读根里没有这些目录，实际由 <variant>/busybox 多调用
+ * 二进制提供；busybox which / shell PATH 搜索都会落到这里。
+ */
+static int parse_applet(const char *path, const char **base)
+{
+    const char *p = path;
+
+    if (!p || *p != '/')
+        return 0;
+    p++;
+    /* 可选变体根 glibc/ 或 musl/ */
+    if ((strncmp(p, "glibc/", 6) == 0) || (strncmp(p, "musl/", 5) == 0)) {
+        while (*p && *p != '/')
+            p++;
+        while (*p == '/')
+            p++;
+    }
+    if (strncmp(p, "bin/", 4) == 0)
+        p += 4;
+    else if (strncmp(p, "sbin/", 5) == 0)
+        p += 5;
+    else if (strncmp(p, "usr/bin/", 8) == 0)
+        p += 8;
+    else if (strncmp(p, "usr/sbin/", 9) == 0)
+        p += 9;
+    else
+        return 0;
+    if (!*p)
+        return 0;
+    for (const char *q = p; *q; q++)
+        if (*q == '/')
+            return 0;
+    if (base)
+        *base = p;
+    return 1;
+}
+
 static int is_bin_applet(const char *path)
 {
-    const char *rest = 0;
+    return parse_applet(path, 0);
+}
 
-    if (strncmp(path, "/bin/", 5) == 0)
-        rest = path + 5;
-    else if (strncmp(path, "/sbin/", 6) == 0)
-        rest = path + 6;
-    else if (strncmp(path, "/usr/bin/", 9) == 0)
-        rest = path + 9;
-    else if (strncmp(path, "/usr/sbin/", 10) == 0)
-        rest = path + 10;
-    if (!rest || !*rest)
-        return 0;
-    while (*rest) {
-        if (*rest == '/')
-            return 0;
-        rest++;
+int fs_la_is_applet(const char *path)
+{
+    return parse_applet(path, 0);
+}
+
+/*
+ * 找到 path 所属变体根对应的 busybox 磁盘路径（用于 exec/open
+ * applet）。优先用 path 自己的 glibc/musl 前缀，否则用当前根。
+ */
+int fs_la_busybox_for(const char *path, char *out, int max)
+{
+    char root[16];
+    const char *p = path;
+    int n = 0;
+    const char *rt;
+
+    if (p && *p == '/')
+        p++;
+    if (p && (strncmp(p, "glibc/", 6) == 0 || strncmp(p, "musl/", 5) == 0)) {
+        while (*p && *p != '/' && n < (int)sizeof(root) - 1)
+            root[n++] = *p++;
+    } else {
+        rt = fs_la_root();
+        while (rt[n] && n < (int)sizeof(root) - 1) {
+            root[n] = rt[n];
+            n++;
+        }
     }
-    return 1;
+    root[n] = 0;
+
+    if (root[0]) {
+        int k = 0;
+
+        for (int i = 0; root[i] && k < max - 1; i++)
+            out[k++] = root[i];
+        if (k < max - 1)
+            out[k++] = '/';
+        for (int i = 0; "busybox"[i] && k < max - 1; i++)
+            out[k++] = "busybox"[i];
+        out[k] = 0;
+        if (ext4_lookup(out, 0, 0, 0) == 0)
+            return 1;
+    }
+    {
+        static const char *cands[2] = { "/busybox", "/bin/busybox" };
+
+        for (int c = 0; c < 2; c++) {
+            int k = 0;
+
+            for (int i = 0; cands[c][i] && k < max - 1; i++)
+                out[k++] = cands[c][i];
+            out[k] = 0;
+            if (ext4_lookup(out, 0, 0, 0) == 0)
+                return 1;
+        }
+    }
+    return 0;
 }
 
 /* ---------- 内存 overlay ---------- */
@@ -1228,6 +1314,27 @@ long fs_la_openat(int dirfd, uint64 path_uva, int flags, int mode)
                 f[fd].flags = flags;
             }
             return fd;
+        }
+        if (fs_la_is_applet(path)) {
+            char bb[160];
+
+            if (fs_la_busybox_for(path, bb, (int)sizeof(bb)) &&
+                ext4_lookup(bb, &ino, &type, &size) == 0) {
+                fd = alloc_fd();
+                if (fd < 0)
+                    return -24;
+                {
+                    volatile struct la_fd *f = cur_fds();
+
+                    f[fd].kind = LA_FD_EXT4;
+                    f[fd].ino = ino;
+                    f[fd].off = 0;
+                    f[fd].size = size;
+                    f[fd].isdir = 0;
+                    f[fd].flags = flags;
+                }
+                return fd;
+            }
         }
         if (!(flags & 0x40))             /* O_CREAT */
             return -2;
@@ -2438,6 +2545,19 @@ long fs_la_dup2(int oldfd, int newfd)
     if (f[oldfd].kind == LA_FD_PIPE_W && pipes[f[oldfd].ino].used)
         pipes[f[oldfd].ino].writers++;
     return newfd;
+}
+
+long fs_la_fadvise(int fd, int advice)
+{
+    volatile struct la_fd *f = cur_fds();
+
+    if (fd < 0 || fd >= LA_MAX_FDS || !f[fd].used)
+        return -9;                     /* EBADF */
+    if (advice < 0 || advice > 5)
+        return -22;                    /* EINVAL */
+    if (f[fd].kind == LA_FD_PIPE_R || f[fd].kind == LA_FD_PIPE_W)
+        return -29;                    /* ESPIPE */
+    return 0;
 }
 
 long fs_la_fcntl(int fd, int cmd, int arg)

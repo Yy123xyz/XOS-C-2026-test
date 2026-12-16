@@ -113,6 +113,9 @@ int proc_sweep_orphans(void);
 void fs_la_set_root(const char *path);
 /* 返回当前变体根（"" 表示未设置）；exec 无 shebang 脚本时用它找 <root>/busybox */
 const char *fs_la_root(void);
+/* applet 路径（/bin/xxx 等）识别与 busybox 定位 */
+int fs_la_is_applet(const char *path);
+int fs_la_busybox_for(const char *path, char *out, int max);
 void fs_la_set_brk(uint64 v);
 void fs_la_after_fork(int parent, int child);
 void fs_la_on_exec(void);
@@ -138,6 +141,7 @@ long fs_la_pipe2(uint64 fds_uva, int flags);
 long fs_la_dup(int fd);
 long fs_la_dup2(int oldfd, int newfd);
 long fs_la_fcntl(int fd, int cmd, int arg);
+long fs_la_fadvise(int fd, int advice);
 /* 最小 socket 层（LTP accept/bind/getsockname 错误路径） */
 long fs_la_socket(int domain, int type, int proto);
 long fs_la_socket_bind(int fd, uint64 addr, int len);

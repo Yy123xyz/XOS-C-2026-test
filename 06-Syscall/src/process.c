@@ -1142,14 +1142,11 @@ int fork_process_ex(struct trapframe *parent_tf, int share_vm, int share_files,
 
     child = alloc_pcb();
     if (!child) {
-        printf("fork: no free pcb slot (parent pid=%d)\n", current_pid);
         return -1;
     }
 
     stack_addr = pm_alloc_pages(stack_size / PAGE_SIZE);
     if (!stack_addr) {
-        printf("fork: kernel stack alloc failed (parent pid=%d)\n",
-               current_pid);
         return -1;
     }
 
@@ -1163,13 +1160,11 @@ int fork_process_ex(struct trapframe *parent_tf, int share_vm, int share_files,
         /* 进程：先复制用户地址空间，失败时回滚 */
         child_root = vm_new_root();
         if (!child_root) {
-            printf("fork: no vm root (parent pid=%d)\n", current_pid);
             pm_free_pages(stack_addr, (int)(stack_size / PAGE_SIZE));
             return -1;
         }
         if (vm_copy_user(child_root, parent->vm_root,
                          parent->mmap_shared) != 0) {
-            printf("fork: vm copy failed (parent pid=%d)\n", current_pid);
             vm_destroy_root(child_root);
             pm_free_pages(stack_addr, (int)(stack_size / PAGE_SIZE));
             return -1;
@@ -1242,7 +1237,6 @@ int fork_process_ex(struct trapframe *parent_tf, int share_vm, int share_files,
     if (share_files && parent->fd_table) {
         fs_fd_table_share(child, parent);
     } else if (fs_copy_fds(child, parent) != 0) {
-        printf("fork: no fd table slot (parent pid=%d)\n", current_pid);
         if (child_root && !shared)
             vm_destroy_root(child_root);
         pm_free_pages(stack_addr, (int)(stack_size / PAGE_SIZE));

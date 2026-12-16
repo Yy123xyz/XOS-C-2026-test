@@ -12,7 +12,7 @@
  * 页表池：每个 4KB 页表页从这里分配，位图管理。
  * 1024 页 = 4MB，足够成百上千次 fork 复用。
  */
-#define PAGE_TABLE_POOL 1024
+#define PAGE_TABLE_POOL 4096
 #define PT_BITMAP_WORDS ((PAGE_TABLE_POOL + 63) / 64)
 
 /*
@@ -190,6 +190,23 @@ int vm_mprotect(uint64 va, uint64 len, int prot)
             (*pte & PTE_V))
             continue;   /* 指向下一级页表，不是叶子 */
 
+        if (*pte & PTE_COW) {
+            /*
+             * 共享的 COW 页不能直接把 W 放回 PTE，否则父子会同时写
+             * 同一物理页。PROT_WRITE 只是记下 PTE_COW_W，等真正写时
+             * 缺页再复制；去掉 PROT_WRITE 则同步清掉 COW_W。
+             */
+            flags = *pte & ~(PTE_R | PTE_W | PTE_X | PTE_COW_W);
+            if (prot & PROT_WRITE) {
+                flags |= PTE_R | PTE_COW_W;
+            } else if (prot & PROT_READ) {
+                flags |= PTE_R;
+            }
+            if (prot & PROT_EXEC)
+                flags |= PTE_X;
+            *pte = flags;
+            continue;
+        }
         flags = *pte & ~(PTE_R | PTE_W | PTE_X);
         if (prot & PROT_WRITE)
             flags |= PTE_R | PTE_W;   /* RISC-V：W=1 时 R 必须为 1 */
@@ -234,8 +251,7 @@ uint64 vm_alloc_user_pages(int npages)
 
     /* 没有空洞，从高水位往后扩展 */
     if ((uint64)npages > USER_POOL_PAGES - user_used_pages) {
-        printf("vm: user pool exhausted (used=%d/%d pages, want %d)\n",
-               (int)user_used_pages, (int)USER_POOL_PAGES, npages);
+        /* fork 压力用例会反复失败，不能刷屏把平台 1MB 日志截断 */
         return 0;
     }
     start = user_used_pages;
@@ -481,12 +497,13 @@ int vm_copy_user(uint64 *dst, uint64 *src, const uint64 *shared_bits)
 
                 if (le & PTE_U) {
                     uint64 va = ((uint64)i << 21) | ((uint64)j << 12);
-                    uint64 old_pa;
-                    uint64 new_pa;
+                    uint64 old_pa = pte_pa(le);
+                    uint64 nf;
 
                     /*
                      * SysV shm 区间：父子进程共享同一物理页
                      * （iozone -t 4 用共享内存传递子进程 pid）。
+                     * 这些页来自内核 pm_alloc_pages，不在用户页池里。
                      */
                     if (va >= SHM_VA_BASE && va < SHM_VA_BASE + SHM_VA_SIZE) {
                         dl0[j] = le;
@@ -506,19 +523,26 @@ int vm_copy_user(uint64 *dst, uint64 *src, const uint64 *shared_bits)
                         if (pg < MMAP_SLOT_PAGES &&
                             ((shared_bits[pg >> 6] >> (pg & 63)) & 1)) {
                             dl0[j] = le;
-                            user_page_ref_inc(pte_pa(le));
+                            user_page_ref_inc(old_pa);
                             continue;
                         }
                     }
 
-                    old_pa = pte_pa(le);
-                    new_pa = vm_alloc_user_page();
-
-                    if (!new_pa)
-                        return -1;
-                    memcpy((void *)(uintptr)new_pa,
-                           (void *)(uintptr)old_pa, PGSIZE);
-                    dl0[j] = pte_make(new_pa, le & PTE_FLAGS_MASK);
+                    /*
+                     * COW fork：不再急切复制整块地址空间（cgroup 的
+                     * fork 压力用例会瞬间 fork 上百个子进程，320MB
+                     * 页池 eager copy 必爆）。父子共享物理页并加引用
+                     * 计数；原来可写的页清 W、打 COW 标记，写时缺页
+                     * 再复制成私有页。只读页共享后直接把页面内容
+                     * 作为只读访问；mprotect 加写时再打 COW_W。
+                     */
+                    nf = le & ~(PTE_W | PTE_COW | PTE_COW_W);
+                    nf |= PTE_COW;
+                    if (le & (PTE_W | PTE_COW_W))
+                        nf |= PTE_COW_W;
+                    sl0[j] = nf;
+                    dl0[j] = nf;
+                    user_page_ref_inc(old_pa);
                 } else {
                     dl0[j] = le;
                 }
@@ -526,6 +550,7 @@ int vm_copy_user(uint64 *dst, uint64 *src, const uint64 *shared_bits)
             dl1[i] = pte_make((uint64)(uintptr)dl0, PTE_V);
         }
     }
+    sfence_vma();
     return 0;
 }
 
@@ -605,6 +630,35 @@ void vm_reset_user(void)
     sfence_vma();
 }
 
+int vm_cow_fault(uint64 *root, uint64 va)
+{
+    uint64 page = va & ~(uint64)(PGSIZE - 1);
+    uint64 *pte;
+    uint64 old_pa, new_pa, flags;
+
+    if (!root)
+        return -1;
+    pte = walk_in(root, page, 0);
+    if (!pte || !(*pte & PTE_V) || !(*pte & PTE_U))
+        return -1;
+    if (!(*pte & PTE_COW) || !(*pte & PTE_COW_W))
+        return -1;
+
+    old_pa = pte_pa(*pte);
+    new_pa = vm_alloc_user_page();
+    if (!new_pa)
+        return -1;
+    memcpy((void *)(uintptr)new_pa, (void *)(uintptr)old_pa, PGSIZE);
+
+    flags = (*pte & PTE_FLAGS_MASK) &
+            ~(PTE_W | PTE_COW | PTE_COW_W);
+    flags |= PTE_R | PTE_W | PTE_A | PTE_D;
+    *pte = pte_make(new_pa, flags);
+    vm_free_user_page(old_pa);
+    sfence_vma();
+    return 0;
+}
+
 int vm_user_page_mapped(uint64 *root, uint64 va)
 {
     uint64 *pte;
@@ -631,6 +685,15 @@ int vm_user_range_ok(uint64 *root, uint64 va, uint64 len, int write)
         if (!pte || !(*pte & PTE_V) || !(*pte & PTE_U))
             return 0;
         if (write) {
+            if (*pte & PTE_COW) {
+                if (!(*pte & PTE_COW_W))
+                    return 0;             /* 原本只读，写它应 SIGSEGV */
+                if (vm_cow_fault(root, page) != 0)
+                    return 0;
+                pte = walk_in(root, page, 0);
+                if (!pte)
+                    return 0;
+            }
             if (!(*pte & PTE_W))
                 return 0;
         } else if (!(*pte & (PTE_R | PTE_X))) {

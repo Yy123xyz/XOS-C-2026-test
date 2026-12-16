@@ -29,6 +29,7 @@ static uint64 wd_global_deadline;
 #define SYS_dup              23
 #define SYS_dup3             24
 #define SYS_fcntl            25
+#define SYS_fadvise64        223
 #define SYS_ioctl            29
 #define SYS_chdir            49
 #define SYS_pipe2            59
@@ -642,6 +643,9 @@ static void do_syscall(volatile uint64 *tf)
     case SYS_fcntl:
         ret = fs_la_fcntl((int)a0, (int)a1, (int)a2);
         break;
+    case SYS_fadvise64:
+        ret = fs_la_fadvise((int)a0, (int)a3);
+        break;
     case SYS_chdir:
         ret = fs_la_chdir(a0);
         break;
@@ -890,8 +894,12 @@ static void do_syscall(volatile uint64 *tf)
         int r = proc_wait(tf, (int)a0, a1, (int)a2);
 
         if (r == WAIT_BLOCK) {
-            tf[TF_A0] = 0;
-            tf[TF_ERA] += 4;
+            /*
+             * 不前进 ERA、不改 A0：被唤醒后用户态会重新执行这条
+             * ecall。若期间有 pending 信号，do_syscall 入口会先把
+             * 信号投递完（handler 返回后再重启 wait4）；若子进程
+             * 已退出，proc_wait 会看到 P_ZOMBIE 并正常返回 pid/status。
+             */
             proc_schedule();
             return;
         }

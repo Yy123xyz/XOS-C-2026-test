@@ -287,19 +287,16 @@ int proc_kill(volatile uint64 *tf, int pid, int sig)
     if (sig != 9 && procs[i].sighand[sig] > 1) {
         procs[i].pending |= 1UL << (sig - 1);
         if (procs[i].state == P_BLOCKED) {
-            if (procs[i].block_wait) {
-                /* SA_RESTART：Linux 会重启 wait4，保持阻塞只排队 */
-                if (procs[i].sigflags[sig] & 0x10000000UL)
-                    return 0;
-                {
-                    volatile uint64 *ptf = tf_slot(i);
-
-                    ptf[TF_A0] = (uint64)-4;   /* wait4 返回 EINTR */
-                    procs[i].wait_uptr = 0;
-                    procs[i].wait_pid = 0;
-                    procs[i].block_wait = 0;
-                }
-            }
+            /*
+             * 唤醒后调度器让进程回到用户态重新执行同一条 ecall；
+             * wait4/poll 等阻塞 syscall 不前进 ERA，重入 do_syscall
+             * 时先投递信号（maybe_deliver），handler 返回后 syscall
+             * 会自动重启，而不是带着未初始化的 status 提前返回。
+             */
+            procs[i].wait_uptr = 0;
+            procs[i].wait_pid = 0;
+            procs[i].block_wait = 0;
+            procs[i].block_sigwait = 0;
             procs[i].state = P_READY;
         }
         return 0;
@@ -332,22 +329,15 @@ int proc_kill(volatile uint64 *tf, int pid, int sig)
             procs[pp].block_sigwait = 0;
             procs[pp].state = P_READY;
         } else if (procs[pp].block_wait) {
-            volatile uint64 *ptf = tf_slot(pp);
-
-            ptf[TF_A0] = (uint64)procs[i].pid;
-            if (procs[pp].wait_uptr) {
-                uint64 save_root = la_pgd_root;
-
-                la_pgd_root = procs[pp].root;
-                la_put_user(procs[pp].wait_uptr,
-                            (uint64)procs[i].status, 4);
-                la_pgd_root = save_root;
-            }
+            /*
+             * 保留 P_ZOMBIE：父进程被唤醒后从同一条 wait4 ecall
+             * 重新进入，proc_wait 会看到僵尸并正常写入 status/返回
+             * pid。不要在信号路径里提前改 A0、写 status 或释放僵尸。
+             */
             procs[pp].wait_uptr = 0;
             procs[pp].wait_pid = 0;
             procs[pp].block_wait = 0;
             procs[pp].state = P_READY;
-            procs[i].state = P_FREE;
         }
     }
     return 0;
@@ -511,16 +501,6 @@ int proc_fork(volatile uint64 *tf, uint64 stack)
         ctf[TF_ERA] += 4;
     }
     tf[TF_A0] = (uint64)pid;
-    return 0;
-}
-
-static int strchr2(const char *p)
-{
-    while (*p) {
-        if (*p == '/')
-            return 1;
-        p++;
-    }
     return 0;
 }
 
@@ -777,29 +757,10 @@ int proc_exec(volatile uint64 *tf, uint64 path_uva, uint64 argv_uva,
                 if (run_sh) {
                     static char sargs[EXEC_MAX_ARGS][256];
                     char bb[160];
-                    const char *rt = fs_la_root();
-                    uint32 bi;
-                    uint8 bt;
-                    uint64 bs;
                     int have = 0, k, na = 0;
 
-                    if (rt[0]) {
-                        int n = 0;
-
-                        while (rt[n] && n < 140) {
-                            bb[n] = rt[n];
-                            n++;
-                        }
-                        kstr_copy(bb + n, "/busybox",
-                                  (int)sizeof(bb) - n);
-                        if (ext4_lookup(bb, &bi, &bt, &bs) == 0)
-                            have = 1;
-                    }
-                    if (!have) {
-                        kstr_copy(bb, "/bin/busybox", (int)sizeof(bb));
-                        if (ext4_lookup(bb, &bi, &bt, &bs) == 0)
-                            have = 1;
-                    }
+                    if (fs_la_busybox_for(rpath, bb, (int)sizeof(bb)))
+                        have = 1;
                     if (have) {
                         kstr_copy(sargs[0], "sh", 256);
                         kstr_copy(sargs[1], rpath, 256);
@@ -819,40 +780,18 @@ int proc_exec(volatile uint64 *tf, uint64 path_uva, uint64 argv_uva,
         }
 
         if (err != 0) {
-            /* /bin/<applet> 不存在时回退到 busybox（argv[0] 仍是 applet 名） */
-            const char *p = path + 1;
+            /*
+             * /bin/<applet>（以及变体根下的 /glibc/bin/cat、/usr/bin/tr）
+             * 在只读盘上没有真实文件：回退到 busybox 多调用二进制，
+             * argv[0] 保留 applet 名，busybox 会按 basename 分派。
+             */
+            char bb[160];
 
-            while (*p && *p != '/')
-                p++;
-            if (path[0] == '/' && *p == '/' && p[1] &&
-                strchr2(p + 1) == 0) {
-                char bb[160];
-                const char *rt = fs_la_root();
-                uint32 bi;
-                uint8 bt;
-                uint64 bs;
-                int have = 0;
-
-                if (rt[0]) {
-                    int n = 0;
-
-                    while (rt[n] && n < 140) {
-                        bb[n] = rt[n];
-                        n++;
-                    }
-                    kstr_copy(bb + n, "/busybox", (int)sizeof(bb) - n);
-                    if (ext4_lookup(bb, &bi, &bt, &bs) == 0)
-                        have = 1;
-                }
-                if (!have) {
-                    kstr_copy(bb, "/bin/busybox", (int)sizeof(bb));
-                    if (ext4_lookup(bb, &bi, &bt, &bs) == 0)
-                        have = 1;
-                }
-                if (have)
-                    err = la_load_elf_ext4(bb, &root, &entry, &phdr_va,
-                                           &phnum, &phent, &brk_end,
-                                           &at_base, &at_entry);
+            if (fs_la_is_applet(rpath) &&
+                fs_la_busybox_for(rpath, bb, (int)sizeof(bb))) {
+                err = la_load_elf_ext4(bb, &root, &entry, &phdr_va,
+                                       &phnum, &phent, &brk_end,
+                                       &at_base, &at_entry);
             }
             if (err != 0) {
                 /* 串口直接留一行，runner 的 stdout 丢了也能定位 */
@@ -925,28 +864,16 @@ static void proc_do_exit(volatile uint64 *tf, int raw)
             procs[pp].block_sigwait = 0;
             procs[pp].state = P_READY;
         } else if (procs[pp].block_wait) {
-            volatile uint64 *ptf = tf_slot(pp);
-
-            ptf[TF_A0] = (uint64)procs[current].pid;
-            if (procs[pp].wait_uptr) {
-                /*
-                 * 此时 la_pgd_root 还是退出子进程的地址空间。wait4 的
-                 * status 必须写进父进程的栈，否则只有子进程那份 fork
-                 * 拷贝被改到，父进程读到的仍是栈上的旧值，waitpid 判定
-                 * 失败。临时切到父进程的页表根再写。
-                 */
-                uint64 save_root = la_pgd_root;
-
-                la_pgd_root = procs[pp].root;
-                la_put_user(procs[pp].wait_uptr,
-                            (uint64)procs[current].status, 4);
-                la_pgd_root = save_root;
-            }
+            /*
+             * 与 proc_kill 相同：保留当前子进程为 P_ZOMBIE，只唤醒
+             * 父进程重跑 wait4；由 proc_wait 统一把 status 写入父进程
+             * 地址空间并回收僵尸。不能在退出者地址空间还激活时写
+             * 父进程内存，也不能改父进程的 trapframe。
+             */
             procs[pp].wait_uptr = 0;
             procs[pp].wait_pid = 0;
             procs[pp].block_wait = 0;
             procs[pp].state = P_READY;
-            procs[current].state = P_FREE;
         }
     }
     /* SIGCHLD 只在父进程装了 handler 时才排队：常驻 SIGCHLD pending

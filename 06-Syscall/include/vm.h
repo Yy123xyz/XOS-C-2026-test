@@ -12,6 +12,13 @@
 
 #define PTE_A (1UL << 6)
 #define PTE_D (1UL << 7)
+/*
+ * 软件使用的 RSW 位（RISC-V PTE bit 8/9，硬件忽略）：
+ * fork 后父子共享同一物理页，写时复制。PTE_COW 表示该页被共享，
+ * PTE_COW_W 表示它原本可写；缺页时只有后者才复制成私有可写页。
+ */
+#define PTE_COW   (1UL << 8)
+#define PTE_COW_W (1UL << 9)
 
 struct pcb_s;
 
@@ -92,6 +99,9 @@ int vm_user_page_mapped(uint64 *root, uint64 va);
  * S-mode 缺页把用例 TBROK；用它就能返回 EFAULT。
  */
 int vm_user_range_ok(uint64 *root, uint64 va, uint64 len, int write);
+
+/* 处理写时复制缺页：把 va 所在 COW 页复制成私有可写页；成功 0 */
+int vm_cow_fault(uint64 *root, uint64 va);
 
 /* 用户页池统计 */
 uint64 vm_user_pool_size(void);

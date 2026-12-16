@@ -392,6 +392,9 @@ int mm_page_fault(uint64 va, int write, int exec)
     if (!p || !p->vm_root)
         return -1;
     page = PGROUNDDOWN(va);
+    /* COW 页（fork 共享的私有页）在写缺页时复制成私有可写页 */
+    if (write && vm_cow_fault(p->vm_root, page) == 0)
+        return 0;
     idx = mmap_prot_index(page);
     if (idx < 0 || idx >= (int)MMAP_SLOT_PAGES)
         return -1;
@@ -426,13 +429,37 @@ int mm_touch_user(uint64 addr, uint64 len, int write)
 
     if (!p || !p->vm_root || len == 0)
         return 0;
+    if (addr + len < addr)      /* 溢出：由各 syscall 的校验返回 EFAULT */
+        return 0;
     start = PGROUNDDOWN(addr);
     end = PGROUNDUP(addr + len);
+    if (start >= USER_VA_LIMIT)
+        return 0;
+    if (end > USER_VA_LIMIT)
+        end = USER_VA_LIMIT;
+
+    /*
+     * 内核直接写用户缓冲区不能依赖 S-mode 缺页（trapentry 不支持
+     * 嵌套），先在这里把 fork 后的 COW 页拆成私有可写页。限制扫描
+     * 长度，避免 LTP 传入 (size_t)-1 这类参数时白扫几 GB。
+     */
+    if (write) {
+        uint64 cow_end = end;
+
+        if (cow_end - start > 64ULL * 1024 * 1024)
+            cow_end = start + 64ULL * 1024 * 1024;
+        for (uint64 va = start; va < cow_end; va += PGSIZE)
+            vm_cow_fault(p->vm_root, va);
+    }
+
+    /* 按需分页的 MAP_STACK 只存在于匿名 mmap 区间 */
     for (uint64 va = start; va < end; va += PGSIZE) {
         int idx = mmap_prot_index(va);
         int prot;
 
-        if (idx < 0 || idx >= (int)MMAP_SLOT_PAGES)
+        if (idx < 0)
+            break;
+        if (idx >= (int)MMAP_SLOT_PAGES)
             break;
         if (!mbit_test(p->mmap_bits, idx))
             continue;

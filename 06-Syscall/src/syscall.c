@@ -1913,12 +1913,37 @@ static uint32 sys_setfsgid(uint32 gid)
     return old;
 }
 
+static void touch_iovec(uint64 iov_uva, int cnt, int write_buf)
+{
+    struct iovec_k *iov = (struct iovec_k *)(uintptr)iov_uva;
+
+    if (!iov_uva || cnt <= 0 || cnt > 64)
+        return;
+    /* 读 iov 数组本身（只读），再逐个 touch 数据缓冲区 */
+    if (!user_ptr_ok(iov_uva))
+        return;
+    for (int i = 0; i < cnt; i++) {
+        if (!user_ptr_ok((uint64)(uintptr)&iov[i]))
+            break;
+        if (iov[i].iov_len && iov[i].iov_base)
+            mm_touch_user(iov[i].iov_base, iov[i].iov_len, write_buf);
+    }
+}
+
 static void touch_user_args(int64 id, uint64 a0, uint64 a1,
                             uint64 a2, uint64 a3, uint64 a4)
 {
     switch (id) {
     case SYSCALL_read:            mm_touch_user(a1, a2, 1); break;
     case SYSCALL_write:           mm_touch_user(a1, a2, 0); break;
+    case SYSCALL_pread64:         mm_touch_user(a1, a2, 1); break;
+    case SYSCALL_pwrite64:        mm_touch_user(a1, a2, 0); break;
+    case SYSCALL_readv:           touch_iovec(a1, (int)a2, 1); break;
+    case SYSCALL_writev:          touch_iovec(a1, (int)a2, 0); break;
+    case SYSCALL_syslog:          mm_touch_user(a1, a2, 1); break;
+    case SYSCALL_getrlimit:       mm_touch_user(a1, 16, 1); break;
+    case SYSCALL_setrlimit:       mm_touch_user(a1, 16, 0); break;
+    case SYSCALL_sendfile:        mm_touch_user(a2, 8, 1); break;
     case SYSCALL_getdents64:      mm_touch_user(a1, a2, 1); break;
     case SYSCALL_getcwd:          mm_touch_user(a0, a1, 1); break;
     case SYSCALL_newfstatat:      mm_touch_user(a2, 256, 1); break;
