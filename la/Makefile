@@ -38,8 +38,10 @@ CFLAGS  = -march=loongarch64 -mabi=lp64d -mcmodel=normal
 CFLAGS += -Wall -Werror -O -fno-omit-frame-pointer -ggdb
 CFLAGS += -ffreestanding -fno-builtin -fno-pic -nostdlib
 CFLAGS += -Iinclude -Wno-unused-variable
+CFLAGS += -MMD -MP
 
 all: $(BUILDDIR)/kernel.elf $(USER_ELFS)
+-include $(OBJS:.o=.d)
 
 $(BUILDDIR)/%.o: %.c
 	@mkdir -p $(@D)

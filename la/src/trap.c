@@ -12,6 +12,7 @@ static unsigned long long ticks;
 static uint64 wd_group_deadline;
 static uint64 wd_global_deadline;
 #define SYS_xos_watchdog     1023
+#define SYS_xos_sweep        1024
 
 #define SYS_poll             7
 #define SYS_pselect6         72
@@ -234,19 +235,42 @@ static long do_sigtimedwait(uint64 uset, uint64 uts)
  * 在 LoongArch 上走 __NR_nanosleep(101)；之前返回 ENOSYS 会让
  * test_sleep 的 assert(ret == 0) 直接失败。
  */
+/*
+ * nanosleep/clock_nanosleep：真正阻塞到 deadline，而不是在内核里
+ * 关中断忙等。以前 sleep(1000) 这类调例会独占单核 1000s（期间
+ * 时钟中断不进来，runner 的 5s 看门狗也失效），整个 LA 组卡死。
+ */
+#define SLEEP_BLOCK 0x7ffd
+static uint64 sleep_dl[LA_MAX_PROCS];
+static int sleep_pid[LA_MAX_PROCS];
+
 static long do_nanosleep(uint64 req_uva)
 {
-    uint64 sec = la_get_user(req_uva, 8);
-    uint64 nsec = la_get_user(req_uva + 8, 8);
-    uint64 start, need;
+    uint64 sec = 0, nsec = 0;
+    uint64 need;
+    int ci = proc_index();
+    int pid = proc_getpid();
 
+    if (req_uva) {
+        sec = la_get_user(req_uva, 8);
+        nsec = la_get_user(req_uva + 8, 8);
+    }
     if (sec > 3600)
         sec = 3600;
     need = sec * 100000000UL + nsec / 10;   /* 100MHz，1 tick = 10ns */
-    start = rdtime();
-    while (rdtime() - start < need)
-        ;
-    return 0;
+    if (sleep_pid[ci] != pid) {
+        sleep_pid[ci] = pid;
+        sleep_dl[ci] = 0;
+    }
+    if (sleep_dl[ci] == 0)
+        sleep_dl[ci] = rdtime() + need;
+    if (rdtime() >= sleep_dl[ci]) {
+        sleep_dl[ci] = 0;
+        proc_clear_block_deadline();
+        return 0;
+    }
+    proc_set_block_deadline_abs(sleep_dl[ci]);
+    return SLEEP_BLOCK;
 }
 
 /* statfs(2)：给 busybox df 一个 ext4 形状的答案 */
@@ -871,12 +895,28 @@ static void do_syscall(volatile uint64 *tf)
         ret = r;
         break;
     }
-    case SYS_nanosleep:
-        ret = do_nanosleep(a0);
+    case SYS_nanosleep: {
+        long r = do_nanosleep(a0);
+
+        if (r == SLEEP_BLOCK) {
+            proc_block_current();
+            proc_schedule();
+            return;
+        }
+        ret = r;
         break;
-    case SYS_clock_nanosleep:
-        ret = do_nanosleep(a2);
+    }
+    case SYS_clock_nanosleep: {
+        long r = do_nanosleep(a2);
+
+        if (r == SLEEP_BLOCK) {
+            proc_block_current();
+            proc_schedule();
+            return;
+        }
+        ret = r;
         break;
+    }
     case SYS_sched_yield:
         ret = 0;
         break;
@@ -956,6 +996,11 @@ static void do_syscall(volatile uint64 *tf)
         ret = 0;
         break;
     }
+    case SYS_xos_sweep:
+        proc_sweep_orphans();
+        fs_la_gc();
+        ret = 0;
+        break;
     case SYS_prlimit64: {
         /* prlimit64(pid, resource, new_limit, old_limit) */
         uint64 cur = 1024, max = 1024;
@@ -1169,7 +1214,7 @@ static void do_syscall(volatile uint64 *tf)
         else if (a4 && !la_user_ok(a4))
             ret = -14;
         else
-            ret = fs_la_socket_io((int)a0, a1, a2, (int)a3, 1);
+            ret = fs_la_socket_io((int)a0, a1, a2, (int)a3, 1, a4, a5);
         break;
     case 207:                           /* recvfrom */
         if (a1 && a2 && !la_user_ok(a1))
@@ -1177,7 +1222,7 @@ static void do_syscall(volatile uint64 *tf)
         else if (a4 && !la_user_ok(a4))
             ret = -14;
         else
-            ret = fs_la_socket_io((int)a0, a1, a2, (int)a3, 0);
+            ret = fs_la_socket_io((int)a0, a1, a2, (int)a3, 0, a4, a5);
         break;
     case 208:                           /* setsockopt */
         ret = fs_la_socket_opt((int)a0, (int)a1, (int)a2, a3, a4, 0);

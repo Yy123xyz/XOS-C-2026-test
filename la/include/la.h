@@ -62,19 +62,26 @@ typedef int int32;
 #define PAGE_SIZE  4096UL
 
 /*
- * 固定物理地址布局（全部在 1MB..2MB 的空闲 RAM 里，内核从 0x200000 开始）：
+ * 固定物理地址布局（内核 ELF 在 0x200000，PMM 从 0x800000 开始）：
  * 老版 LoongArch 工具链在自定义链接脚本下对全局符号的 GOT/PCREL
  * 重定位计算有 bug（取到的地址会偏），所以和汇编共享的数据结构
  * 一律用固定地址，不经过符号解析。
+ *
+ * 0x600000-0x640000 放运行时固定区：
+ *   trapframe 数组 128 槽（0x600000-0x610000，每槽 0x200 字节）
+ *   TLB refill 上下文 0x610000
+ *   页表根指针 0x611000
+ *   trap 栈 0x61a000 向下、refill 栈 0x620000 向下、boot 栈 0x640000 向下
+ * lat_ctx -s 96 需要 96+ 进程槽（与 RV MAX_PROCESSES=128 对齐）。
  */
-#define TRAP_CTX_ADDR      0x218000UL
-#define REFILL_CTX_ADDR    0x21c000UL
-#define TRAP_STACK_TOP     0x228000UL
-#define REFILL_STACK_TOP   0x22c000UL
-#define PGD_ROOT_ADDR      0x220000UL
-#define USERBIN_ADDR       0x300000UL
+#define TRAP_CTX_ADDR      0x600000UL
+#define REFILL_CTX_ADDR    0x610000UL
+#define PGD_ROOT_ADDR      0x611000UL
+#define TRAP_STACK_TOP     0x61a000UL
+#define REFILL_STACK_TOP   0x620000UL
+#define BOOT_STACK_TOP     0x640000UL
+#define USERBIN_ADDR       0x680000UL
 #define USERBIN_MAX        0x10000UL
-#define BOOT_STACK_TOP     0x240000UL
 #define USER_STACK_TOP     0x30000000UL
 #define LA_SIGTRAMP_ADDR   0x30000000UL   /* 内核 sigreturn 跳板页 */
 
@@ -94,11 +101,14 @@ typedef int int32;
 #define TF_BYTES   288
 
 /* fs_la.c */
-#define LA_MAX_PROCS 16
-/* basic 的 dup2 用例固定用 fd 100，fd 表至少要覆盖到 100 */
-#define LA_MAX_FDS   128
+#define LA_MAX_PROCS 128
+/* basic 的 dup2 用例固定用 fd 100；lmbench lat_ctx -s 96 的父进程
+ * 需要 > 192 个管道 fd，所以至少 256。 */
+#define LA_MAX_FDS   256
 int proc_index(void);
 void fs_la_init(void);
+void fs_la_gc(void);
+int proc_sweep_orphans(void);
 /* 当前测例变体根（"glibc"/"musl"）：动态链接器打开 /lib/... 时映射到 <root>/lib/... */
 void fs_la_set_root(const char *path);
 /* 返回当前变体根（"" 表示未设置）；exec 无 shebang 脚本时用它找 <root>/busybox */
@@ -137,7 +147,8 @@ long fs_la_socket_connect(int fd, uint64 addr, int len);
 long fs_la_socket_getname(int fd, uint64 addr, uint64 alen, int peer);
 long fs_la_socket_opt(int fd, int level, int optname, uint64 val, uint64 len,
                       int get);
-long fs_la_socket_io(int fd, uint64 buf, uint64 len, int flags, int is_send);
+long fs_la_socket_io(int fd, uint64 buf, uint64 len, int flags, int is_send,
+                     uint64 addr, uint64 addrlen);
 long fs_la_chdir(uint64 path_uva);
 long fs_la_getcwd(uint64 buf_uva, uint64 len);
 long fs_la_mkdirat(int dirfd, uint64 path_uva, int mode);
@@ -220,7 +231,7 @@ static inline void uart_puthex(uint64 v)
 uint64 pmm_alloc_page(void);
 void pmm_free_page(uint64 p);
 void pmm_print_stats(void);
-void la_free_user_root(uint64 root);
+void la_free_user_root(uint64 root, int owner);
 
 /* vm.c */
 void la_copy_user(void *dst, uint64 uva, uint64 len);
@@ -245,6 +256,8 @@ int la_load_elf_image(const void *img, uint64 size, uint64 *out_root,
 uint64 la_vm_copy_root(uint64 src_root);
 /* SysV 共享内存：fork 时该 VA 区间要共享物理页（iozone -t 4 需要） */
 void la_vm_mark_shared(uint64 va, uint64 len);
+void la_vm_clear_shared(void);
+void la_vm_inherit_shared(int parent, int child);
 /* PROT_NONE 映射区间：syscall 参数校验时按 EFAULT 处理 */
 void la_vm_mark_prot_none(uint64 va, uint64 len);
 void la_vm_clear_prot_none(void);

@@ -220,9 +220,28 @@ uint64 la_pte_lookup(uint64 root, uint64 va)
  * 和页表页本身。内核映射（UART，PLV=0）跳过。
  * 调用时 CPU 处于 DA=1/PG=0，所有页表都是物理地址，直接访问安全。
  */
-static int la_va_is_shared(uint64 va);
+/*
+ * 每个进程自己的“共享映射 VA 区间”。之前用一张全局表记录，任何进程
+ * 曾经 MAP_SHARED 过的 VA 之后对所有进程永久生效：后面所有进程同
+ * VA 的 fork 都会错误地共享页，而且 la_free_user_root 永远跳过该
+ * VA 的页导致泄漏。改为 per-proc，fork 继承、exec 清空。
+ */
+#define LA_PROC_SHM_RANGES 32
+static uint64 shm_va_start[LA_MAX_PROCS][LA_PROC_SHM_RANGES];
+static uint64 shm_va_end[LA_MAX_PROCS][LA_PROC_SHM_RANGES];
+static int shm_range_count[LA_MAX_PROCS];
 
-void la_free_user_root(uint64 root)
+static int la_va_is_shared_proc(int pi, uint64 va)
+{
+    if (pi < 0 || pi >= LA_MAX_PROCS)
+        return 0;
+    for (int i = 0; i < shm_range_count[pi]; i++)
+        if (va >= shm_va_start[pi][i] && va < shm_va_end[pi][i])
+            return 1;
+    return 0;
+}
+
+void la_free_user_root(uint64 root, int owner)
 {
     uint64 *t2;
     int i, j, k;
@@ -256,9 +275,10 @@ void la_free_user_root(uint64 root)
                  * 否则另一个进程还在用的共享页会被 PMM 重新分配。
                  */
                 if ((pte & PTE_V) && (((pte >> 2) & 3) == 3) &&
-                    !la_va_is_shared(((uint64)i << 30) |
-                                     ((uint64)j << 21) |
-                                     ((uint64)k << 12)))
+                    !la_va_is_shared_proc(owner,
+                                          ((uint64)i << 30) |
+                                          ((uint64)j << 21) |
+                                          ((uint64)k << 12)))
                     pmm_free_page(pte & 0x0000fffffffff000ULL);
             }
             pmm_free_page(t0pa);
@@ -382,30 +402,42 @@ void la_map_kernel_bits(uint64 root)
     la_map_page(root, 0x1fe00000, 0x1fe00000, 0, 0);
 }
 
-/* SysV 共享内存区间：fork 时这些页必须保持共享物理页，不能深拷贝 */
-#define LA_SHM_RANGES 512
-static uint64 shm_va_start[LA_SHM_RANGES];
-static uint64 shm_va_end[LA_SHM_RANGES];
-static int shm_range_count;
-
+/* SysV 共享内存 / MAP_SHARED 区间：fork 时这些页保持共享物理页 */
 void la_vm_mark_shared(uint64 va, uint64 len)
 {
-    for (int i = 0; i < shm_range_count; i++)
-        if (shm_va_start[i] == va && shm_va_end[i] == va + len)
+    int pi = proc_index();
+
+    if (pi < 0 || pi >= LA_MAX_PROCS)
+        return;
+    for (int i = 0; i < shm_range_count[pi]; i++)
+        if (shm_va_start[pi][i] == va && shm_va_end[pi][i] == va + len)
             return;
-    if (shm_range_count < LA_SHM_RANGES) {
-        shm_va_start[shm_range_count] = va;
-        shm_va_end[shm_range_count] = va + len;
-        shm_range_count++;
+    if (shm_range_count[pi] < LA_PROC_SHM_RANGES) {
+        int n = shm_range_count[pi]++;
+
+        shm_va_start[pi][n] = va;
+        shm_va_end[pi][n] = va + len;
     }
 }
 
-static int la_va_is_shared(uint64 va)
+void la_vm_clear_shared(void)
 {
-    for (int i = 0; i < shm_range_count; i++)
-        if (va >= shm_va_start[i] && va < shm_va_end[i])
-            return 1;
-    return 0;
+    int pi = proc_index();
+
+    if (pi >= 0 && pi < LA_MAX_PROCS)
+        shm_range_count[pi] = 0;
+}
+
+void la_vm_inherit_shared(int parent, int child)
+{
+    if (parent < 0 || parent >= LA_MAX_PROCS ||
+        child < 0 || child >= LA_MAX_PROCS)
+        return;
+    shm_range_count[child] = shm_range_count[parent];
+    for (int i = 0; i < shm_range_count[parent]; i++) {
+        shm_va_start[child][i] = shm_va_start[parent][i];
+        shm_va_end[child][i] = shm_va_end[parent][i];
+    }
 }
 
 uint64 la_vm_copy_root(uint64 src_root)
@@ -448,10 +480,11 @@ uint64 la_vm_copy_root(uint64 src_root)
                         pte = s0[k];
                         if (((pte >> 2) & 3) != 3)
                             continue;   /* 内核映射不复制 */
-                        /* SysV shm 区间：父子共享同一物理页 */
-                        if (la_va_is_shared(((uint64)i << 30) |
-                                            ((uint64)j << 21) |
-                                            ((uint64)k << 12))) {
+                        /* 父进程标记的共享映射区间：父子共享同一物理页 */
+                        if (la_va_is_shared_proc(proc_index(),
+                                                 ((uint64)i << 30) |
+                                                 ((uint64)j << 21) |
+                                                 ((uint64)k << 12))) {
                             d0[k] = pte;
                             continue;
                         }
@@ -506,7 +539,7 @@ void la_vm_unmap_range(uint64 va, uint64 len)
     for (v = va & ~(PAGE_SIZE - 1); v < va + len; v += PAGE_SIZE) {
         uint64 pa = la_unmap_page(la_pgd_root, v);
 
-        if (pa && !la_va_is_shared(v))
+        if (pa && !la_va_is_shared_proc(proc_index(), v))
             pmm_free_page(pa);
     }
 }

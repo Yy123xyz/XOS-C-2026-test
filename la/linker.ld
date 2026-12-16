@@ -15,10 +15,10 @@ SECTIONS
     . = 0x203000;
     .text : { *(.text .text.*) }
 
-    /* 0x218000-0x240000 是内核运行时固定区域（汇编/C 通过常量地址
-     * 访问）：trapframe 数组、TLB refill 上下文、页表根、trap/refill
-     * 栈。可加载段绝不能落进来。代码段必须在此之前结束。 */
-    ASSERT(. <= 0x218000, "kernel .text overlaps fixed trap area 0x218000")
+    /* 运行时固定区已移到 0x600000-0x640000（见 la.h）：trapframe
+     * 数组 128 槽、TLB refill 上下文、页表根指针、trap/refill/boot
+     * 栈。代码段必须在 .rodata 的 0x240000 之前结束。 */
+    ASSERT(. <= 0x240000, "kernel .text overlaps .rodata at 0x240000")
 
     /*
      * .rodata/.data/.got 放到 0x240000 之后（与 .bss 一起）。之前它们
@@ -39,10 +39,11 @@ SECTIONS
     __bss_end = .;
     kernel_end = .;
 
-    ASSERT(kernel_end <= 0x300000, "kernel BSS overlaps userbin at 0x300000")
+    ASSERT(kernel_end <= 0x600000, "kernel BSS overlaps fixed area at 0x600000")
 
-    /* 内嵌用户 ELF：固定 3MB，避开 QEMU 的 boot_info(0-1MB) 和 FDT(1-2MB) */
-    . = 0x300000;
+    /* 内嵌用户 ELF：固定 0x680000（固定区 0x600000-0x640000 之后，
+     * PMM 从 0x800000 开始），避开内核段和运行时固定区。 */
+    . = 0x680000;
     .userbin : { *(.userbin) }
     ASSERT(SIZEOF(.userbin) <= 0x10000, "embedded runner exceeds USERBIN_MAX")
 }

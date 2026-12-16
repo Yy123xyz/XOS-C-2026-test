@@ -7,17 +7,17 @@
     .section .text.start, "ax", @progbits
     .globl _start
 _start:
-    li.d $sp, 0x240000
+    li.d $sp, 0x640000
 
     /* QEMU 直接把 ELF 装进清零的 RAM，.bss 不需要再清 */
     /* $tp = trap_ctx；SAVE2/SAVE3 预置为内核指针，供入口交换 */
-    li.d $tp, 0x218000
-    li.d $t0, 0x218000
+    li.d $tp, 0x600000
+    li.d $t0, 0x600000
     li.d $t1, -1
     csrxchg $t0, $t1, 0x32
-    li.d $t0, 0x218000       /* csrxchg 会把 t0 换成旧值，必须重装 */
+    li.d $t0, 0x600000       /* csrxchg 会把 t0 换成旧值，必须重装 */
     csrxchg $t0, $t1, 0x31
-    li.d $t0, 0x21c000
+    li.d $t0, 0x610000
     csrxchg $t0, $t1, 0x33
 
     /* STLB 页大小 = 4K：tlbfill 走 2048 项的组相联 STLB，

@@ -9,8 +9,10 @@
  * busybox 组要 fork/exec 55 次，每次加载 ~3MB 的静态 busybox；旧 PMM
  * 只有 0x400000-0x0f000000（236MB）且没有释放，跑到第 31 个命令就
  * "out of memory"。用完低区后切到高区，总量约 1GB。
+ * 0x600000-0x640000 是内核固定区、0x680000 是内嵌 runner，PMM 从
+ * 0x800000 开始，避免覆盖这些区域。
  */
-#define LOW_PMM_START   0x400000UL
+#define LOW_PMM_START   0x800000UL
 #define LOW_PMM_END     0x0f000000UL
 #define HIGH_PMM_START  0x80000000UL
 #define HIGH_PMM_END    0xb0000000UL

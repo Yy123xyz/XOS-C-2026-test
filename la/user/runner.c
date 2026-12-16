@@ -98,6 +98,12 @@ static long sys_watchdog(long seconds, long global)
     return sc5(1023, seconds, global, 0, 0);
 }
 
+/* 内核侧清理：杀光 runner 之外的残留进程并回收测试留下的 memfs 文件 */
+static long sys_sweep(void)
+{
+    return sc5(1024, 0, 0, 0, 0);
+}
+
 static void sys_exit(int code)
 {
     sc5(93, code, 0, 0, 0);
@@ -214,6 +220,7 @@ static void run_variant(const char *root, const char *suffix)
     puts("#### OS COMP TEST GROUP END basic");
     puts(suffix);
     puts(" ####\n");
+    sys_sweep();
 }
 
 static const char *lua_tests[] = {
@@ -268,6 +275,7 @@ static void run_lua(const char *root, const char *suffix)
     puts("#### OS COMP TEST GROUP END lua");
     puts(suffix);
     puts(" ####\n");
+    sys_sweep();
 }
 
 /*
@@ -302,6 +310,7 @@ static void run_busybox(const char *root, const char *suffix)
     }
     if (pid > 0)
         sys_wait4(pid, &st, 0);
+    sys_sweep();
 }
 
 static long now_sec(void);
@@ -381,6 +390,7 @@ static void run_group_script(const char *root, const char *name, long budget_sec
         }
         while (sys_wait4(-1, &st, 1) > 0)
             ;
+        sys_sweep();
     }
 
     puts("[grp] leave ");
@@ -492,6 +502,7 @@ static void ltp_run_one(const char *root, const char *name)
      */
     while (sys_wait4(-1, &st, 1) > 0)
         ;
+    sys_sweep();
 }
 
 static int name_cmp(const char *a, const char *b)
@@ -627,22 +638,21 @@ void _start(void)
      *      只损失本组，前面已经输出的组标记都保留）
      * cyclictest 不跑：依赖 pthread(CLONE_VM)，LA 暂不支持线程。
      */
-    run_group_script("/musl", "libctest_testcode.sh", 1200);
-    run_ltp_dir("/glibc", 1200);
-    run_ltp_dir("/musl", 1200);
+    run_group_script("/musl", "libctest_testcode.sh", 600);
     run_group_script("/glibc", "libcbench_testcode.sh", 240);
     run_group_script("/musl", "libcbench_testcode.sh", 240);
     run_group_script("/glibc", "iozone_testcode.sh", 600);
     run_group_script("/musl", "iozone_testcode.sh", 600);
+    run_group_script("/glibc", "lmbench_testcode.sh", 300);
+    run_group_script("/musl", "lmbench_testcode.sh", 300);
 
     /*
-     * lmbench 放在最后：benchmp 依赖 setitimer+SIGALRM，信号投递
-     * 已实现；万一某条 benchmark 卡死，runner 自己的组超时会杀掉
-     * 子进程树（内核看门狗晚 30s 兜底），前面所有组结果不受影响。
-     * cyclictest 仍不跑：它依赖 pthread(CLONE_VM)。
+     * LTP 放最后：它用例多、卡死/内存压力最大，万一出问题也只
+     * 牺牲 LTP 后面没跑到的部分，前面的性能组已经拿分。每个用例
+     * 5s 超时，结束后 sys_sweep() 回收孤儿和 memfs 文件。
      */
-    run_group_script("/glibc", "lmbench_testcode.sh", 600);
-    run_group_script("/musl", "lmbench_testcode.sh", 600);
+    run_ltp_dir("/glibc", 1200);
+    run_ltp_dir("/musl", 1200);
 
     puts("LA RUNNER DONE\n");
     sys_exit(0);

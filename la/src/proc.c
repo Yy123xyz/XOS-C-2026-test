@@ -2,8 +2,8 @@
 #include "ext4.h"
 #include "string.h"
 
-#define MAX_PROCS 16
-#define TF_BASE   0x218000UL      /* 进程 0 的 trapframe；后续每 0x200 一个 */
+#define MAX_PROCS LA_MAX_PROCS
+#define TF_BASE   TRAP_CTX_ADDR   /* 进程 0 的 trapframe；后续每 0x200 一个 */
 #define TF_STRIDE 0x200UL
 
 enum { P_FREE, P_READY, P_RUNNING, P_BLOCKED, P_ZOMBIE };
@@ -167,6 +167,52 @@ void proc_yield_ready(void)
     proc_schedule();
 }
 
+static void kill_descendants(int pid);
+
+/*
+ * 测试用例被跑完后，把 runner（pid 1）之外的所有残留进程清掉并
+ * 归还地址空间；否则用例留下的孤儿/daemon 会永久占着 PCB 槽和
+ * 用户页，LTP 跑到后段就会 OOM。
+ */
+int proc_sweep_orphans(void)
+{
+    int count = 0;
+
+    for (int guard = 0; guard < MAX_PROCS * 2; guard++) {
+        int found = -1;
+
+        for (int i = 1; i < MAX_PROCS; i++) {
+            if (i == current || procs[i].state == P_FREE ||
+                procs[i].pid <= 1)
+                continue;
+            found = i;
+            break;
+        }
+        if (found < 0)
+            break;
+        {
+            int pid = procs[found].pid;
+
+            kill_descendants(pid);
+            if (procs[found].state != P_FREE) {
+                fs_la_kill_proc(found);
+                if (procs[found].root) {
+                    uint64 r = procs[found].root;
+
+                    procs[found].root = 0;
+                    la_free_user_root(r, found);
+                }
+                procs[found].state = P_FREE;
+                procs[found].pid = 0;
+                procs[found].parent = 0;
+                procs[found].pending = 0;
+            }
+        }
+        count++;
+    }
+    return count;
+}
+
 int proc_has_zombie_child(void)
 {
     int i;
@@ -197,7 +243,7 @@ static void kill_descendants(int pid)
                 uint64 r = procs[k].root;
 
                 procs[k].root = 0;
-                la_free_user_root(r);
+                la_free_user_root(r, k);
             }
             procs[k].state = P_FREE;
             procs[k].pid = 0;
@@ -272,7 +318,7 @@ int proc_kill(volatile uint64 *tf, int pid, int sig)
         uint64 r = procs[i].root;
 
         procs[i].root = 0;
-        la_free_user_root(r);
+        la_free_user_root(r, i);
     }
     procs[i].state = P_ZOMBIE;
     core = (sig == 4 || sig == 6 || sig == 7 || sig == 8 || sig == 11);
@@ -445,6 +491,7 @@ int proc_fork(volatile uint64 *tf, uint64 stack)
         procs[i].sigamask[h] = procs[current].sigamask[h];
     }
     fs_la_after_fork(current, i);
+    la_vm_inherit_shared(current, i);
     {
         volatile uint64 *ctf = tf_slot(i);
         int k;
@@ -836,7 +883,7 @@ int proc_exec(volatile uint64 *tf, uint64 path_uva, uint64 argv_uva,
         la_tlb_prefill_kernel();
 
         if (old_root && old_root != root)
-            la_free_user_root(old_root);
+            la_free_user_root(old_root, current);
 
         for (i = 0; i < TF_BYTES / 8; i++)
             tf[i] = 0;
@@ -924,7 +971,7 @@ static void proc_do_exit(volatile uint64 *tf, int raw)
 
         procs[current].root = 0;
         if (r)
-            la_free_user_root(r);
+            la_free_user_root(r, current);
     }
 
     /* 切换后必须返回，让 trap.S 用新的 tf ertn；

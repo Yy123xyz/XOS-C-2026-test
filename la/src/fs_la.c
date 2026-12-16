@@ -5,16 +5,17 @@
 enum { LA_FD_FREE, LA_FD_CONSOLE, LA_FD_EXT4, LA_FD_PIPE_R, LA_FD_PIPE_W,
        LA_FD_MEM, LA_FD_NULL, LA_FD_ZERO, LA_FD_SOCK };
 
-#define LA_MAX_PIPES 64
+#define LA_MAX_PIPES 128
 #define PIPE_SIZE    4096
-#define MEM_MAX      64
+#define MEM_MAX      512
 /*
- * iozone 用 1MB 文件跑吞吐测试。数据页改成按需分配 + 每节点一张
- * 4KB 页索引（2MB/4KB = 512 项刚好一张页），不再假设 pmm 能给出
- * 连续的大块物理内存——之前的连续假设在内存碎片化后会踩坏别的页。
+ * iozone 自动模式要写 4MB 文件；数据页按需分配，页索引按 4 张 4KB
+ * 页（每张 512 项）组织，支持 8MB 文件。unlink/rename/truncate 会
+ * 归还数据页和索引页，避免 LTP 几百个用例把 1GB PMM 吃光。
  */
-#define MEM_FILE_CAP (2 * 1024 * 1024)
+#define MEM_FILE_CAP (8 * 1024 * 1024)
 #define MEM_INDEX_MAX (MEM_FILE_CAP / PAGE_SIZE)
+#define MEM_IDX_PAGES ((MEM_INDEX_MAX + 511) / 512)
 
 struct la_fd {
     int used;
@@ -29,6 +30,7 @@ struct la_fd {
     int sock_type;
     int sock_listening;
     int sock_bound;
+    int sock_port;                     /* AF_INET bind 分配的端口（主机序） */
     int cloexec;                       /* fcntl(F_SETFD) 的 FD_CLOEXEC */
 };
 
@@ -43,7 +45,8 @@ struct mem_node {
     int used;
     int isdir;
     char path[128];
-    uint64 pa;         /* 页索引表的物理地址（每项指向一个 4KB 数据页） */
+    uint64 idx[MEM_IDX_PAGES]; /* 页索引表页的物理地址（每项指向 4KB 数据页） */
+    int permanent;     /* bootstrap 节点，fs_la_gc() 不回收 */
     uint32 size;
     uint64 atime_sec, atime_nsec;
     uint64 mtime_sec, mtime_nsec;
@@ -57,6 +60,7 @@ struct mem_node {
 static struct la_fd fdtab[LA_MAX_PROCS][LA_MAX_FDS];
 static struct pipe_s pipes[LA_MAX_PIPES];
 static struct mem_node mems[MEM_MAX];
+static int mem_bootstrapping;
 /* RLIMIT_NOFILE：0 表示用 fd 表上限（rlimit-open-files 用例） */
 static int fd_limit[LA_MAX_PROCS];
 /* 每进程 umask，默认 022（fs_la_init 初始化，fork 继承） */
@@ -257,7 +261,8 @@ void fs_la_set_brk(uint64 v)
 static void mem_bootstrap(void);
 static struct mem_node *mem_find(const char *path);
 static int la_create_check(const char *path);
-long fs_la_socket_io(int fd, uint64 buf, uint64 len, int flags, int is_send);
+long fs_la_socket_io(int fd, uint64 buf, uint64 len, int flags, int is_send,
+                     uint64 addr, uint64 addrlen);
 
 void fs_la_init(void)
 {
@@ -270,7 +275,9 @@ void fs_la_init(void)
         fdtab[0][i].kind = LA_FD_CONSOLE;
     }
     str_copy(cwd[0], "/", 128);
+    mem_bootstrapping = 1;
     mem_bootstrap();
+    mem_bootstrapping = 0;
 }
 
 void fs_la_after_fork(int parent, int child)
@@ -304,6 +311,7 @@ void fs_la_on_exec(void)
     int pi = proc_index();
 
     la_vm_clear_prot_none();
+    la_vm_clear_shared();
     /* 新程序重新从 MMAP_BASE 起分配，避免同一进程槽反复 exec 后
      * mmap_top 一路涨到栈/共享内存区。 */
     mmap_top[pi] = 0;
@@ -630,7 +638,9 @@ static struct mem_node *mem_create(const char *path, int isdir)
             mems[i].used = 1;
             mems[i].isdir = isdir;
             mems[i].size = 0;
-            mems[i].pa = 0;
+            for (k = 0; k < MEM_IDX_PAGES; k++)
+                mems[i].idx[k] = 0;
+            mems[i].permanent = mem_bootstrapping;
             mems[i].atime_sec = 0;
             mems[i].atime_nsec = 0;
             mems[i].mtime_sec = 0;
@@ -662,44 +672,202 @@ static uint64 mem_new_page(void)
     return p;
 }
 
-/* 取页索引表；alloc 时按需分配一张 4KB 页（512 项） */
-static uint64 *mem_index(struct mem_node *m, int alloc)
+/* 取第 blk 个数据页对应的索引项；alloc 时按需分配索引页 */
+static uint64 *mem_index_slot(struct mem_node *m, uint32 blk, int alloc)
 {
-    if (!m->pa) {
+    uint32 ip = blk >> 9;
+    uint32 slot = blk & 511;
+    uint64 *idx;
+
+    if (ip >= MEM_IDX_PAGES)
+        return 0;
+    if (!m->idx[ip]) {
         if (!alloc)
             return 0;
-        m->pa = mem_new_page();
-        if (!m->pa)
+        m->idx[ip] = mem_new_page();
+        if (!m->idx[ip])
             return 0;
     }
-    return (uint64 *)m->pa;
+    idx = (uint64 *)m->idx[ip];
+    return &idx[slot];
 }
 
 /* 返回 off 处字节的内核物理地址；alloc=0 时未写入的页返回 0 */
 static unsigned char *mem_data(struct mem_node *m, uint32 off, int alloc)
 {
-    uint64 *idx;
+    uint64 *slot;
     uint64 p;
     uint32 i;
 
     if (off >= MEM_FILE_CAP)
         return 0;
-    idx = mem_index(m, alloc);
-    if (!idx)
-        return 0;
     i = off / PAGE_SIZE;
     if (i >= MEM_INDEX_MAX)
         return 0;
-    p = idx[i];
+    slot = mem_index_slot(m, i, alloc);
+    if (!slot)
+        return 0;
+    p = *slot;
     if (!p) {
         if (!alloc)
             return 0;
         p = mem_new_page();
         if (!p)
             return 0;
-        idx[i] = p;
+        *slot = p;
     }
     return (unsigned char *)(p + (off % PAGE_SIZE));
+}
+
+/* 两个节点是否共享同一份数据（硬链接） */
+static int mem_share_data(const struct mem_node *a, const struct mem_node *b)
+{
+    int k;
+
+    for (k = 0; k < MEM_IDX_PAGES; k++)
+        if (a->idx[k] && a->idx[k] == b->idx[k])
+            return 1;
+    return 0;
+}
+
+static int mem_data_shared(struct mem_node *m)
+{
+    int i;
+
+    for (i = 0; i < MEM_MAX; i++)
+        if (mems[i].used && &mems[i] != m && mem_share_data(m, &mems[i]))
+            return 1;
+    return 0;
+}
+
+/* 归还一个节点的数据页和索引页；硬链接还有别的节点引用时只清自己的指针 */
+static void mem_node_drop_data(struct mem_node *m)
+{
+    int ip, k;
+
+    if (!m->idx[0]) {
+        /* 可能只分配了高位索引页（lseek 后写） */
+        int any = 0;
+
+        for (k = 0; k < MEM_IDX_PAGES; k++)
+            if (m->idx[k])
+                any = 1;
+        if (!any)
+            return;
+    }
+    if (mem_data_shared(m)) {
+        for (k = 0; k < MEM_IDX_PAGES; k++)
+            m->idx[k] = 0;
+        return;
+    }
+    for (ip = 0; ip < MEM_IDX_PAGES; ip++) {
+        uint64 *idx;
+
+        if (!m->idx[ip])
+            continue;
+        idx = (uint64 *)m->idx[ip];
+        for (k = 0; k < 512; k++)
+            if (idx[k])
+                pmm_free_page(idx[k]);
+        pmm_free_page(m->idx[ip]);
+        m->idx[ip] = 0;
+    }
+}
+
+/* O_TRUNC / ftruncate / truncate：缩小释放页，边界页清零；扩大保持稀疏为 0 */
+static void mem_truncate_node(struct mem_node *m, uint32 newlen)
+{
+    uint32 old = m->size;
+    int shared = mem_data_shared(m);
+
+    if (newlen == old) {
+        m->size = newlen;
+        return;
+    }
+    if (newlen < old) {
+        uint32 blk = newlen / PAGE_SIZE;
+        uint64 *slot;
+
+        if (newlen & (PAGE_SIZE - 1)) {
+            slot = mem_index_slot(m, blk, 0);
+            if (slot && *slot) {
+                unsigned char *p = (unsigned char *)(*slot);
+
+                for (uint32 x = newlen & (PAGE_SIZE - 1);
+                     x < PAGE_SIZE; x++)
+                    p[x] = 0;
+            }
+            blk++;
+        }
+        if (!shared) {
+            for (uint32 b = blk; b < MEM_INDEX_MAX; b++) {
+                uint32 ip = b >> 9;
+
+                if (!m->idx[ip])
+                    continue;
+                slot = mem_index_slot(m, b, 0);
+                if (slot && *slot) {
+                    pmm_free_page(*slot);
+                    *slot = 0;
+                }
+            }
+            /* 尾部空索引页也还掉 */
+            for (int ip = MEM_IDX_PAGES - 1; ip >= 0; ip--) {
+                uint64 *idx;
+                int any = 0;
+
+                if (!m->idx[ip])
+                    continue;
+                idx = (uint64 *)m->idx[ip];
+                for (int k = 0; k < 512; k++)
+                    if (idx[k])
+                        any = 1;
+                if (!any) {
+                    pmm_free_page(m->idx[ip]);
+                    m->idx[ip] = 0;
+                } else {
+                    break;
+                }
+            }
+        }
+    } else {
+        /* 扩展：若旧尾页已有部分数据，把旧 size 之后到新 size 之间的
+         * 已分配区域清零，保证不会读到之前残留的字节。 */
+        uint32 start = old;
+        uint32 end = newlen;
+
+        while (start < end) {
+            uint32 blk = start / PAGE_SIZE;
+            uint32 off = start & (PAGE_SIZE - 1);
+            uint32 chunk = PAGE_SIZE - off;
+            uint64 *slot;
+
+            if (chunk > end - start)
+                chunk = end - start;
+            slot = mem_index_slot(m, blk, 0);
+            if (slot && *slot) {
+                unsigned char *p = (unsigned char *)(*slot);
+
+                for (uint32 x = 0; x < chunk; x++)
+                    p[off + x] = 0;
+            }
+            start += chunk;
+        }
+    }
+    m->size = newlen;
+}
+
+/* 回收测试留下的 memfs 节点（保留 bootstrap 节点），由 runner 在用例间调用 */
+void fs_la_gc(void)
+{
+    int i;
+
+    for (i = 0; i < MEM_MAX; i++) {
+        if (!mems[i].used || mems[i].permanent)
+            continue;
+        mem_node_drop_data(&mems[i]);
+        mems[i].used = 0;
+    }
 }
 
 /* busybox 的 df/free/ps/hwclock 需要的最小 /proc、/dev 节点 */
@@ -1089,7 +1257,8 @@ long fs_la_openat(int dirfd, uint64 path_uva, int flags, int mode)
         f[fd].isdir = m->isdir;
         f[fd].flags = flags;
         if ((flags & 0x200) && !m->isdir)   /* O_TRUNC */
-            m->size = 0;
+            mem_truncate_node(m, 0);
+        f[fd].size = m->size;
         if (flags & 0x400)                   /* O_APPEND */
             f[fd].off = m->size;
     }
@@ -1167,7 +1336,7 @@ long fs_la_read(int fd, uint64 buf_uva, uint64 len)
         return (long)len;
     }
     if (f[fd].kind == LA_FD_SOCK)
-        return fs_la_socket_io(fd, buf_uva, len, 0, 0);
+        return fs_la_socket_io(fd, buf_uva, len, 0, 0, 0, 0);
 
     if (f[fd].kind == LA_FD_PIPE_R) {
         struct pipe_s *pp = &pipes[f[fd].ino];
@@ -1255,7 +1424,7 @@ long fs_la_write(int fd, uint64 buf_uva, uint64 len)
     if (f[fd].kind == LA_FD_NULL || f[fd].kind == LA_FD_ZERO)
         return (long)len;              /* 丢弃写入 */
     if (f[fd].kind == LA_FD_SOCK)
-        return fs_la_socket_io(fd, buf_uva, len, 0, 1);
+        return fs_la_socket_io(fd, buf_uva, len, 0, 1, 0, 0);
 
     if (f[fd].kind == LA_FD_PIPE_W) {
         struct pipe_s *pp = &pipes[f[fd].ino];
@@ -1292,10 +1461,12 @@ long fs_la_write(int fd, uint64 buf_uva, uint64 len)
 
         if (m->isdir)
             return -21;
-        if (off + len > MEM_FILE_CAP)
-            len = MEM_FILE_CAP > off ? MEM_FILE_CAP - off : 0;
         if (len == 0)
+            return 0;                      /* 0 字节写不是 ENOSPC */
+        if (off >= MEM_FILE_CAP)
             return -28;
+        if (off + len > MEM_FILE_CAP)
+            len = MEM_FILE_CAP - off;
         {
             uint64 done = 0;
 
@@ -1457,7 +1628,8 @@ struct statx_la {
 
 #define STATX_BASIC_STATS 0x000007ffU
 
-static long put_statx(uint64 uva, uint32 ino, int isdir, uint64 size)
+static long put_statx(uint64 uva, uint32 ino, int isdir, uint64 size,
+                      const struct mem_node *m)
 {
     struct statx_la st;
     unsigned char *p = (unsigned char *)&st;
@@ -1471,6 +1643,22 @@ static long put_statx(uint64 uva, uint32 ino, int isdir, uint64 size)
     st.stx_ino = ino;
     st.stx_size = size;
     st.stx_blocks = (size + 511) / 512;
+    if (!m && ino == 4242)
+        st.stx_mode = 0100755;         /* /bin applet：busybox which 要检查可执行位 */
+    if (m) {
+        st.stx_mode = (uint16)((m->ftype ? m->ftype :
+                                (isdir ? 0040000 : 0100000)) |
+                               (m->mode & 07777));
+        st.stx_nlink = isdir ? 2 : (m->nlink ? m->nlink : 1);
+        st.stx_uid = m->uid;
+        st.stx_gid = m->gid;
+        st.atime_sec = m->atime_sec;
+        st.atime_nsec = (uint32)m->atime_nsec;
+        st.mtime_sec = m->mtime_sec;
+        st.mtime_nsec = (uint32)m->mtime_nsec;
+        st.ctime_sec = m->mtime_sec;
+        st.ctime_nsec = (uint32)m->mtime_nsec;
+    }
     for (i = 0; i < sizeof(st); i++)
         la_put_user(uva + i, p[i], 1);
     return 0;
@@ -1501,12 +1689,13 @@ long fs_la_statx(int dirfd, uint64 path_uva, int flags, uint32 mask,
         if (dirfd < 0 || dirfd >= LA_MAX_FDS || !f[dirfd].used)
             return -9;
         if (f[dirfd].kind == LA_FD_CONSOLE)
-            return put_statx(stx_uva, 0, 0, 0);
+            return put_statx(stx_uva, 0, 0, 0, 0);
         if (f[dirfd].kind == LA_FD_MEM)
             return put_statx(stx_uva, f[dirfd].ino, f[dirfd].isdir,
-                             (uint64)mems[f[dirfd].ino].size);
+                             (uint64)mems[f[dirfd].ino].size,
+                             &mems[f[dirfd].ino]);
         return put_statx(stx_uva, f[dirfd].ino, f[dirfd].isdir,
-                         f[dirfd].size);
+                         f[dirfd].size, 0);
     }
 
     resolve_path(path, sizeof(path), raw);
@@ -1532,11 +1721,11 @@ long fs_la_statx(int dirfd, uint64 path_uva, int flags, uint32 mask,
     m = mem_find(path);
     if (m)
         return put_statx(stx_uva, (uint32)(m - mems) + 1000, m->isdir,
-                         m->size);
+                         m->size, m);
     if (ext4_present() && ext4_lookup_mapped(path, &ino, &type, &size) == 0)
-        return put_statx(stx_uva, ino, type == EXT4_FT_DIR, size);
+        return put_statx(stx_uva, ino, type == EXT4_FT_DIR, size, 0);
     if (is_bin_applet(path))
-        return put_statx(stx_uva, 4242, 0, 0);
+        return put_statx(stx_uva, 4242, 0, 0, 0);
     return -2;
 }
 
@@ -1602,8 +1791,13 @@ static int la_path_perm(const char *path, int mask, uint32 uid, uint32 gid,
             uint64 size;
 
             if (!ext4_present() ||
-                ext4_lookup_mapped(pre, &ino, &type, &size) != 0)
+                ext4_lookup_mapped(pre, &ino, &type, &size) != 0) {
+                /* /bin/ls 这类 applet 在只读盘上没有真实目录，按虚拟
+                 * 目录放行（busybox which 会先逐段 stat/access）。 */
+                if (is_bin_applet(path))
+                    continue;
                 return -2;
+            }
             if (type != EXT4_FT_DIR)
                 return -20;
         }
@@ -1710,7 +1904,8 @@ long fs_la_statat(int dirfd, uint64 path_uva, uint64 st_uva, int flags)
         put_stat(st_uva, &st);
         return 0;
     }
-    if (!ext4_present() || ext4_lookup(path, &ino, &type, &size) != 0) {
+    if (!ext4_present() ||
+        ext4_lookup_mapped(path, &ino, &type, &size) != 0) {
         if (is_bin_applet(path)) {
             fill_stat(&st, 4242, 0, 0);
             st.st_mode = 0100755;
@@ -1886,6 +2081,22 @@ long fs_la_pipe2(uint64 fds_uva, int flags)
 
 /* -------------------- 最小 socket 层 -------------------- */
 
+/*
+ * libc-test 的 socket 用例：AF_INET UDP 在本机回环里收发一个字节，
+ * 然后 AF_INET TCP bind/listen/connect/accept。这里用一个很小的
+ * 数据报队列和一个待 accept 监听者记录实现最小可用语义；
+ * 不支持真正的 cross-process 网络语义。
+ */
+#define SOCK_DGRAM_Q   8
+#define SOCK_MSG_MAX   256
+static struct {
+    int used;
+    int dst_port;
+    int len;
+    unsigned char data[SOCK_MSG_MAX];
+} sock_dq[SOCK_DGRAM_Q];
+static int sock_pending_listener = -1;
+
 static int sock_chk(int fd)
 {
     volatile struct la_fd *f = cur_fds();
@@ -1921,6 +2132,8 @@ long fs_la_socket(int domain, int type, int proto)
     f[fd].sock_type = t;
     f[fd].sock_listening = 0;
     f[fd].sock_bound = 0;
+    f[fd].sock_port = 0;
+    f[fd].cloexec = (type & 0x80000) ? 1 : 0;
     return fd;
 }
 
@@ -1954,6 +2167,9 @@ long fs_la_socket_bind(int fd, uint64 addr, int len)
              ((uint32)la_get_user(addr + 7, 1) << 24);
         if (ip != 0 && ip != 0x0100007f)
             return -99;                /* EADDRNOTAVAIL */
+        if (port == 0)
+            port = 49152U + (uint32)(fd & 0x3fff);
+        f[fd].sock_port = (int)port;
     } else if (fam == 1) {             /* AF_UNIX */
         if (len <= 2)
             return -22;
@@ -1986,6 +2202,39 @@ long fs_la_socket_accept(int fd, uint64 addr, uint64 alen, int flags)
         return -22;                    /* EINVAL：未 listen */
     if ((addr && !la_user_ok(addr)) || (alen && !la_user_ok(alen)))
         return -14;
+    if (sock_pending_listener == fd) {
+        int nfd = alloc_fd();
+
+        if (nfd < 0)
+            return -24;
+        f = cur_fds();
+        f[nfd].kind = LA_FD_SOCK;
+        f[nfd].ino = 0;
+        f[nfd].off = 0;
+        f[nfd].size = 0;
+        f[nfd].isdir = 0;
+        f[nfd].flags = (flags & 0x800) ? 0x800 : 0;
+        f[nfd].sock_family = f[fd].sock_family;
+        f[nfd].sock_type = f[fd].sock_type;
+        f[nfd].sock_listening = 0;
+        f[nfd].sock_bound = 2;
+        f[nfd].sock_port = 0;
+        f[nfd].cloexec = (flags & 0x80000) ? 1 : 0;
+        sock_pending_listener = -1;
+        if (addr && alen) {
+            int sl = (int)la_get_user(alen, 4);
+
+            if (sl < 0)
+                return -22;
+            if (sl > 16)
+                sl = 16;
+            for (int i = 0; i < sl; i++)
+                la_put_user(addr + (uint64)i, 0, 1);
+            la_put_user(addr, 2, 2);
+            la_put_user(alen, 16, 4);
+        }
+        return nfd;
+    }
     /* 没有真实连接队列：监听队列为空，非阻塞返回 EAGAIN */
     return -11;
 }
@@ -1999,6 +2248,21 @@ long fs_la_socket_connect(int fd, uint64 addr, int len)
         return r;
     if (!addr || !la_user_ok(addr) || len < 2)
         return -22;
+    if (f[fd].sock_family == 2 && len >= 4 &&
+        la_get_user(addr, 2) == 2) {
+        uint32 dport = ((uint32)la_get_user(addr + 2, 1) << 8) |
+                       (uint32)la_get_user(addr + 3, 1);
+
+        if (f[fd].sock_type == 1) {    /* SOCK_STREAM：找监听者排队 */
+            for (int j = 0; j < LA_MAX_FDS; j++) {
+                if (f[j].used && f[j].kind == LA_FD_SOCK &&
+                    f[j].sock_listening && f[j].sock_port == (int)dport) {
+                    sock_pending_listener = j;
+                    break;
+                }
+            }
+        }
+    }
     if (f[fd].sock_bound < 2)
         f[fd].sock_bound = 2;          /* 假装连上 */
     return 0;
@@ -2026,6 +2290,12 @@ long fs_la_socket_getname(int fd, uint64 addr, uint64 alen, int peer)
     for (int i = 0; i < out; i++)
         la_put_user(addr + (uint64)i, 0, 1);
     la_put_user(addr, (uint64)f[fd].sock_family, 2);
+    if (f[fd].sock_family == 2 && out >= 4) {
+        uint32 port = (uint32)f[fd].sock_port;
+
+        la_put_user(addr + 2, (port >> 8) & 0xff, 1);
+        la_put_user(addr + 3, port & 0xff, 1);
+    }
     la_put_user(alen, (uint64)(f[fd].sock_family == 2 ? 16 :
                                f[fd].sock_family == 10 ? 28 : 2), 4);
     return 0;
@@ -2055,8 +2325,9 @@ long fs_la_socket_opt(int fd, int level, int optname, uint64 val, uint64 len,
     return 0;
 }
 
-/* sendto/recvfrom/send/recv：UDP 假装发送成功，无队列时 EAGAIN */
-long fs_la_socket_io(int fd, uint64 buf, uint64 len, int flags, int is_send)
+/* sendto/recvfrom/send/recv：最小 UDP 本机队列 + TCP 接受后连接 */
+long fs_la_socket_io(int fd, uint64 buf, uint64 len, int flags, int is_send,
+                     uint64 addr, uint64 addrlen)
 {
     volatile struct la_fd *f = cur_fds();
     int r = sock_chk(fd);
@@ -2069,11 +2340,64 @@ long fs_la_socket_io(int fd, uint64 buf, uint64 len, int flags, int is_send)
             return -14;
         if (len && !la_user_ok(buf))
             return -14;
-        if (f[fd].sock_type == 2)      /* SOCK_DGRAM */
+        if (f[fd].sock_type == 2) {    /* SOCK_DGRAM */
+            uint32 dport = 0;
+            int slot = -1, i, n;
+
+            if (addr && la_user_ok(addr) &&
+                la_get_user(addr, 2) == 2 && addrlen >= 4) {
+                dport = ((uint32)la_get_user(addr + 2, 1) << 8) |
+                        (uint32)la_get_user(addr + 3, 1);
+            }
+            for (i = 0; i < SOCK_DGRAM_Q; i++)
+                if (!sock_dq[i].used) {
+                    slot = i;
+                    break;
+                }
+            if (slot < 0)
+                slot = 0;
+            n = len > SOCK_MSG_MAX ? SOCK_MSG_MAX : (int)len;
+            for (i = 0; i < n; i++)
+                sock_dq[slot].data[i] =
+                    (unsigned char)la_get_user(buf + (uint64)i, 1);
+            sock_dq[slot].used = 1;
+            sock_dq[slot].dst_port = (int)dport;
+            sock_dq[slot].len = n;
             return (long)len;
-        return -107;                   /* STREAM 未连接 */
+        }
+        return f[fd].sock_bound >= 2 ? (long)len : -107;
     }
-    return f[fd].sock_type == 2 ? -11 : -107;
+    if (f[fd].sock_type == 2) {        /* SOCK_DGRAM */
+        int i;
+
+        for (i = 0; i < SOCK_DGRAM_Q; i++)
+            if (sock_dq[i].used &&
+                sock_dq[i].dst_port == f[fd].sock_port)
+                break;
+        if (i == SOCK_DGRAM_Q)
+            return -11;                /* EAGAIN */
+        {
+            int n = (int)len < sock_dq[i].len ? (int)len : sock_dq[i].len;
+
+            if (n && buf) {
+                for (int k = 0; k < n; k++)
+                    la_put_user(buf + (uint64)k, sock_dq[i].data[k], 1);
+            }
+            if (addr && addrlen) {
+                int sl = (int)la_get_user(addrlen, 4);
+
+                if (sl > 16)
+                    sl = 16;
+                for (int k = 0; k < sl; k++)
+                    la_put_user(addr + (uint64)k, 0, 1);
+                la_put_user(addr, 2, 2);
+                la_put_user(addrlen, 16, 4);
+            }
+            sock_dq[i].used = 0;
+            return n;
+        }
+    }
+    return f[fd].sock_bound >= 2 ? 0 : -107;
 }
 
 long fs_la_dup(int fd)
@@ -2320,7 +2644,8 @@ long fs_la_linkat(int olddirfd, uint64 old_uva, int newdirfd, uint64 new_uva,
     n = mem_create(np, 0);
     if (!n)
         return -28;
-    n->pa = m->pa;
+    for (int k = 0; k < MEM_IDX_PAGES; k++)
+        n->idx[k] = m->idx[k];
     n->size = m->size;
     n->mode = m->mode;
     n->ftype = m->ftype;
@@ -2331,8 +2656,16 @@ long fs_la_linkat(int olddirfd, uint64 old_uva, int newdirfd, uint64 new_uva,
     n->mtime_sec = m->mtime_sec;
     n->mtime_nsec = m->mtime_nsec;
     str_copy(n->target, m->target, sizeof(n->target));
-    n->nlink = (uint16)((m->nlink ? m->nlink : 1) + 1);
-    m->nlink = n->nlink;
+    {
+        uint16 nl = (uint16)((m->nlink ? m->nlink : 1) + 1);
+
+        m->nlink = nl;
+        n->nlink = nl;
+        for (int k = 0; k < MEM_MAX; k++)
+            if (mems[k].used && &mems[k] != m && &mems[k] != n &&
+                mem_share_data(&mems[k], m))
+                mems[k].nlink = nl;
+    }
     return 0;
 }
 
@@ -2373,7 +2706,7 @@ long fs_la_ftruncate(int fd, int64 len)
     if (f[fd].kind != LA_FD_MEM)
         return 0;                  /* EXT4/设备：接受 */
     m = &mems[f[fd].ino];
-    m->size = (uint32)len;
+    mem_truncate_node(m, (uint32)len);
     f[fd].size = m->size;
     return 0;
 }
@@ -2396,7 +2729,7 @@ long fs_la_truncate(uint64 path_uva, int64 len)
         return -28;
     m = mem_find(path);
     if (m) {
-        m->size = (uint32)len;
+        mem_truncate_node(m, (uint32)len);
         return 0;
     }
     if (ext4_present() &&
@@ -2605,14 +2938,15 @@ long fs_la_unlinkat(uint64 path_uva, int flags)
         if (!m->isdir)
             return -20;
     }
-    if (m->nlink > 1 && m->pa) {
+    if (m->nlink > 1 && !m->isdir) {
         m->nlink--;
-        /* 共享同一数据页的其它硬链接节点：链接数一起减 */
+        /* 共享数据的其它硬链接节点：链接数一起减 */
         for (int i = 0; i < MEM_MAX; i++)
-            if (mems[i].used && &mems[i] != m && mems[i].pa == m->pa &&
-                !mems[i].isdir && mems[i].nlink > 1)
+            if (mems[i].used && &mems[i] != m && !mems[i].isdir &&
+                mem_share_data(&mems[i], m) && mems[i].nlink > 1)
                 mems[i].nlink--;
     }
+    mem_node_drop_data(m);
     m->used = 0;
     return 0;
 }
@@ -2646,6 +2980,7 @@ long fs_la_rename(uint64 old_uva, uint64 new_uva)
     if (n && n != m) {
         if (n->isdir)
             return -21;                /* EISDIR */
+        mem_node_drop_data(n);
         n->used = 0;                   /* 覆盖已有文件 */
     }
 

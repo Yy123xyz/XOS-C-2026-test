@@ -62,7 +62,7 @@ _trap_entry:
 
     /* trap 可能来自用户态：$sp 是用户虚拟地址，而入口在 DA 模式
      * 下只能访问物理地址，必须切到内核 trap 栈再调 C。 */
-    li.d $t0, 0x228000
+    li.d $t0, 0x61a000
     move $sp, $t0
 
     bl la_trap_c
@@ -175,7 +175,7 @@ _tlbr_entry:
     st.d $t7, $tp, 136
     st.d $t8, $tp, 144
 
-    li.d $t0, 0x22c000
+    li.d $t0, 0x620000
     move $sp, $t0
     bl la_tlb_refill_c
 
