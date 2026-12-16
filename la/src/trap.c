@@ -712,6 +712,9 @@ static void do_syscall(volatile uint64 *tf)
     case SYS_madvise:
         ret = 0;
         break;
+    case 227:                          /* msync：文件映射无回写需求 */
+        ret = 0;
+        break;
     case SYS_exit:
     case SYS_exit_group:
         proc_exit(tf, (int)a0);

@@ -641,10 +641,10 @@ void _start(void)
     run_group_script("/musl", "libctest_testcode.sh", 600);
     run_group_script("/glibc", "libcbench_testcode.sh", 240);
     run_group_script("/musl", "libcbench_testcode.sh", 240);
-    run_group_script("/glibc", "iozone_testcode.sh", 600);
-    run_group_script("/musl", "iozone_testcode.sh", 600);
     run_group_script("/glibc", "lmbench_testcode.sh", 300);
     run_group_script("/musl", "lmbench_testcode.sh", 300);
+    run_group_script("/glibc", "iozone_testcode.sh", 600);
+    run_group_script("/musl", "iozone_testcode.sh", 600);
 
     /*
      * LTP 放最后：它用例多、卡死/内存压力最大，万一出问题也只
