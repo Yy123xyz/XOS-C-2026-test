@@ -12,7 +12,7 @@
  * 页表池：每个 4KB 页表页从这里分配，位图管理。
  * 1024 页 = 4MB，足够成百上千次 fork 复用。
  */
-#define PAGE_TABLE_POOL 4096
+#define PAGE_TABLE_POOL 8192
 #define PT_BITMAP_WORDS ((PAGE_TABLE_POOL + 63) / 64)
 
 /*
@@ -423,10 +423,15 @@ static void map_sigtramp(uint64 *root)
 uint64 *vm_new_root(void)
 {
     uint64 *root = pt_alloc();
-    uint64 *l1 = pt_alloc();
+    uint64 *l1 = root ? pt_alloc() : 0;
 
-    if (!root || !l1)
+    if (!root || !l1) {
+        if (root)
+            pt_free(root);
+        if (l1)
+            pt_free(l1);
         return 0;
+    }
 
     root[0] = pte_make((uint64)(uintptr)l1, PTE_V);
     root[1] = boot_root[1];
@@ -484,8 +489,18 @@ int vm_copy_user(uint64 *dst, uint64 *src, const uint64 *shared_bits)
 
         {
             uint64 *sl0 = (uint64 *)(uintptr)pte_pa(se);
-            uint64 *dl0 = pt_alloc();
+            uint64 *dl0;
 
+            /*
+             * vm_new_root 预先为 sigtramp 建了一张 l0 页表（挂在
+             * l1[0x38]）；这里 copy 覆盖该槽位前必须把旧表归还，
+             * 否则每次 fork 泄漏一页页表，cgroup 的 fork 压力用例
+             * 跑几千次后页表池耗尽，后续 fork 全部失败。
+             */
+            if ((dl1[i] & PTE_V) &&
+                !(dl1[i] & (PTE_R | PTE_W | PTE_X)))
+                pt_free((uint64 *)(uintptr)pte_pa(dl1[i]));
+            dl0 = pt_alloc();
             if (!dl0)
                 return -1;
 

@@ -27,6 +27,10 @@ static uint64 free_cnt;
 #define PMM_HIGH_SLOTS ((HIGH_PMM_END - HIGH_PMM_START) / PAGE_SIZE)
 #define PMM_SLOTS      (PMM_LOW_SLOTS + PMM_HIGH_SLOTS)
 static uint8 used_bits[(PMM_SLOTS + 7) / 8];
+/* 每页引用计数：COW fork / 共享页时父子多个映射指向同一物理页。
+ * 所有 pmm_alloc_page 出来的页初始计数 1，pmm_free_page 减到 0
+ * 才真正挂回空闲链表。 */
+static uint8 page_ref[PMM_SLOTS];
 
 static int pmm_slot(uint64 p)
 {
@@ -79,6 +83,7 @@ uint64 pmm_alloc_page(void)
             if (bit_test(s))
                 pmm_err("alloc of in-use page ", p);
             bit_set(s);
+            page_ref[s] = 1;
         }
         return p;
     }
@@ -93,9 +98,37 @@ uint64 pmm_alloc_page(void)
     next_page += PAGE_SIZE;
     alloc_cnt++;
     s = pmm_slot(p);
-    if (s >= 0)
+    if (s >= 0) {
         bit_set(s);
+        page_ref[s] = 1;
+    }
     return p;
+}
+
+/* COW/共享映射增加一个引用。 */
+void pmm_ref_inc(uint64 p)
+{
+    int s;
+
+    if (!p || (p & (PAGE_SIZE - 1)))
+        return;
+    s = pmm_slot(p);
+    if (s < 0 || !bit_test(s))
+        return;
+    if (page_ref[s] < 255)
+        page_ref[s]++;
+}
+
+uint64 pmm_ref_count(uint64 p)
+{
+    int s;
+
+    if (!p || (p & (PAGE_SIZE - 1)))
+        return 0;
+    s = pmm_slot(p);
+    if (s < 0 || !bit_test(s))
+        return 0;
+    return page_ref[s];
 }
 
 /*
@@ -119,6 +152,11 @@ void pmm_free_page(uint64 p)
         pmm_err("DOUBLE FREE ", p);
         return;
     }
+    if (page_ref[s] > 1) {
+        page_ref[s]--;
+        return;
+    }
+    page_ref[s] = 0;
     bit_clear(s);
     *(uint64 *)p = free_head;
     free_head = p;

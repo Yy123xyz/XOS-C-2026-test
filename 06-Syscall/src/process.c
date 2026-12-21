@@ -1323,8 +1323,26 @@ static pcb_t *pick_next_ready(void)
 
 void scheduler(void) {
     while (1) {
-        pcb_t *next_pcb = pick_next_ready();
+        pcb_t *next_pcb;
         pcb_t *old_pcb;
+
+        /*
+         * 先批量收掉所有被 SIGKILL 且处于 READY 的进程，再选下一个。
+         * cgroup_regression_fork_processes 被看门狗杀掉时会有上百个
+         * 子进程同时带 killed 标记；若先调度父 shell，它会立刻 fork
+         * 下一条命令，而 PCB 槽位还全被这些 killed-ready 占着，fork
+         * 返回 -1（EPERM），整段 LTP 脚本从这里起就再也不能 fork，
+         * RUN LTP CASE 停在 116。批量 zombie_process 后，被杀子进程
+         * 的槽位要么被父进程释放、要么变成 parent_pid=0 的僵尸可复用。
+         */
+        for (int i = 1; i < MAX_PROCESSES; i++) {
+            pcb_t *q = &process_table[i];
+
+            if (q->state == PROC_READY && q->killed)
+                zombie_process(q, q->exit_signal);
+        }
+
+        next_pcb = pick_next_ready();
 
         if (next_pcb == NULL) {
             /*

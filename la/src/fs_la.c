@@ -68,10 +68,11 @@ static int la_umask_tab[LA_MAX_PROCS];
 
 static int la_umask_cur(void)
 {
-    return la_umask_tab[proc_index()] & 0777;
+    return la_umask_tab[proc_owner_index()] & 0777;
 }
 static char cwd[LA_MAX_PROCS][128];
 static uint64 brk_cur[LA_MAX_PROCS];
+static uint64 brk_base_tab[LA_MAX_PROCS];
 static uint64 mmap_top[LA_MAX_PROCS];
 
 /*
@@ -84,6 +85,7 @@ static char la_test_root[16];
 
 #define BRK_BASE   0x140000000UL
 #define MMAP_BASE  0x200000000UL
+#define MMAP_LIMIT (MMAP_BASE + 0x40000000UL)   /* 1GB 虚拟窗口 */
 
 struct kstat_la {
     uint64 st_dev;
@@ -249,17 +251,20 @@ static void close_fd_entry(volatile struct la_fd *f, int fd);
 
 static volatile struct la_fd *cur_fds(void)
 {
-    return fdtab[proc_index()];
+    return fdtab[proc_owner_index()];
 }
 
 static char *cur_cwd(void)
 {
-    return cwd[proc_index()];
+    return cwd[proc_owner_index()];
 }
 
 void fs_la_set_brk(uint64 v)
 {
-    brk_cur[proc_index()] = v;
+    int pi = proc_owner_index();
+
+    brk_cur[pi] = v;
+    brk_base_tab[pi] = v;
 }
 
 static void mem_bootstrap(void);
@@ -303,6 +308,7 @@ void fs_la_after_fork(int parent, int child)
         }
     }
     brk_cur[child] = brk_cur[parent];
+    brk_base_tab[child] = brk_base_tab[parent];
     mmap_top[child] = mmap_top[parent];
     fd_limit[child] = fd_limit[parent];
     la_umask_tab[child] = la_umask_tab[parent];
@@ -312,10 +318,11 @@ void fs_la_after_fork(int parent, int child)
 void fs_la_on_exec(void)
 {
     int i;
-    int pi = proc_index();
+    int pi = proc_owner_index();
 
     la_vm_clear_prot_none();
     la_vm_clear_shared();
+    la_vm_clear_lazy_owner(pi);
     /* 新程序重新从 MMAP_BASE 起分配，避免同一进程槽反复 exec 后
      * mmap_top 一路涨到栈/共享内存区。 */
     mmap_top[pi] = 0;
@@ -325,53 +332,27 @@ void fs_la_on_exec(void)
             close_fd_entry(&fdtab[pi][0], i);
 }
 
-void fs_la_on_exit(void)
-{
-    volatile struct la_fd *f = cur_fds();
-    int i;
-
-    for (i = 0; i < LA_MAX_FDS; i++) {
-        if (f[i].used && (f[i].kind == LA_FD_PIPE_R || f[i].kind == LA_FD_PIPE_W)) {
-            int pi = f[i].ino;
-
-            if (pi < LA_MAX_PIPES) {
-                if (f[i].kind == LA_FD_PIPE_R && pipes[pi].readers > 0)
-                    pipes[pi].readers--;
-                if (f[i].kind == LA_FD_PIPE_W && pipes[pi].writers > 0)
-                    pipes[pi].writers--;
-                if (!pipes[pi].readers && !pipes[pi].writers)
-                    pipes[pi].used = 0;
-            }
-        }
-        f[i].used = 0;
-    }
-}
-
-/* 别的进程被 SIGKILL：清它的 fd 表，避免管道读者/写者计数泄漏 */
-void fs_la_kill_proc(int idx)
+void fs_la_close_owner(int idx)
 {
     int i;
 
     if (idx < 0 || idx >= LA_MAX_PROCS)
         return;
-    for (i = 0; i < LA_MAX_FDS; i++) {
-        volatile struct la_fd *f = &fdtab[idx][i];
-
-        if (f->used && (f->kind == LA_FD_PIPE_R || f->kind == LA_FD_PIPE_W)) {
-            int pi = f->ino;
-
-            if (pi < LA_MAX_PIPES) {
-                if (f->kind == LA_FD_PIPE_R && pipes[pi].readers > 0)
-                    pipes[pi].readers--;
-                if (f->kind == LA_FD_PIPE_W && pipes[pi].writers > 0)
-                    pipes[pi].writers--;
-                if (!pipes[pi].readers && !pipes[pi].writers)
-                    pipes[pi].used = 0;
-            }
-        }
-        f->used = 0;
-    }
+    for (i = 0; i < LA_MAX_FDS; i++)
+        if (fdtab[idx][i].used)
+            close_fd_entry(&fdtab[idx][0], i);
     cwd[idx][0] = 0;
+}
+
+void fs_la_on_exit(void)
+{
+    fs_la_close_owner(proc_owner_index());
+}
+
+/* 别的进程被 SIGKILL：清它的 fd 表，避免管道读者/写者计数泄漏 */
+void fs_la_kill_proc(int idx)
+{
+    fs_la_close_owner(idx);
 }
 
 static void copy_raw(char *dst, uint64 uva, int max)
@@ -1168,12 +1149,12 @@ static int mem_parent_is(const struct mem_node *m, const char *dir)
 void fs_la_set_nofile(int lim)
 {
     if (lim > 0)
-        fd_limit[proc_index()] = lim;
+        fd_limit[proc_owner_index()] = lim;
 }
 
 int fs_la_get_nofile(void)
 {
-    int lim = fd_limit[proc_index()];
+    int lim = fd_limit[proc_owner_index()];
 
     /* 默认值必须与 fd 表一致：dup03 用 sysconf(_SC_OPEN_MAX) 填满
      * 描述符表后要求 EMFILE；报 1024 会让它中途 SAFE_DUP 失败 TBROK。 */
@@ -1183,7 +1164,7 @@ int fs_la_get_nofile(void)
 static int alloc_fd(void)
 {
     volatile struct la_fd *f = cur_fds();
-    int max = fd_limit[proc_index()];
+    int max = fd_limit[proc_owner_index()];
     int i;
 
     if (max <= 0 || max > LA_MAX_FDS)
@@ -2032,6 +2013,8 @@ struct dent_ctx {
     int used;
     int skip;
     int index;
+    int emitted;
+    int full;
 };
 
 static int dent_add(struct dent_ctx *c, const char *name, uint32 ino, int isdir)
@@ -2046,8 +2029,10 @@ static int dent_add(struct dent_ctx *c, const char *name, uint32 ino, int isdir)
         c->skip--;
         return 0;
     }
-    if (c->used + reclen > c->cap)
+    if (c->used + reclen > c->cap) {
+        c->full = 1;
         return 1;
+    }
     p = c->buf + c->used;
     *(uint64 *)(p + 0) = ino;
     *(uint64 *)(p + 8) = (uint64)(c->index + 1);
@@ -2059,6 +2044,7 @@ static int dent_add(struct dent_ctx *c, const char *name, uint32 ino, int isdir)
     for (i = 19 + nlen + 1; i < reclen; i++)
         p[i] = 0;
     c->used += reclen;
+    c->emitted++;
     return 0;
 }
 
@@ -2108,6 +2094,8 @@ long fs_la_getdents64(int fd, uint64 buf_uva, uint64 len)
     c.used = 0;
     c.skip = (int)f[fd].off;
     c.index = 0;
+    c.emitted = 0;
+    c.full = 0;
     /*
      * 内存 overlay 的节点只属于内存目录。以前对 ext4 目录也把根
      * 下的 mem 节点混进每一条目录项里，busybox 的 ls/du/find 在
@@ -2145,7 +2133,16 @@ long fs_la_getdents64(int fd, uint64 buf_uva, uint64 len)
     }
 
 out:
-    f[fd].off += (uint64)(c.index - c.skip);
+    /*
+     * 目录项偏移按“已消费条目数”前进。旧实现把 c.index（从 0 开始
+     * 重新扫描整个目录的序号，包含本次跳过和因缓冲区满被拒绝的那
+     * 一项）再累加到 f.off 上，二次调用时偏移翻倍，大目录（LTP
+     * testcases/bin 这种几百项跨多块）会大片条目被跳过。
+     */
+    if (c.full)
+        f[fd].off += (uint64)c.emitted;
+    else
+        f[fd].off = (uint64)c.index;
     for (i = 0; i < (uint64)c.used; i++)
         la_put_user(buf_uva + i, bounce[i], 1);
     return c.used;
@@ -2947,7 +2944,7 @@ long fs_la_fchownat(int dirfd, uint64 path_uva, int uid, int gid, int flags)
 
 int fs_la_umask(int mask)
 {
-    int i = proc_index();
+    int i = proc_owner_index();
     int old = la_umask_tab[i] & 0777;
 
     if (mask >= 0)
@@ -3151,23 +3148,38 @@ static void map_anon_pages(uint64 va, uint64 len)
     __asm__ volatile("invtlb 0, $zero, $zero" ::: "memory");
 }
 
+#define LA_BRK_MAX_GROW (256UL * 1024 * 1024)
+
 uint64 fs_la_brk(uint64 addr)
 {
-    int pi = proc_index();
+    int pi = proc_owner_index();
 
-    if (brk_cur[pi] == 0)
+    if (brk_cur[pi] == 0) {
         brk_cur[pi] = BRK_BASE;
+        brk_base_tab[pi] = BRK_BASE;
+    }
     if (addr == 0)
+        return brk_cur[pi];
+    /* 与 Linux/RV 一样限制 brk 用量：超出返回当前 break（glibc sbrk
+     * 据此返回 -1/ENOMEM），避免 LTP sbrk02 之类传入超大值把我们
+     * eager 映射循环到 PMM 耗尽。 */
+    if (addr < brk_base_tab[pi] ||
+        addr - brk_base_tab[pi] > LA_BRK_MAX_GROW)
         return brk_cur[pi];
     if (addr > brk_cur[pi]) {
         /*
          * brk_cur 可能落在页中间；该页在之前的 brk 里已经映射过，
-         * 必须从下一个页边界开始映射，否则会把当前页重新清零。
+         * 必须从下一个页边界开始。新增长区间按需分页（lazy），
+         * 用户/内核第一次访问时再由缺页路径分配零页。
          */
         uint64 start = (brk_cur[pi] + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
 
-        if (addr > start)
-            map_anon_pages(start, addr - start);
+        if (addr > start) {
+            uint64 len = addr - start;
+
+            if (!la_vm_mark_lazy(start, len))
+                map_anon_pages(start, len);
+        }
     }
     brk_cur[pi] = addr;
     return brk_cur[pi];
@@ -3176,10 +3188,18 @@ uint64 fs_la_brk(uint64 addr)
 uint64 fs_la_mmap(uint64 addr, uint64 len, uint64 prot, uint64 flags,
                   int fd, uint64 off)
 {
-    int pi = proc_index();
-    uint64 va;
+    int pi = proc_owner_index();
+    uint64 va, rlen;
+    int lazy_ok = 0;
 
     (void)prot;
+    if (len == 0)
+        return (uint64)-22;
+    if (len > 0x40000000UL)         /* 超过 1GB 的请求直接 ENOMEM */
+        return (uint64)-12;
+    rlen = (len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    if (rlen < len)
+        return (uint64)-12;
     if (mmap_top[pi] == 0)
         mmap_top[pi] = MMAP_BASE;
     if (addr && (flags & 0x10))
@@ -3188,8 +3208,12 @@ uint64 fs_la_mmap(uint64 addr, uint64 len, uint64 prot, uint64 flags,
         va = addr & ~(PAGE_SIZE - 1);
     else {
         va = mmap_top[pi];
-        mmap_top[pi] += (len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+        if (va < MMAP_BASE || va + rlen > MMAP_LIMIT || va + rlen < va)
+            return (uint64)-12;
+        mmap_top[pi] += rlen;
     }
+    if (va + rlen < va)
+        return (uint64)-12;
 
     /* MAP_FIXED 必须替换已有映射：glibc 加载器先用 PROT_NONE 预留整个
      * 对象范围，再用 MAP_FIXED 把代码/数据段和 BSS 覆盖上去。之前
@@ -3201,7 +3225,29 @@ uint64 fs_la_mmap(uint64 addr, uint64 len, uint64 prot, uint64 flags,
         __asm__ volatile("invtlb 0, $zero, $zero" ::: "memory");
         la_tlb_prefill_kernel();
     }
-    map_anon_pages(va, len);
+    /*
+     * MAP_STACK（glibc pthread 栈）、MAP_NORESERVE（大块预留）以及
+     * 普通 MAP_PRIVATE 匿名映射都按需分页：Linux 也是缺页才分配，
+     * LTP 的 mmap/sbrk 压力用例会映射几百 MB 但不全部触碰，eager
+     * 映射会瞬间吃光 1GB 页池。MAP_SHARED 匿名映射保持 eager，
+     * 保证父子 fork 前未触碰的页也指向同一物理页。文件映射稍后
+     * 要把文件内容拷进页里，也必须 eager。区间表满时才退回 eager。
+     */
+    {
+        int fd_valid = fd >= 0 && fd < LA_MAX_FDS &&
+                       cur_fds()[fd].used &&
+                       (cur_fds()[fd].kind == LA_FD_EXT4 ||
+                        cur_fds()[fd].kind == LA_FD_MEM);
+        int want_lazy = !fd_valid &&
+                        ((flags & (0x20000 | 0x4000)) ||
+                         !(flags & 0x1));       /* MAP_PRIVATE 匿名 */
+
+        if (want_lazy && la_vm_mark_lazy(va, rlen))
+            lazy_ok = 1;
+        else
+            map_anon_pages(va, len);
+        (void)lazy_ok;
+    }
 
     /*
      * MAP_SHARED（含 anonymous）：fork 后父子必须共享物理页。
@@ -3210,9 +3256,11 @@ uint64 fs_la_mmap(uint64 addr, uint64 len, uint64 prot, uint64 flags,
      * "Test N haven't reported results!"。RV 侧同一个坑（155037f）。
      */
     if (flags & 0x1)
-        la_vm_mark_shared(va, (len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1));
+        la_vm_mark_shared(va, rlen);
     if (prot == 0)
-        la_vm_mark_prot_none(va, (len + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1));
+        la_vm_mark_prot_none(va, rlen);
+    else
+        la_vm_unmark_prot_none(va, rlen);
 
     /* 只要 fd 有效就是文件映射：官方测试用 MAP_FILE|MAP_SHARED(0x1)，
      * 之前只判断 MAP_PRIVATE(0x2)，导致拷贝完全不执行、映射内容全 0。 */

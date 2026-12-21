@@ -631,13 +631,15 @@ void _start(void)
 
     /*
      * 重负载组按“分值/危险度”排序：
-     *   1. libctest-musl（215 分）
-     *   2. LTP glibc/musl（各 ~340 分，runner 内每个用例 5s 超时）
-     *   3. libcbench / iozone
-     *   4. lmbench（benchmp 依赖 setitimer+SIGALRM；放在最后，卡死时
+     *   1. cyclictest（依赖 pthread + POSIX 定时器，先跑）
+     *   2. libctest-musl（215 分）
+     *   3. LTP glibc/musl（各 ~340 分，runner 内每个用例 5s 超时）
+     *   4. libcbench / iozone
+     *   5. lmbench（benchmp 依赖 setitimer+SIGALRM；放在最后，卡死时
      *      只损失本组，前面已经输出的组标记都保留）
-     * cyclictest 不跑：依赖 pthread(CLONE_VM)，LA 暂不支持线程。
      */
+    run_group_script("/glibc", "cyclictest_testcode.sh", 120);
+    run_group_script("/musl", "cyclictest_testcode.sh", 120);
     run_group_script("/musl", "libctest_testcode.sh", 600);
     run_group_script("/glibc", "libcbench_testcode.sh", 240);
     run_group_script("/musl", "libcbench_testcode.sh", 240);
@@ -649,10 +651,11 @@ void _start(void)
     /*
      * LTP 放最后：它用例多、卡死/内存压力最大，万一出问题也只
      * 牺牲 LTP 后面没跑到的部分，前面的性能组已经拿分。每个用例
-     * 5s 超时，结束后 sys_sweep() 回收孤儿和 memfs 文件。
+     * 5s 超时（约 346 个用例最坏 1730s），预算给 1800s 覆盖整组，
+     * 结束后 sys_sweep() 回收孤儿和 memfs 文件。
      */
-    run_ltp_dir("/glibc", 1200);
-    run_ltp_dir("/musl", 1200);
+    run_ltp_dir("/glibc", 1800);
+    run_ltp_dir("/musl", 1800);
 
     puts("LA RUNNER DONE\n");
     sys_exit(0);

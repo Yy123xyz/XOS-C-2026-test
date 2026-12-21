@@ -215,6 +215,24 @@ uint64 la_pte_lookup(uint64 root, uint64 va)
     return (t0[i0] & PTE_V) ? t0[i0] : 0;
 }
 
+/* 更新已存在映射的 PTE（COW 写时复制用） */
+void la_set_pte(uint64 root, uint64 va, uint64 pte)
+{
+    uint64 i2 = (va >> 30) & 0x1ff;
+    uint64 i1 = (va >> 21) & 0x1ff;
+    uint64 i0 = (va >> 12) & 0x1ff;
+    uint64 *t2 = (uint64 *)root;
+    uint64 *t1, *t0;
+
+    if (!(t2[i2] & PTE_V))
+        return;
+    t1 = (uint64 *)(t2[i2] & ~(PAGE_SIZE - 1));
+    if (!(t1[i1] & PTE_V))
+        return;
+    t0 = (uint64 *)(t1[i1] & ~(PAGE_SIZE - 1));
+    t0[i0] = pte;
+}
+
 /*
  * 释放一个用户地址空间根：逐级遍历三级页表，归还 PLV=3 的数据页
  * 和页表页本身。内核映射（UART，PLV=0）跳过。
@@ -405,7 +423,7 @@ void la_map_kernel_bits(uint64 root)
 /* SysV 共享内存 / MAP_SHARED 区间：fork 时这些页保持共享物理页 */
 void la_vm_mark_shared(uint64 va, uint64 len)
 {
-    int pi = proc_index();
+    int pi = proc_owner_index();
 
     if (pi < 0 || pi >= LA_MAX_PROCS)
         return;
@@ -422,7 +440,7 @@ void la_vm_mark_shared(uint64 va, uint64 len)
 
 void la_vm_clear_shared(void)
 {
-    int pi = proc_index();
+    int pi = proc_owner_index();
 
     if (pi >= 0 && pi < LA_MAX_PROCS)
         shm_range_count[pi] = 0;
@@ -440,13 +458,141 @@ void la_vm_inherit_shared(int parent, int child)
     }
 }
 
+/* MAP_STACK：glibc 线程栈一次 mmap 8MB+guard，若 eager 映射，
+ * 百来个并发线程就能吃光 1GB 页池（libcbench 的 pthread 测试）。
+ * 只登记区间，缺页时再分配清零页。 */
+#define LA_LAZY_MAX 1024
+struct la_lazy_range {
+    uint64 start;
+    uint64 end;
+    int owner;
+};
+static struct la_lazy_range lz[LA_LAZY_MAX] = {
+    [0 ... LA_LAZY_MAX - 1] = { .owner = -1, .start = 0, .end = 0 }
+};
+
+int la_vm_mark_lazy(uint64 va, uint64 len)
+{
+    int owner = proc_owner_index();
+    uint64 end = va + len;
+
+    if (end <= va)
+        return 0;
+    for (int i = 0; i < LA_LAZY_MAX; i++) {
+        if (lz[i].owner == owner && lz[i].end == va) {
+            lz[i].end = end;
+            return 1;
+        }
+        if (lz[i].owner == owner && lz[i].start == end) {
+            lz[i].start = va;
+            return 1;
+        }
+    }
+    for (int i = 0; i < LA_LAZY_MAX; i++) {
+        if (lz[i].owner < 0) {
+            lz[i].owner = owner;
+            lz[i].start = va;
+            lz[i].end = end;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int la_vm_is_lazy(uint64 va)
+{
+    int owner = proc_owner_index();
+
+    for (int i = 0; i < LA_LAZY_MAX; i++)
+        if (lz[i].owner == owner && va >= lz[i].start && va < lz[i].end)
+            return 1;
+    return 0;
+}
+
+void la_vm_unmark_lazy(uint64 va, uint64 len)
+{
+    int owner = proc_owner_index();
+    uint64 end = va + len;
+    int i = 0;
+
+    if (end <= va)
+        return;
+    while (i < LA_LAZY_MAX) {
+        uint64 s = lz[i].start, e = lz[i].end;
+
+        if (lz[i].owner != owner || e <= va || s >= end) {
+            i++;
+            continue;
+        }
+        if (s >= va && e <= end) {
+            lz[i].owner = -1;
+            i++;
+            continue;
+        }
+        if (s < va && e <= end) {
+            lz[i].end = va;
+            i++;
+            continue;
+        }
+        if (s >= va && e > end) {
+            lz[i].start = end;
+            i++;
+            continue;
+        }
+        lz[i].end = va;
+        for (int j = 0; j < LA_LAZY_MAX; j++) {
+            if (lz[j].owner < 0) {
+                lz[j].owner = owner;
+                lz[j].start = end;
+                lz[j].end = e;
+                break;
+            }
+        }
+        i++;
+    }
+}
+
+void la_vm_clear_lazy_owner(int owner)
+{
+    for (int i = 0; i < LA_LAZY_MAX; i++)
+        if (lz[i].owner == owner)
+            lz[i].owner = -1;
+}
+
+void la_vm_inherit_lazy(int parent, int child)
+{
+    if (parent < 0 || parent >= LA_MAX_PROCS ||
+        child < 0 || child >= LA_MAX_PROCS)
+        return;
+    for (int i = 0; i < LA_LAZY_MAX; i++) {
+        if (lz[i].owner != parent)
+            continue;
+        for (int j = 0; j < LA_LAZY_MAX; j++) {
+            if (lz[j].owner < 0) {
+                lz[j].owner = child;
+                lz[j].start = lz[i].start;
+                lz[j].end = lz[i].end;
+                break;
+            }
+        }
+    }
+}
+
 uint64 la_vm_copy_root(uint64 src_root)
 {
-    /* 只复制用户页（PLV=3），内核区由 refill 的恒等映射负责 */
+    /*
+     * COW fork：只复制页表结构，用户数据页父子共享并加引用计数；
+     * 可写页清掉 PTE.D（QEMU LA 用 D 位表示可写，store 到 D=0 的
+     * 页会触发 PME 页修改异常，ecode=4），并打 PTE_COW 标记，
+     * 写时由 la_trap_c 复制成私有页。父进程的 PTE 同步清 D，
+     * 否则父进程 TLB 里旧的 D=1 项会直接写穿到共享页。
+     * 只处理用户页（PLV=3），内核区由 refill 的恒等映射负责。
+     */
     uint64 dst = new_table();
     uint64 i, j, k;
     uint64 *s2 = (uint64 *)src_root;
     uint64 *d2 = (uint64 *)dst;
+    int changed = 0;
 
     for (i = 0; i < 512; i++) {
         uint64 e2;
@@ -480,8 +626,9 @@ uint64 la_vm_copy_root(uint64 src_root)
                         pte = s0[k];
                         if (((pte >> 2) & 3) != 3)
                             continue;   /* 内核映射不复制 */
-                        /* 父进程标记的共享映射区间：父子共享同一物理页 */
-                        if (la_va_is_shared_proc(proc_index(),
+                        /* 父进程标记的共享映射区间：父子共享同一物理页，
+                         * 保持可写，不做 COW（沿用原有共享区间模型）。 */
+                        if (la_va_is_shared_proc(proc_owner_index(),
                                                  ((uint64)i << 30) |
                                                  ((uint64)j << 21) |
                                                  ((uint64)k << 12))) {
@@ -489,16 +636,14 @@ uint64 la_vm_copy_root(uint64 src_root)
                             continue;
                         }
                         {
-                            uint64 pa = pmm_alloc_page();
-                            unsigned char *sp =
-                                (unsigned char *)(pte & 0x0000fffffffff000ULL);
-                            unsigned char *dp = (unsigned char *)pa;
-                            uint64 b;
+                            uint64 pa = pte & PTE_PA_MASK;
+                            uint64 cow;
 
-                            for (b = 0; b < PAGE_SIZE; b++)
-                                dp[b] = sp[b];
-                            d0[k] = (pa & 0x0000fffffffff000ULL) |
-                                    (pte & 0xfff);
+                            pmm_ref_inc(pa);
+                            cow = (pte & ~(PTE_D | PTE_COW)) | PTE_COW;
+                            s0[k] = cow;     /* 父进程也变只读共享 */
+                            d0[k] = cow;
+                            changed = 1;
                         }
                     }
                 }
@@ -506,6 +651,11 @@ uint64 la_vm_copy_root(uint64 src_root)
         }
     }
     la_map_kernel_bits(dst);
+    if (changed) {
+        /* 父进程当前地址空间 TLB 里还缓存着 D=1 的旧项，必须清掉 */
+        __asm__ volatile("invtlb 0, $zero, $zero" ::: "memory");
+        la_tlb_prefill_kernel();
+    }
     return dst;
 }
 
@@ -532,25 +682,98 @@ uint64 la_unmap_page(uint64 root, uint64 va)
 }
 
 /* MAP_FIXED / munmap：解除 [va,va+len) 映射并归还物理页（shm 页除外） */
+void la_vm_unmark_prot_none(uint64 va, uint64 len);
+
 void la_vm_unmap_range(uint64 va, uint64 len)
 {
     uint64 v;
 
+    la_vm_unmark_lazy(va, len);
+    la_vm_unmark_prot_none(va, len);
     for (v = va & ~(PAGE_SIZE - 1); v < va + len; v += PAGE_SIZE) {
         uint64 pa = la_unmap_page(la_pgd_root, v);
 
-        if (pa && !la_va_is_shared_proc(proc_index(), v))
+        if (pa && !la_va_is_shared_proc(proc_owner_index(), v))
             pmm_free_page(pa);
+    }
+}
+
+static int la_va_in_prot_none(uint64 va);
+
+/*
+ * 内核写用户页（syscall 结果、信号帧等）同样要遵守 COW：fork 后
+ * 父子共享的页清过 PTE.D 并打了 PTE_COW，硬件 PME 只覆盖用户态
+ * store。如果内核直接按物理地址写，会改穿到另一进程的页（例如
+ * 子进程 read() 到栈/全局缓冲时污染父进程数据）。写前先复制一份
+ * 私有页并递减旧页引用。
+ */
+static void la_cow_make_writable(uint64 va)
+{
+    uint64 page = va & ~(PAGE_SIZE - 1);
+    uint64 pte = la_pte_lookup(la_pgd_root, page);
+
+    if (!(pte & PTE_V) || !(pte & PTE_COW))
+        return;
+    {
+        uint64 old = pte & PTE_PA_MASK;
+        uint64 npa = pmm_alloc_page();
+        uint64 npte;
+        uint64 i;
+
+        for (i = 0; i < PAGE_SIZE; i++)
+            ((uint8 *)npa)[i] = ((uint8 *)old)[i];
+        npte = (pte & ~(PTE_PA_MASK | PTE_COW | PTE_D)) |
+               (npa & PTE_PA_MASK) | PTE_D;
+        la_set_pte(la_pgd_root, page, npte);
+        pmm_free_page(old);
+        __asm__ volatile("invtlb 0, $zero, $zero" ::: "memory");
+        la_tlb_prefill_kernel();
+    }
+}
+
+/* 写入 lazy（MAP_STACK/MAP_NORESERVE）或栈增长区但尚未映射的页：
+ * 内核 copy-in 前先按需建立零页，避免数据被静默丢弃。 */
+static void la_prepare_user_write(uint64 va)
+{
+    uint64 page = va & ~(PAGE_SIZE - 1);
+
+    if (la_pte_lookup(la_pgd_root, page)) {
+        la_cow_make_writable(va);
+        return;
+    }
+    if (la_va_in_prot_none(va))
+        return;
+    if (!la_vm_is_lazy(va) &&
+        !(va < USER_STACK_TOP && va + 8 * 1024 * 1024ULL >= USER_STACK_TOP))
+        return;
+    {
+        uint64 pa = pmm_alloc_page();
+        uint8 *q = (uint8 *)pa;
+        uint64 i;
+
+        for (i = 0; i < PAGE_SIZE; i++)
+            q[i] = 0;
+        la_map_page(la_pgd_root, page, pa, 3, 0);
+        __asm__ volatile("invtlb 0, $zero, $zero" ::: "memory");
+        la_tlb_prefill_kernel();
     }
 }
 
 void la_put_user(uint64 uva, uint64 val, int len)
 {
     int i;
+    uint64 last_page = ~0ULL;
 
     for (i = 0; i < len; i++) {
-        uint64 pa = la_va_to_pa(uva + i);
+        uint64 va = uva + (uint64)i;
+        uint64 page = va & ~(PAGE_SIZE - 1);
+        uint64 pa;
 
+        if (page != last_page) {
+            la_prepare_user_write(va);
+            last_page = page;
+        }
+        pa = la_va_to_pa(va);
         if (pa)
             *(unsigned char *)pa = (unsigned char)(val >> (8 * i));
     }
@@ -561,11 +784,13 @@ void la_put_user_buf(uint64 uva, const void *src, uint64 len)
     const uint8 *s = (const uint8 *)src;
 
     while (len) {
-        uint64 pa = la_va_to_pa(uva);
+        uint64 pa;
         uint64 off = uva & (PAGE_SIZE - 1);
         uint64 n = PAGE_SIZE - off;
         uint64 i;
 
+        la_prepare_user_write(uva);
+        pa = la_va_to_pa(uva);
         if (n > len)
             n = len;
         if (pa) {
@@ -586,6 +811,14 @@ static uint64 pn_start[LA_PROTNONE_RANGES];
 static uint64 pn_end[LA_PROTNONE_RANGES];
 static int pn_count;
 
+static int la_va_in_prot_none(uint64 va)
+{
+    for (int i = 0; i < pn_count; i++)
+        if (va >= pn_start[i] && va < pn_end[i])
+            return 1;
+    return 0;
+}
+
 /* exec 后旧程序的 PROT_NONE 区间失效（VA 会被新程序重新使用） */
 void la_vm_clear_prot_none(void)
 {
@@ -604,13 +837,72 @@ void la_vm_mark_prot_none(uint64 va, uint64 len)
     }
 }
 
+/* mprotect：从 PROT_NONE 区间列表中移除 [va,va+len)，必要时拆分。 */
+void la_vm_unmark_prot_none(uint64 va, uint64 len)
+{
+    uint64 end = va + len;
+    int i = 0;
+
+    if (end < va)
+        return;
+    while (i < pn_count) {
+        uint64 s = pn_start[i], e = pn_end[i];
+
+        if (e <= va || s >= end) {
+            i++;
+            continue;
+        }
+        if (s >= va && e <= end) {
+            pn_count--;
+            pn_start[i] = pn_start[pn_count];
+            pn_end[i] = pn_end[pn_count];
+            continue;
+        }
+        if (s < va && e <= end) {
+            pn_end[i] = va;
+            i++;
+            continue;
+        }
+        if (s >= va && e > end) {
+            pn_start[i] = end;
+            i++;
+            continue;
+        }
+        /* s < va && e > end：中间一段解除保护，拆成左右两段 */
+        pn_end[i] = va;
+        if (pn_count < LA_PROTNONE_RANGES) {
+            pn_start[pn_count] = end;
+            pn_end[pn_count] = e;
+            pn_count++;
+        }
+        i++;
+    }
+}
+
+void la_vm_protect(uint64 va, uint64 len, int prot)
+{
+    if (!len)
+        return;
+    if (prot == 0)
+        la_vm_mark_prot_none(va, len);
+    else
+        la_vm_unmark_prot_none(va, len);
+}
+
 /* 用户地址是否可读（已映射且不在 PROT_NONE 区间），否则 EFAULT */
 int la_user_ok(uint64 uva)
 {
-    for (int i = 0; i < pn_count; i++)
-        if (uva >= pn_start[i] && uva < pn_end[i])
-            return 0;
-    return la_va_to_pa(uva) != 0;
+    if (la_va_in_prot_none(uva))
+        return 0;
+    if (la_va_to_pa(uva))
+        return 1;
+    /* 已登记但尚未缺页的 lazy 区间/栈增长区仍是合法用户地址 */
+    if (la_vm_is_lazy(uva))
+        return 1;
+    if (uva < USER_STACK_TOP &&
+        uva + 8 * 1024 * 1024ULL >= USER_STACK_TOP)
+        return 1;
+    return 0;
 }
 
 uint64 la_get_user(uint64 uva, int len)

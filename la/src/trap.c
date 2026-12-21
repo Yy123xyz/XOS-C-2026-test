@@ -11,6 +11,10 @@ static unsigned long long ticks;
  */
 static uint64 wd_group_deadline;
 static uint64 wd_global_deadline;
+static uint64 sigsusp_old[LA_MAX_PROCS];
+static int sigsusp_pid[LA_MAX_PROCS];
+static int sigsusp_active[LA_MAX_PROCS];
+static int sigsusp_delivered[LA_MAX_PROCS];
 #define SYS_xos_watchdog     1023
 #define SYS_xos_sweep        1024
 
@@ -51,6 +55,11 @@ static uint64 wd_global_deadline;
 #define SYS_newfstatat       79
 #define SYS_fstat            80
 #define SYS_futex            98
+#define SYS_timer_create     107
+#define SYS_timer_gettime    108
+#define SYS_timer_getoverrun 109
+#define SYS_timer_settime    110
+#define SYS_timer_delete     111
 #define SYS_nanosleep        101
 #define SYS_clock_gettime    113
 #define SYS_clock_nanosleep  115
@@ -185,6 +194,32 @@ uint64 la_now_sec(void)
     return rdtime() / 100000000UL;
 }
 
+/* 系统 tick 10ms（100Hz）：主时钟既服务调度/看门狗，也按需提前到
+ * 最近的 POSIX 定时器（cyclictest 的 1ms 周期）。QEMU constant timer
+ * 的 TCFG INIT_VAL 以 10ns 为单位，写 EN=1、PERIODIC=0 即单次定时；
+ * 中断里再按“下个 tick / 下个 POSIX 到期”的较小者重装。 */
+#define TICK_TICKS (TIMER_HZ / 100)
+static uint64 base_next_tick;
+
+void la_timer_schedule(uint64 now)
+{
+    uint64 next, d;
+
+    if (base_next_tick == 0)
+        base_next_tick = now + TICK_TICKS;
+    next = base_next_tick;
+    {
+        uint64 nd = proc_posix_next_deadline(0);
+
+        if (nd && nd < next)
+            next = nd;
+    }
+    d = (next > now) ? (next - now) : 100;
+    if (d < 4)
+        d = 4;
+    csr_write(CSR_TCFG, (d & ~3ULL) | TCFG_EN);
+}
+
 /*
  * rt_sigtimedwait：libc-test 的 runtest 驱动靠它等待 SIGCHLD，
  * 超时（5s）后 kill 掉卡死的子测试。LA 没有信号投递，这里用
@@ -203,7 +238,7 @@ static long do_sigtimedwait(uint64 uset, uint64 uts)
     uint64 set = uset ? la_get_user(uset, 8) : 0;
     uint64 sec = 0, nsec = 0;
     int ci = proc_index();
-    int pid = proc_getpid();
+    int pid = proc_gettid();
 
     if (sigwait_pid[ci] != pid) {
         sigwait_pid[ci] = pid;
@@ -213,21 +248,42 @@ static long do_sigtimedwait(uint64 uset, uint64 uts)
         sec = la_get_user(uts, 8);
         nsec = la_get_user(uts + 8, 8);
     }
+    /* 普通 pending 信号（POSIX 定时器、pthread 取消等）：sigwait 等待的
+     * 信号通常已被屏蔽，pending 位由 proc_signal/timer 挂上后在这里消费。 */
+    {
+        uint64 p = proc_pending() & set;
+
+        if (p) {
+            int sig;
+
+            for (sig = 1; sig <= 64; sig++)
+                if (p & (1ULL << (sig - 1)))
+                    break;
+            proc_clear_pending(sig);
+            sigwait_dl[ci] = 0;
+            proc_clear_block_deadline();
+            return sig;
+        }
+    }
     if ((set & (1ULL << (SIGCHLD_NO - 1))) && proc_has_zombie_child()) {
         sigwait_dl[ci] = 0;
         proc_clear_block_deadline();
         return SIGCHLD_NO;
     }
-    if (sigwait_dl[ci] == 0)
-        sigwait_dl[ci] = rdtime() + sec * 100000000UL + nsec / 10;
-    if (uts && rdtime() >= sigwait_dl[ci]) {
+    if (uts) {
+        if (sigwait_dl[ci] == 0)
+            sigwait_dl[ci] = rdtime() + sec * 100000000UL + nsec / 10;
+        if (rdtime() >= sigwait_dl[ci]) {
+            sigwait_dl[ci] = 0;
+            proc_clear_block_deadline();
+            return -11;                /* EAGAIN */
+        }
+        proc_set_block_deadline_abs(sigwait_dl[ci]);
+    } else {
+        /* sigwaitinfo/sigwait：无超时，永久阻塞直到 pending 信号 */
         sigwait_dl[ci] = 0;
         proc_clear_block_deadline();
-        return -11;                    /* EAGAIN */
     }
-    /* 真正阻塞到 SIGCHLD 或超时：不能忙等让出，否则 runner 在整个
-     * iozone/lmbench 组期间和被测进程抢 CPU，性能数据全被带偏。 */
-    proc_set_block_deadline_abs(sigwait_dl[ci]);
     return SIGWAIT_RESTART;
 }
 
@@ -245,26 +301,34 @@ static long do_sigtimedwait(uint64 uset, uint64 uts)
 static uint64 sleep_dl[LA_MAX_PROCS];
 static int sleep_pid[LA_MAX_PROCS];
 
-static long do_nanosleep(uint64 req_uva)
+static long do_nanosleep(uint64 req_uva, int flags)
 {
     uint64 sec = 0, nsec = 0;
-    uint64 need;
+    uint64 need, deadline;
     int ci = proc_index();
-    int pid = proc_getpid();
+    int pid = proc_gettid();
 
-    if (req_uva) {
+    if (req_uva && la_user_ok(req_uva) && la_user_ok(req_uva + 8)) {
         sec = la_get_user(req_uva, 8);
         nsec = la_get_user(req_uva + 8, 8);
     }
-    if (sec > 3600)
-        sec = 3600;
-    need = sec * 100000000UL + nsec / 10;   /* 100MHz，1 tick = 10ns */
+    if (nsec >= 1000000000ULL)
+        return -22;
+    if (flags & 1) {                /* TIMER_ABSTIME：直接是截止时刻 */
+        need = sec * 100000000UL + nsec / 10;
+        deadline = need;
+    } else {
+        if (sec > 3600)
+            sec = 3600;
+        need = sec * 100000000UL + nsec / 10;   /* 100MHz，1 tick = 10ns */
+        deadline = rdtime() + need;
+    }
     if (sleep_pid[ci] != pid) {
         sleep_pid[ci] = pid;
         sleep_dl[ci] = 0;
     }
     if (sleep_dl[ci] == 0)
-        sleep_dl[ci] = rdtime() + need;
+        sleep_dl[ci] = deadline;
     if (rdtime() >= sleep_dl[ci]) {
         sleep_dl[ci] = 0;
         proc_clear_block_deadline();
@@ -488,10 +552,26 @@ static long do_pselect6(uint64 a0, uint64 a1, uint64 a2, uint64 a3,
  * [288B trapframe 副本 + 8B 旧屏蔽字]，ra=sa_restorer，
  * ERA=handler；handler 返回后 restorer 执行 rt_sigreturn。
  */
+/* LoongArch 信号帧内 ucontext 布局（与 Linux UAPI / musl 一致）：
+ *   uc_flags 0, uc_link 8, uc_stack 16(24B), uc_sigmask 40(128B),
+ *   uc_mcontext @176: sc_pc 0, sc_regs[32] 8..263 */
+#define SIG_UC_OFF       512
+#define SIG_UC_SIZE      512
+#define SIG_UC_SIGMASK   40
+#define SIG_UC_MCONTEXT  176
+#define SIG_UC_PC        (SIG_UC_MCONTEXT + 0)
+#define SIG_UC_REGS      (SIG_UC_MCONTEXT + 8)
+
 static void deliver_one(volatile uint64 *tf, int sig, int allow_default)
 {
     uint64 h = proc_sighand(sig);
+    int si_pid = proc_pending_pid(sig);
+    int si_code = proc_pending_code(sig);
+    uint64 si_value = proc_pending_value(sig);
+    int dci = proc_index();
 
+    if (sigsusp_active[dci] && sigsusp_pid[dci] == proc_gettid())
+        sigsusp_delivered[dci] = 1;
     proc_clear_pending(sig);
     if (h == 1)
         return;                        /* SIG_IGN */
@@ -501,27 +581,41 @@ static void deliver_one(volatile uint64 *tf, int sig, int allow_default)
         return;
     }
     {
-        uint64 sp = tf[TF_SP] - 512;
+        uint64 oldmask = proc_sigmask();
         uint64 flags = proc_sigflags(sig);
+        uint64 sp = (tf[TF_SP] - 1088) & ~15ULL;
+        uint64 uc = sp + SIG_UC_OFF;
+        uint64 i;
 
-        if (!la_pte_lookup(la_pgd_root, sp))
+        if (!la_user_ok(sp) || sp < tf[TF_SP] - 8 * 1024 * 1024ULL)
             return;
         la_put_user_buf(sp, (const void *)tf, TF_BYTES);
-        la_put_user(sp + TF_BYTES, proc_sigmask(), 8);
+        la_put_user(sp + TF_BYTES, oldmask, 8);
         /*
-         * SA_SIGINFO：在帧后面放一个最小 siginfo（si_signo/si_code），
-         * a1 指向它；ucontext 传 0（多数 handler 只读 si_signo）。
+         * SA_SIGINFO：siginfo 在 sp+384，ucontext 在 sp+512。musl 的
+         * pthread cancel 处理函数会读 ucontext.uc_mcontext.MC_PC 和
+         * uc_sigmask 并修改 PC，所以必须提供合法且布局正确的 ucontext。
          */
-        for (int i = 0; i < 128; i++)
-            la_put_user(sp + 384 + (uint64)i, 0, 1);
+        for (i = 0; i < 128; i++)
+            la_put_user(sp + 384 + i, 0, 1);
         la_put_user(sp + 384, (uint64)sig, 4);
-        la_put_user(sp + 392, 0, 4);   /* SI_USER */
+        la_put_user(sp + 392, (uint64)(uint32)si_code, 4);
+        la_put_user(sp + 384 + 16, (uint64)(uint32)si_pid, 4);
+        la_put_user(sp + 384 + 20, (uint64)proc_uid(), 4);
+        la_put_user(sp + 384 + 24, si_value, 8);
+        for (i = 0; i < SIG_UC_SIZE; i++)
+            la_put_user(uc + i, 0, 1);
+        la_put_user(uc + SIG_UC_SIGMASK, oldmask, 8);
+        la_put_user(uc + SIG_UC_PC, tf[TF_ERA], 8);
+        for (i = 1; i < 32; i++)
+            la_put_user(uc + SIG_UC_REGS + i * 8, tf[i], 8);
+
         tf[TF_SP] = sp;
         tf[1] = LA_SIGTRAMP_ADDR;      /* ra = 内核 sigreturn 跳板 */
         tf[TF_A0] = (uint64)sig;
         if (flags & 0x4) {
             tf[TF_A1] = sp + 384;      /* siginfo_t * */
-            tf[TF_A2] = 0;             /* ucontext_t * */
+            tf[TF_A2] = uc;            /* ucontext_t * */
         }
         tf[TF_ERA] = h;
         if (flags & 0x80000000UL) {    /* SA_RESETHAND：恢复默认动作 */
@@ -529,7 +623,7 @@ static void deliver_one(volatile uint64 *tf, int sig, int allow_default)
             proc_set_sigflags(sig, 0);
         }
         if (!(flags & 0x40000000UL)) {   /* SA_NODEFER */
-            proc_set_sigmask(proc_sigmask() | (1UL << (sig - 1)) |
+            proc_set_sigmask(oldmask | (1UL << (sig - 1)) |
                              proc_sigamask(sig));
         }
         proc_set_sigmask(proc_sigmask() & ~((1UL << 8) | (1UL << 18)));
@@ -568,7 +662,11 @@ static void do_syscall(volatile uint64 *tf)
      * SIGALRM 停止子进程、LTP 的 alarm 都依赖这一点）。 */
     {
         uint64 old_era = tf[TF_ERA];
+        int ci = proc_index();
 
+        if (sigsusp_active[ci] && sigsusp_pid[ci] == proc_gettid() &&
+            (proc_pending() & ~proc_sigmask()))
+            sigsusp_delivered[ci] = 1;
         maybe_deliver(tf, 1);
         if (tf[TF_ERA] != old_era)
             return;
@@ -713,6 +811,13 @@ static void do_syscall(volatile uint64 *tf)
         ret = fs_la_munmap(a0, a1);
         break;
     case SYS_mprotect:
+        /* pthread_create 先 mmap(PROT_NONE) 整段栈，再 mprotect 成
+         * RW；如果不清掉 PROT_NONE 记录，la_user_ok 会把栈上的
+         * pd->tid 当坏地址拒绝写，CLONE_PARENT_SETTID 失效，
+         * pthread_join 读到 tid=0 直接返回。 */
+        la_vm_protect(a0, a1, (int)a2);
+        ret = 0;
+        break;
     case SYS_madvise:
         ret = 0;
         break;
@@ -720,12 +825,16 @@ static void do_syscall(volatile uint64 *tf)
         ret = 0;
         break;
     case SYS_exit:
-    case SYS_exit_group:
         proc_exit(tf, (int)a0);
         return;
+    case SYS_exit_group:
+        proc_exit_group(tf, (int)a0);
+        return;
     case SYS_getpid:
-    case SYS_set_tid_address:
         ret = proc_getpid();
+        break;
+    case SYS_set_tid_address:
+        ret = proc_set_tid_address(a0);
         break;
     case SYS_getppid:
         ret = proc_getppid();
@@ -743,6 +852,9 @@ static void do_syscall(volatile uint64 *tf)
         ret = (long)proc_egid();
         break;
     case SYS_set_robust_list:
+        proc_set_robust_list(a0, a1);
+        ret = 0;
+        break;
     case SYS_mount:
     case SYS_umount2:
     case SYS_ioctl:
@@ -796,6 +908,75 @@ static void do_syscall(volatile uint64 *tf)
         ret = 0;
         break;
     }
+    case 133: {                        /* rt_sigsuspend(mask, sigsetsize) */
+        int ci = proc_index();
+        int pid = proc_gettid();
+
+        if (sigsusp_pid[ci] != pid) {
+            sigsusp_pid[ci] = pid;
+            sigsusp_active[ci] = 0;
+            sigsusp_delivered[ci] = 0;
+        }
+        if (!sigsusp_active[ci]) {
+            uint64 m = (a0 && a1 >= 8) ? la_get_user(a0, 8) : 0;
+
+            sigsusp_old[ci] = proc_sigmask();
+            proc_set_sigmask(m & ~((1UL << 8) | (1UL << 18)));
+            sigsusp_active[ci] = 1;
+            sigsusp_delivered[ci] = 0;
+        }
+        if (sigsusp_delivered[ci]) {
+            proc_set_sigmask(sigsusp_old[ci]);
+            sigsusp_active[ci] = 0;
+            sigsusp_delivered[ci] = 0;
+            ret = -4;                  /* EINTR */
+            break;
+        }
+        proc_block_current_sigwait();
+        proc_schedule();
+        return;                        /* 重跑本 ecall，等信号投递 */
+    }
+    case 100:                          /* get_robust_list */
+        ret = proc_get_robust_list((int)a0, a1, a2);
+        break;
+    case 127:                          /* sched_rr_get_interval */
+        if (a0 >= 0) {
+            if (a1 && la_user_ok(a1) && la_user_ok(a1 + 8)) {
+                put64(a1, 0);
+                put64(a1 + 8, 10000000);   /* 10ms */
+            }
+            ret = 0;
+        } else {
+            ret = -22;
+        }
+        break;
+    case 168:                          /* getcpu */
+        if (a0 && la_user_ok(a0))
+            la_put_user(a0, 0, 4);
+        if (a1 && la_user_ok(a1))
+            la_put_user(a1, 0, 4);
+        ret = 0;
+        break;
+    case 228:                          /* mlock */
+    case 229:                          /* munlock */
+    case 230:                          /* mlockall */
+    case 231:                          /* munlockall */
+    case 284:                          /* mlock2 */
+        ret = 0;
+        break;
+    case 232: {                        /* mincore(addr,len,vec) */
+        uint64 len = a1;
+        uint64 i;
+
+        if (!a0 || !a2 || len == 0)
+            ret = -22;
+        else {
+            for (i = 0; i < (len + PAGE_SIZE - 1) / PAGE_SIZE; i++)
+                la_put_user(a2 + i, 1, 1);
+            ret = 0;
+        }
+        break;
+    }
     case SYS_rt_sigtimedwait: {
         long r = do_sigtimedwait(a0, a2);
 
@@ -821,10 +1002,23 @@ static void do_syscall(volatile uint64 *tf)
         uint64 sp = tf[TF_SP];
         unsigned char *dst = (unsigned char *)tf;
         uint64 i;
+        uint64 uc;
 
         for (i = 0; i < TF_BYTES; i++)
             dst[i] = (unsigned char)la_get_user(sp + i, 1);
         proc_set_sigmask(la_get_user(sp + TF_BYTES, 8));
+        /* 应用 handler 可能改过的 ucontext（musl cancel 改 PC/sigmask） */
+        uc = sp + SIG_UC_OFF;
+        if (la_pte_lookup(la_pgd_root, uc & ~(PAGE_SIZE - 1))) {
+            uint64 mask = la_get_user(uc + SIG_UC_SIGMASK, 8);
+            uint64 pc = la_get_user(uc + SIG_UC_PC, 8);
+
+            proc_set_sigmask(mask & ~((1UL << 8) | (1UL << 18)));
+            if (pc)
+                tf[TF_ERA] = pc;
+            for (i = 1; i < 32; i++)
+                tf[i] = la_get_user(uc + SIG_UC_REGS + i * 8, 8);
+        }
         return;                        /* 不写 A0、不前进 ERA */
     }
     case 102: {                        /* getitimer */
@@ -872,16 +1066,84 @@ static void do_syscall(volatile uint64 *tf)
         ret = 0;
         break;
     }
-    case SYS_clone:
-        if (a0 & CLONE_VM) {
-            ret = -38;
+    case SYS_timer_create:
+        ret = proc_timer_create((int)a0, a1, a2);
+        break;
+    case SYS_timer_settime:
+        ret = proc_timer_settime((int)a0, (int)a1, a2, a3);
+        break;
+    case SYS_timer_gettime:
+        ret = proc_timer_gettime((int)a0, a1);
+        break;
+    case SYS_timer_getoverrun:
+        ret = proc_timer_getoverrun((int)a0);
+        break;
+    case SYS_timer_delete:
+        ret = proc_timer_delete((int)a0);
+        break;
+    /* 调度/NUMA 参数：单核 SCHED_OTHER；cyclictest 启动时会读写它们 */
+    case 118:                          /* sched_setparam */
+    case 119:                          /* sched_setscheduler */
+    case 122:                          /* sched_setaffinity */
+        ret = 0;
+        break;
+    case 120:                          /* sched_getscheduler */
+        ret = 0;
+        break;
+    case 121:                          /* sched_getparam */
+        if (a1 && la_user_ok(a1))
+            la_put_user(a1, 0, 4);
+        ret = 0;
+        break;
+    case 123:                          /* sched_getaffinity */
+        if (a2 && a1 >= 8 && la_user_ok(a2)) {
+            la_put_user(a2, 1, 8);
+            ret = 8;
+        } else {
+            ret = -22;
+        }
+        break;
+    case 125:                          /* sched_get_priority_max */
+    case 126:                          /* sched_get_priority_min */
+        ret = 0;
+        break;
+    case 114: {                        /* clock_getres */
+        uint64 t = rdtime();
+
+        (void)t;
+        if (a1 && la_user_ok(a1) && la_user_ok(a1 + 8)) {
+            put64(a1, 0);
+            put64(a1 + 8, 10);         /* 100MHz 计数器分辨率 10ns */
+        }
+        ret = 0;
+        break;
+    }
+    case 235:                          /* mbind */
+    case 237:                          /* set_mempolicy */
+        ret = 0;
+        break;
+    case 236:                          /* get_mempolicy */
+        if (a0 && la_user_ok(a0))
+            la_put_user(a0, 0, 4);
+        ret = 0;
+        break;
+    case SYS_clone: {
+        /* LoongArch clone(flags, stack, parent_tidptr, child_tidptr, tls) */
+        int r = proc_clone(tf, a0, a1, a2, a3, a4);
+
+        if (r != 0) {
+            ret = r;
             break;
         }
-        if (proc_fork(tf, a1) == 0)
-            ret = (long)tf[TF_A0];
-        else
-            ret = -12;
+        ret = (long)tf[TF_A0];
+        if (a0 & 0x4000UL) {           /* CLONE_VFORK：父挂起等子 exec/exit */
+            tf[TF_A0] = (unsigned long long)ret;
+            tf[TF_ERA] += 4;
+            proc_schedule();
+            return;
+        }
         break;
+    }
     case SYS_execve: {
         int e = proc_exec(tf, a0, a1, a2);
 
@@ -907,7 +1169,7 @@ static void do_syscall(volatile uint64 *tf)
         break;
     }
     case SYS_nanosleep: {
-        long r = do_nanosleep(a0);
+        long r = do_nanosleep(a0, 0);
 
         if (r == SLEEP_BLOCK) {
             proc_block_current();
@@ -918,7 +1180,7 @@ static void do_syscall(volatile uint64 *tf)
         break;
     }
     case SYS_clock_nanosleep: {
-        long r = do_nanosleep(a2);
+        long r = do_nanosleep(a2, (int)a1);
 
         if (r == SLEEP_BLOCK) {
             proc_block_current();
@@ -1037,15 +1299,14 @@ static void do_syscall(volatile uint64 *tf)
         break;
     }
     case SYS_futex: {
-        int op = (int)(a1 & 0x7f);
+        long r = proc_futex(a0, a1, (uint32)a2, a3, a4, (uint32)a5);
 
-        if (op == 0) {                 /* FUTEX_WAIT */
-            int v = (int)la_get_user(a0, 4);
-
-            ret = (v == (int)a2) ? 0 : -11;
-        } else {
-            ret = (long)a2;            /* WAKE 等 */
+        if (r == FUTEX_BLOCK) {
+            proc_block_current();
+            proc_schedule();
+            return;                    /* 不前进 ERA：唤醒后重跑本 ecall */
         }
+        ret = r;
         break;
     }
     case SYS_faccessat:
@@ -1153,14 +1414,13 @@ static void do_syscall(volatile uint64 *tf)
         ret = proc_kill(tf, (int)a0, (int)a1);
         break;
     case SYS_tkill:
-        ret = proc_kill(tf, (int)a0, (int)a1);
+        ret = proc_kill_tid(tf, 0, (int)a0, (int)a1);
         break;
     case SYS_tgkill:
-        /* tgkill(tgid, tid, sig)：LA 单线程，tid == pid */
-        ret = proc_kill(tf, (int)a1, (int)a2);
+        ret = proc_kill_tid(tf, (int)a0, (int)a1, (int)a2);
         break;
     case 178:                           /* gettid */
-        ret = proc_getpid();
+        ret = proc_gettid();
         break;
     case 158: {                         /* getgroups */
         if (a0 == 0)
@@ -1321,30 +1581,37 @@ void la_trap_c(void)
     if (ecode == 0) {
         if (estat & (1ULL << 11)) {
             volatile unsigned long long one = 1;
+            uint64 now;
 
             __asm__ volatile("csrwr %0, 0x44" : "+r"(one));
-            ticks++;
+            now = rdtime();
+            proc_posix_timer_expire(now);
+            proc_wake_expired(now);
+            if (base_next_tick == 0)
+                base_next_tick = now;
+            if (now >= base_next_tick) {
+                int guard = 0;
 
+                do {
+                    ticks++;
+                    base_next_tick += TICK_TICKS;
+                } while (now >= base_next_tick && ++guard < 64);
+                proc_timer_tick(now);
+                proc_wake_expired(now);
+            }
             /*
              * 时间片轮转：用户态被定时器打断时，若有其它 READY
              * 进程就抢占。之前 LA 只有 syscall 里显式让出，用户态
-             * 死循环（如 sem_wait 空转）会把整机卡死。
+             * 死循环（如 sem_wait 空转）会把整机卡死。POSIX 定时器
+             * 提前触发的短中断也可以唤醒/投递信号。
              */
-            /*
-             * 时钟中断里也要唤醒超时的阻塞进程：如果另一个进程正在
-             * 用户态忙等/循环 syscall，proc_schedule 不会进入空闲轮询
-             * 分支，之前只有全部进程阻塞时才会调用 proc_wake_expired，
-             * 导致 runner 的 sigtimedwait(5s) 超时和 poll/pselect6 超时
-             * 在子进程空转时永远不生效。
-             */
-            proc_timer_tick(rdtime());
-            proc_wake_expired(rdtime());
             if ((tf[TF_PRMD] & 3) == 3) {
                 maybe_deliver(tf, 0);
                 proc_tick();
             }
 
-            la_watchdog_poll(rdtime());
+            la_timer_schedule(now);
+            la_watchdog_poll(now);
         }
         return;
     }
@@ -1352,6 +1619,41 @@ void la_trap_c(void)
     if (ecode == 0xb) {
         do_syscall(tf);
         return;
+    }
+
+    /*
+     * COW 写时复制：fork 后共享页清掉了 PTE.D 并打 PTE_COW，用户
+     * 写入会触发 PME（ecode=4，Page Modify Exception）。这里复制
+     * 物理页、把 PTE 指向新页并恢复 D，然后重试原指令。
+     */
+    if ((tf[TF_PRMD] & 3) == 3 && ecode == 4) {
+        uint64 badv = tf[TF_BADV];
+        uint64 va = badv & ~(PAGE_SIZE - 1);
+        uint64 pte = la_pte_lookup(la_pgd_root, va);
+
+        if ((pte & PTE_V) && (pte & PTE_COW)) {
+            uint64 old = pte & PTE_PA_MASK;
+            uint64 npa = pmm_alloc_page();
+            uint64 i;
+            uint64 npte;
+
+            for (i = 0; i < PAGE_SIZE; i++)
+                ((unsigned char *)npa)[i] = ((unsigned char *)old)[i];
+            npte = (pte & ~(PTE_PA_MASK | PTE_COW | PTE_D)) |
+                   (npa & PTE_PA_MASK) | PTE_D;
+            la_set_pte(la_pgd_root, va, npte);
+            pmm_free_page(old);        /* 只减引用，父子另一份仍有效 */
+            __asm__ volatile("invtlb 0, $zero, $zero" ::: "memory");
+            la_tlb_prefill_kernel();
+            return;                    /* 不前进 ERA：重试原指令 */
+        }
+        if ((pte & PTE_V) && !(pte & PTE_D)) {
+            /* 非 COW 的只读页（保护页等）：直接补 D 后重试 */
+            la_set_pte(la_pgd_root, va, pte | PTE_D);
+            __asm__ volatile("invtlb 0, $zero, $zero" ::: "memory");
+            la_tlb_prefill_kernel();
+            return;
+        }
     }
 
     /*
@@ -1363,10 +1665,16 @@ void la_trap_c(void)
         (ecode == 1 || ecode == 2 || ecode == 3)) {
         uint64 badv = tf[TF_BADV];
         uint64 va = badv & ~(PAGE_SIZE - 1);
+        int demand = 0;
 
-        if (badv < USER_STACK_TOP &&
-            badv + 8 * 1024 * 1024ULL >= USER_STACK_TOP &&
-            la_pte_lookup(la_pgd_root, va) == 0) {
+        if (la_pte_lookup(la_pgd_root, va) == 0) {
+            if (badv < USER_STACK_TOP &&
+                badv + 8 * 1024 * 1024ULL >= USER_STACK_TOP)
+                demand = 1;
+            else if (la_vm_is_lazy(va))
+                demand = 1;
+        }
+        if (demand) {
             uint64 pa = pmm_alloc_page();
 
             if (pa) {
@@ -1391,5 +1699,5 @@ void la_trap_c(void)
     uart_puthex(tf[TF_BADV]);
 
     uart_puts("\n");
-    proc_exit(tf, 139);
+    proc_fault_exit(tf, 139);
 }
