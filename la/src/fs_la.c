@@ -83,7 +83,15 @@ static uint64 mmap_top[LA_MAX_PROCS];
  */
 static char la_test_root[16];
 
-#define BRK_BASE   0x140000000UL
+/*
+ * 官方 basic/brk 测例用 32 位整数打印并回传 program break（RV 侧
+ * 基准值 0x20000000），所以初始 break 必须落在 4GB 以下。LA 的 PIE
+ * 主程序加载在 0x120000000，ELF 末尾的 brk_end 截断后会让测例拿到
+ * 0x20003000 再传给 brk；这里把 >=4GB 的初始 break 统一落到 1GB
+ * 的空闲窗口（0x40000000~0x50000000，避开栈 0x30000000 和 PIE）。
+ */
+#define BRK_BASE   0x40000000UL
+#define BRK_32BIT_LIMIT 0x100000000UL
 #define MMAP_BASE  0x200000000UL
 #define MMAP_LIMIT (MMAP_BASE + 0x40000000UL)   /* 1GB 虚拟窗口 */
 
@@ -263,6 +271,8 @@ void fs_la_set_brk(uint64 v)
 {
     int pi = proc_owner_index();
 
+    if (v == 0 || v >= BRK_32BIT_LIMIT)
+        v = BRK_BASE;
     brk_cur[pi] = v;
     brk_base_tab[pi] = v;
 }

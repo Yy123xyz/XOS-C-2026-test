@@ -98,6 +98,8 @@ static long sys_watchdog(long seconds, long global)
     return sc5(1023, seconds, global, 0, 0);
 }
 
+static int wait_bounded(int pid, int *st, long sec);
+
 /* 内核侧清理：杀光 runner 之外的残留进程并回收测试留下的 memfs 文件 */
 static long sys_sweep(void)
 {
@@ -169,7 +171,8 @@ static void run_variant(const char *root, const char *suffix)
 {
     int i, pid;
 
-    sys_watchdog(300, 0);              /* basic 一组 5 分钟上限 */
+    /* 不用内核虚拟时间看门狗：icount 下 rdtime 与墙钟不等价，且每组
+     * 由 runner 自己的 wait_bounded 超时 kill 子进程后继续。 */
 
     /* 目录不存在就跳过这个变体 */
     app(dir, root);
@@ -213,7 +216,7 @@ static void run_variant(const char *root, const char *suffix)
         }
         if (pid > 0) {
             int st = 0;
-            sys_wait4(pid, &st, 0);
+            wait_bounded(pid, &st, 15);
         }
     }
 
@@ -232,7 +235,6 @@ static void run_lua(const char *root, const char *suffix)
 {
     int i, pid;
 
-    sys_watchdog(180, 0);
     if (sys_chdir(root) < 0) {
         puts("LA SKIP lua");
         puts(suffix);
@@ -266,7 +268,7 @@ static void run_lua(const char *root, const char *suffix)
             sys_exit(127);
         }
         if (pid > 0)
-            sys_wait4(pid, &st, 0);
+            wait_bounded(pid, &st, 15);
         puts("testcase lua ");
         puts(lua_tests[i]);
         puts(((st >> 8) == 0) ? " success\n" : " fail\n");
@@ -289,7 +291,11 @@ static void run_busybox(const char *root, const char *suffix)
     int pid, st = 0;
 
     (void)suffix;
-    sys_watchdog(300, 0);
+    /*
+     * getdents64 修好后 du/find 会真正遍历完整 LTP 目录树，原先 300s
+     * 看门狗会在 busybox-musl 的 find 处把整机 poweroff；现在只由
+     * runner 的 wait_bounded 超时杀子进程并继续下一组。
+     */
     if (sys_chdir(root) < 0)
         return;
 
@@ -309,7 +315,7 @@ static void run_busybox(const char *root, const char *suffix)
         sys_exit(127);
     }
     if (pid > 0)
-        sys_wait4(pid, &st, 0);
+        wait_bounded(pid, &st, 360);
     sys_sweep();
 }
 
@@ -324,9 +330,6 @@ static void run_group_script(const char *root, const char *name, long budget_sec
 {
     int pid, st = 0;
 
-    /* 内核看门狗只做兜底：比 runner 自己的超时晚 30s，避免在 runner
-     * 准备 kill 掉卡死子进程时先整体 poweroff，把下一组也带走。 */
-    sys_watchdog(budget_sec + 30, 0);
     if (sys_chdir(root) < 0)
         return;
     if (sys_faccessat(name) < 0)
@@ -422,6 +425,45 @@ static long now_sec(void)
     tv[1] = 0;
     sys_gettimeofday(tv);
     return tv[0];
+}
+
+/*
+ * 限时等待子进程；超时只杀这个子进程并 sweep 残留孤儿，绝不靠内核
+ * 看门狗 poweroff 整机，避免一个测例/一组拖死后面所有组。
+ */
+static int wait_bounded(int pid, int *st, long sec)
+{
+    unsigned long set = 1UL << 16;   /* SIGCHLD */
+    long start = now_sec();
+
+    for (;;) {
+        long ts[2];
+
+        if (sys_wait4(pid, st, 1) == pid)
+            return 0;
+        if (now_sec() - start >= sec) {
+            sys_kill(pid, 9);
+            for (;;) {
+                if (sys_wait4(pid, st, 1) == pid)
+                    break;
+                if (now_sec() - start >= sec + 5) {
+                    if (st)
+                        *st = 9 << 8;
+                    break;
+                }
+                ts[0] = 1;
+                ts[1] = 0;
+                sys_sigtimedwait(&set, 0, ts);
+            }
+            sys_sweep();
+            if (st && (st[0] & 0x7f) == 0)
+                *st = 9 << 8;
+            return -1;
+        }
+        ts[0] = 1;
+        ts[1] = 0;
+        sys_sigtimedwait(&set, 0, ts);
+    }
 }
 
 static void ltp_run_one(const char *root, const char *name)
@@ -580,7 +622,6 @@ static void run_ltp_dir(const char *root, long budget_sec)
     if (fd < 0)
         return;
 
-    sys_watchdog(budget_sec + 120, 0);
     puts("[ltp] enter ");
     puts(root);
     puts("\n");
@@ -616,9 +657,14 @@ void _start(void)
      * 也不会把评测机的 LA 轮拖到超时（超时会把整轮判 0）。
      */
     puts("LA RUNNER START\n");
-    /* 各组预算之和 6480s；全局兜底留到 6900s（平台 QEMU 超时 7200s），
-     * 保证不会因全局看门狗提前 poweroff 把最后一组 lmbench 带走。 */
-    sys_watchdog(6900, 1);
+    /*
+     * 平台 QEMU 超时是墙钟 7200s，而 -icount 下 rdtime 是虚拟时间
+     * （8ns/指令），两者不再等价；再用 6900s 虚拟时间的全局看门狗
+     * 可能在墙钟还有余量时提前 poweroff。runner 正常结束会由
+     * proc_exit(pid 1) 关机，异常则交给平台 7200s 墙钟兜底，因此
+     * 这里关闭全局虚拟时间看门狗（0=禁用）。
+     */
+    sys_watchdog(0, 1);
 
     /* 与官方 run-all.sh 一致：每组先 glibc 再 musl，保证一组出问题
      * 时另一列的基础组已经拿到分。 */

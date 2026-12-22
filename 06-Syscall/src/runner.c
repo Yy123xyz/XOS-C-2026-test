@@ -19,7 +19,7 @@
  * lmbench 240 + iozone 2×600 + ltp 300 + cyclictest ≈ 1750s。
  * 以前 420s 会让两次 iozone 直接吃光预算，lmbench/ltp 被整组跳过。
  */
-#define TOTAL_BUDGET_SEC 6000ULL
+#define TOTAL_BUDGET_SEC 4200ULL
 #define TIMEBASE_HZ 10000000ULL
 
 /* 不同组给不同的时间片：libc-test 测点最多、最值得多跑一会 */
@@ -45,12 +45,15 @@ static uint64 script_limit_sec(const char *name)
     if (strcmp(name, "lmbench_testcode.sh") == 0)
         return 240;
     /*
-     * ltp 是分数绝对大头：平台按每个用例 Summary 里的 passed 计数给分
-     * （第一名 LTP 约 1.28 万分）。glibc/musl 两个镜像各给 2400s，
-     * 加上其它组的 ~1240s，整轮 ≈ 100 分钟，小于 qemu.timeout=7200s。
+     * ltp 是分数绝对大头：平台按每个用例 Summary 里的 passed 计数给分，
+     * 但平台 QEMU 超时是 7200s 墙钟，而这里 r_time 在 -icount 下是
+     * 虚拟时间（8ns/指令），两者不等价。之前 glibc/musl 各 2400s
+     * 虚拟时间让 glibc 独占大部分墙钟、musl 只剩 a-c 段；现在对半
+     * 分成 1200s，并配合 15s 单用例看门狗压缩卡死用例耗时，目标
+     * 两个变体都能跑到更完整。
      */
     if (strcmp(name, "ltp_testcode.sh") == 0)
-        return 2400;
+        return 1200;
     /*
      * iozone 一次要跑 8 组（自动 4MB + 7 组 -t 4）。平台实测每个
      * -t 4 子组约 50-70s，7 组约 420s；240s 只能跑一半，给 600s。
@@ -667,7 +670,12 @@ static void run_script_item(int i)
     const char *name = script_names[i];
     const char *dir = script_dirs[i];
 
-    script_watchdog_sec = (strcmp(name, "ltp_testcode.sh") == 0) ? 45 : 0;
+    /*
+     * LTP 单个用例/helper 15s 没结束就杀：真实通过用例在 RV TCG 下
+     * 通常 <2s，30/45s 的等待几乎全花在必然超时的失败用例和卡死
+     * helper 上，2400s 预算只能跑到 float_*，后半字母表完全轮不到。
+     */
+    script_watchdog_sec = (strcmp(name, "ltp_testcode.sh") == 0) ? 15 : 0;
 
     /*
      * 评分表里 libctest 只有 musl 列（glibc 两列是 "-"），
