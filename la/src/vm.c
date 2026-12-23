@@ -158,11 +158,7 @@ static int la_lookup_interp(const char *prog, const char *interp,
 
 static void page_zero(uint64 pa)
 {
-    uint8 *p = (uint8 *)pa;
-    uint64 i;
-
-    for (i = 0; i < PAGE_SIZE; i++)
-        p[i] = 0;
+    memset((void *)pa, 0, PAGE_SIZE);
 }
 
 static uint64 new_table(void)
@@ -324,16 +320,13 @@ void la_copy_user(void *dst, uint64 uva, uint64 len)
         uint64 pa = la_va_to_pa(uva);
         uint64 off = uva & (PAGE_SIZE - 1);
         uint64 n = PAGE_SIZE - off;
-        uint64 i;
 
         if (n > len)
             n = len;
         if (!pa) {          /* 未映射：用 0 填充，避免内核异常 */
-            for (i = 0; i < n; i++)
-                d[i] = 0;
+            memset(d, 0, n);
         } else {
-            for (i = 0; i < n; i++)
-                d[i] = ((uint8 *)pa)[i];
+            memcpy(d, (const void *)pa, n);
         }
         d += n;
         uva += n;
@@ -366,16 +359,26 @@ static uint64 load_elf(uint64 root, const uint8 *img, uint64 size)
         end = ph->vaddr + ph->memsz;
         for (; v < end; v += PAGE_SIZE) {
             uint64 pa = pmm_alloc_page();
-            uint64 k;
 
             page_zero(pa);
-            for (k = 0; k < PAGE_SIZE; k++) {
-                uint64 va = v + k;
+            {
+                uint64 fstart = ph->vaddr;
+                uint64 fend = ph->vaddr + ph->filesz;
+                uint64 iend = ph->vaddr + ph->memsz;
+                uint64 s, e;
 
-                if (va >= ph->vaddr && va < ph->vaddr + ph->filesz &&
-                    ph->offset + (va - ph->vaddr) < size)
-                    ((uint8 *)pa)[k] =
-                        img[ph->offset + (va - ph->vaddr)];
+                if (fend > iend)
+                    fend = iend;
+                if (ph->filesz == 0 || ph->offset >= size) {
+                    fend = ph->vaddr;
+                } else if (size - ph->offset < fend - ph->vaddr) {
+                    fend = ph->vaddr + (size - ph->offset);
+                }
+                s = (v > fstart) ? v : fstart;
+                e = (v + PAGE_SIZE < fend) ? v + PAGE_SIZE : fend;
+                if (s < e)
+                    memcpy((uint8 *)pa + (s - v),
+                           img + ph->offset + (s - ph->vaddr), e - s);
             }
             la_map_page(root, v, pa, 3, 1);
         }
@@ -718,10 +721,8 @@ static void la_cow_make_writable(uint64 va)
         uint64 old = pte & PTE_PA_MASK;
         uint64 npa = pmm_alloc_page();
         uint64 npte;
-        uint64 i;
 
-        for (i = 0; i < PAGE_SIZE; i++)
-            ((uint8 *)npa)[i] = ((uint8 *)old)[i];
+        memcpy((void *)npa, (const void *)old, PAGE_SIZE);
         npte = (pte & ~(PTE_PA_MASK | PTE_COW | PTE_D)) |
                (npa & PTE_PA_MASK) | PTE_D;
         la_set_pte(la_pgd_root, page, npte);
@@ -748,11 +749,8 @@ static void la_prepare_user_write(uint64 va)
         return;
     {
         uint64 pa = pmm_alloc_page();
-        uint8 *q = (uint8 *)pa;
-        uint64 i;
 
-        for (i = 0; i < PAGE_SIZE; i++)
-            q[i] = 0;
+        memset((void *)pa, 0, PAGE_SIZE);
         la_map_page(la_pgd_root, page, pa, 3, 0);
         __asm__ volatile("invtlb 0, $zero, $zero" ::: "memory");
         la_tlb_prefill_kernel();
@@ -761,21 +759,29 @@ static void la_prepare_user_write(uint64 va)
 
 void la_put_user(uint64 uva, uint64 val, int len)
 {
-    int i;
-    uint64 last_page = ~0ULL;
+    int done = 0;
 
-    for (i = 0; i < len; i++) {
-        uint64 va = uva + (uint64)i;
-        uint64 page = va & ~(PAGE_SIZE - 1);
+    while (done < len) {
+        uint64 va = uva + (uint64)done;
+        uint64 off = va & (PAGE_SIZE - 1);
+        uint64 n = PAGE_SIZE - off;
         uint64 pa;
+        uint64 k;
 
-        if (page != last_page) {
-            la_prepare_user_write(va);
-            last_page = page;
-        }
+        if (n > (uint64)(len - done))
+            n = (uint64)(len - done);
+        la_prepare_user_write(va);
         pa = la_va_to_pa(va);
-        if (pa)
-            *(unsigned char *)pa = (unsigned char)(val >> (8 * i));
+        if (pa) {
+            uint8 *d = (uint8 *)pa;
+
+            for (k = 0; k < n; k++) {
+                int sh = 8 * (done + (int)k);
+
+                d[k] = (sh < 64) ? (uint8)(val >> sh) : 0;
+            }
+        }
+        done += (int)n;
     }
 }
 
@@ -787,18 +793,13 @@ void la_put_user_buf(uint64 uva, const void *src, uint64 len)
         uint64 pa;
         uint64 off = uva & (PAGE_SIZE - 1);
         uint64 n = PAGE_SIZE - off;
-        uint64 i;
 
         la_prepare_user_write(uva);
         pa = la_va_to_pa(uva);
         if (n > len)
             n = len;
-        if (pa) {
-            uint8 *d = (uint8 *)pa;
-
-            for (i = 0; i < n; i++)
-                d[i] = s[i];
-        }
+        if (pa)
+            memcpy((void *)pa, s, n);
         s += n;
         uva += n;
         len -= n;
@@ -908,13 +909,28 @@ int la_user_ok(uint64 uva)
 uint64 la_get_user(uint64 uva, int len)
 {
     uint64 v = 0;
-    int i;
+    int done = 0;
 
-    for (i = 0; i < len; i++) {
-        uint64 pa = la_va_to_pa(uva + i);
+    while (done < len) {
+        uint64 va = uva + (uint64)done;
+        uint64 off = va & (PAGE_SIZE - 1);
+        uint64 pa = la_va_to_pa(va);
+        uint64 n = PAGE_SIZE - off;
+        uint64 k;
 
-        if (pa)
-            v |= (uint64)(*(unsigned char *)pa) << (8 * i);
+        if (n > (uint64)(len - done))
+            n = (uint64)(len - done);
+        if (pa) {
+            const uint8 *p = (const uint8 *)pa;
+
+            for (k = 0; k < n; k++) {
+                int sh = 8 * (done + (int)k);
+
+                if (sh < 64)
+                    v |= (uint64)p[k] << sh;
+            }
+        }
+        done += (int)n;
     }
     return v;
 }

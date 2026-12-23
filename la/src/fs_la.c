@@ -87,10 +87,11 @@ static char la_test_root[16];
  * 官方 basic/brk 测例用 32 位整数打印并回传 program break（RV 侧
  * 基准值 0x20000000），所以初始 break 必须落在 4GB 以下。LA 的 PIE
  * 主程序加载在 0x120000000，ELF 末尾的 brk_end 截断后会让测例拿到
- * 0x20003000 再传给 brk；这里把 >=4GB 的初始 break 统一落到 1GB
- * 的空闲窗口（0x40000000~0x50000000，避开栈 0x30000000 和 PIE）。
+ * 0x20003000 再传给 brk；这里把 >=4GB 的初始 break 统一落到
+ * 0x10000000（256MB）的空闲窗口，避开 basic 的 0x1000、栈
+ * 0x30000000、SHM 0x28000000 和 PIE 主程序。
  */
-#define BRK_BASE   0x40000000UL
+#define BRK_BASE   0x10000000UL
 #define BRK_32BIT_LIMIT 0x100000000UL
 #define MMAP_BASE  0x200000000UL
 #define MMAP_LIMIT (MMAP_BASE + 0x40000000UL)   /* 1GB 虚拟窗口 */
@@ -367,13 +368,9 @@ void fs_la_kill_proc(int idx)
 
 static void copy_raw(char *dst, uint64 uva, int max)
 {
-    int i;
-
-    for (i = 0; i < max - 1; i++) {
-        dst[i] = (char)la_get_user(uva + i, 1);
-        if (!dst[i])
-            return;
-    }
+    /* 一次按页批量拷贝再找 NUL：以前每字节 la_get_user 都要走三级
+     * 页表，busybox find/LTP 的每次 stat/open 路径解析都白烧指令。 */
+    la_copy_user(dst, uva, (uint64)(max - 1));
     dst[max - 1] = 0;
 }
 
@@ -383,17 +380,26 @@ static void copy_raw(char *dst, uint64 uva, int max)
  */
 static int copy_raw_chk(char *dst, uint64 uva, int max)
 {
-    int i;
+    int done = 0;
 
     if (!la_user_ok(uva))
         return -14;
-    for (i = 0; i < max - 1; i++) {
-        if (((uva + (uint64)i) & (PAGE_SIZE - 1)) == 0 && i &&
-            !la_user_ok(uva + (uint64)i))
+    while (done < max - 1) {
+        uint64 va = uva + (uint64)done;
+        uint64 off = va & (PAGE_SIZE - 1);
+        uint64 chunk = PAGE_SIZE - off;
+        uint64 k;
+
+        if (chunk > (uint64)(max - 1 - done))
+            chunk = (uint64)(max - 1 - done);
+        if (done && !la_user_ok(va))
             return -14;
-        dst[i] = (char)la_get_user(uva + i, 1);
-        if (!dst[i])
-            return 0;
+        la_copy_user(dst + done, va, chunk);
+        for (k = 0; k < chunk; k++) {
+            if (!dst[done + (int)k])
+                return 0;
+        }
+        done += (int)chunk;
     }
     dst[max - 1] = 0;
     return -36;
@@ -740,12 +746,10 @@ static struct mem_node *mem_create(const char *path, int isdir)
 static uint64 mem_new_page(void)
 {
     uint64 p = pmm_alloc_page();
-    unsigned char *q = (unsigned char *)p;
 
     if (!p)
         return 0;
-    for (uint64 i = 0; i < PAGE_SIZE; i++)
-        q[i] = 0;
+    memset((void *)p, 0, PAGE_SIZE);
     return p;
 }
 
@@ -1429,8 +1433,8 @@ long fs_la_read(int fd, uint64 buf_uva, uint64 len)
     if (f[fd].kind == LA_FD_ZERO) {
         if (len > sizeof(bounce))
             len = sizeof(bounce);
-        for (i = 0; i < len; i++)
-            la_put_user(buf_uva + i, 0, 1);
+        memset(bounce, 0, (uint32)len);
+        la_put_user_buf(buf_uva, bounce, len);
         return (long)len;
     }
     if (f[fd].kind == LA_FD_SOCK)
@@ -1446,12 +1450,19 @@ long fs_la_read(int fd, uint64 buf_uva, uint64 len)
         }
         if (len > (uint64)pp->count)
             len = (uint64)pp->count;
-        for (i = 0; i < len; i++) {
-            unsigned char c = pp->buf[pp->rpos];
+        {
+            uint64 done = 0;
 
-            pp->rpos = (pp->rpos + 1) % PIPE_SIZE;
-            pp->count--;
-            la_put_user(buf_uva + i, c, 1);
+            while (done < len) {
+                uint64 chunk = PIPE_SIZE - (uint64)pp->rpos;
+
+                if (chunk > len - done)
+                    chunk = len - done;
+                la_put_user_buf(buf_uva + done, pp->buf + pp->rpos, chunk);
+                pp->rpos = (pp->rpos + (int)chunk) % PIPE_SIZE;
+                pp->count -= (int)chunk;
+                done += chunk;
+            }
         }
         proc_wake_blocked();
         return (long)len;
@@ -1467,8 +1478,7 @@ long fs_la_read(int fd, uint64 buf_uva, uint64 len)
         n = (uint64)ext4_read(f[fd].ino, f[fd].off, bounce, (uint32)len);
         if ((int)n < 0)
             return -5;
-        for (i = 0; i < n; i++)
-            la_put_user(buf_uva + i, bounce[i], 1);
+        la_put_user_buf(buf_uva, bounce, n);
         f[fd].off += n;
         return (long)n;
     }
@@ -1494,8 +1504,8 @@ long fs_la_read(int fd, uint64 buf_uva, uint64 len)
                 if (q) {
                     la_put_user_buf(buf_uva + done, q, chunk);
                 } else {
-                    for (i = 0; i < chunk; i++)
-                        la_put_user(buf_uva + done + i, 0, 1);
+                    memset(bounce, 0, (uint32)chunk);
+                    la_put_user_buf(buf_uva + done, bounce, chunk);
                 }
                 done += chunk;
             }
@@ -1515,8 +1525,19 @@ long fs_la_write(int fd, uint64 buf_uva, uint64 len)
         return -9;
 
     if (f[fd].kind == LA_FD_CONSOLE) {
-        for (i = 0; i < len; i++)
-            uart_putc((char)la_get_user(buf_uva + i, 1));
+        static unsigned char cbuf[512] __attribute__((aligned(16)));
+        uint64 done = 0;
+
+        while (done < len) {
+            uint64 chunk = len - done;
+
+            if (chunk > sizeof(cbuf))
+                chunk = sizeof(cbuf);
+            la_copy_user(cbuf, buf_uva + done, chunk);
+            for (i = 0; i < chunk; i++)
+                uart_putc((char)cbuf[i]);
+            done += chunk;
+        }
         return (long)len;
     }
     if (f[fd].kind == LA_FD_NULL || f[fd].kind == LA_FD_ZERO)
@@ -1540,12 +1561,21 @@ long fs_la_write(int fd, uint64 buf_uva, uint64 len)
             }
             if ((uint64)space > len - done)
                 space = (int)(len - done);
-            for (i = 0; i < (uint64)space; i++) {
-                unsigned char c = (unsigned char)la_get_user(buf_uva + done + i, 1);
+            {
+                uint64 off = 0, rem = (uint64)space;
 
-                pp->buf[pp->wpos] = c;
-                pp->wpos = (pp->wpos + 1) % PIPE_SIZE;
-                pp->count++;
+                while (rem) {
+                    uint64 chunk = PIPE_SIZE - (uint64)pp->wpos;
+
+                    if (chunk > rem)
+                        chunk = rem;
+                    la_copy_user(pp->buf + pp->wpos,
+                                 buf_uva + done + off, chunk);
+                    pp->wpos = (pp->wpos + (int)chunk) % PIPE_SIZE;
+                    pp->count += (int)chunk;
+                    off += chunk;
+                    rem -= chunk;
+                }
             }
             done += (uint64)space;
         }
@@ -1650,11 +1680,7 @@ static void fill_stat_mem(struct kstat_la *st, uint32 ino, int isdir,
 
 static void put_stat(uint64 uva, struct kstat_la *st)
 {
-    unsigned char *p = (unsigned char *)st;
-    uint64 i;
-
-    for (i = 0; i < sizeof(*st); i++)
-        la_put_user(uva + i, p[i], 1);
+    la_put_user_buf(uva, st, sizeof(*st));
 }
 
 long fs_la_fstat(int fd, uint64 st_uva)
@@ -1757,8 +1783,9 @@ static long put_statx(uint64 uva, uint32 ino, int isdir, uint64 size,
         st.ctime_sec = m->mtime_sec;
         st.ctime_nsec = (uint32)m->mtime_nsec;
     }
-    for (i = 0; i < sizeof(st); i++)
-        la_put_user(uva + i, p[i], 1);
+    (void)p;
+    (void)i;
+    la_put_user_buf(uva, &st, sizeof(st));
     return 0;
 }
 
@@ -1812,8 +1839,9 @@ long fs_la_statx(int dirfd, uint64 path_uva, int flags, uint32 mask,
         st.stx_nlink = 1;
         st.stx_mode = 0020666;
         st.stx_ino = 1;
-        for (i = 0; i < sizeof(st); i++)
-            la_put_user(stx_uva + i, p[i], 1);
+        (void)p;
+        (void)i;
+        la_put_user_buf(stx_uva, &st, sizeof(st));
         return 0;
     }
     m = mem_find(path);
@@ -2153,8 +2181,7 @@ out:
         f[fd].off += (uint64)c.emitted;
     else
         f[fd].off = (uint64)c.index;
-    for (i = 0; i < (uint64)c.used; i++)
-        la_put_user(buf_uva + i, bounce[i], 1);
+    la_put_user_buf(buf_uva, bounce, (uint64)c.used);
     return c.used;
 }
 
@@ -2637,8 +2664,8 @@ long fs_la_getcwd(uint64 buf_uva, uint64 len)
 
     if (len < n)
         return -34;
-    for (i = 0; i < n; i++)
-        la_put_user(buf_uva + i, (unsigned char)c[i], 1);
+    (void)i;
+    la_put_user_buf(buf_uva, c, n);
     return (long)n;
 }
 
@@ -3151,8 +3178,7 @@ static void map_anon_pages(uint64 va, uint64 len)
             continue;
         pa = pmm_alloc_page();
         p = (unsigned char *)pa;
-        for (i = 0; i < PAGE_SIZE; i++)
-            p[i] = 0;
+        memset(p, 0, PAGE_SIZE);
         la_map_page(la_pgd_root, v, pa, 3, 1);
     }
     __asm__ volatile("invtlb 0, $zero, $zero" ::: "memory");
@@ -3283,19 +3309,13 @@ uint64 fs_la_mmap(uint64 addr, uint64 len, uint64 prot, uint64 flags,
 
             while (done < len && (off + done) < f[fd].size) {
                 uint64 chunk = len - done;
-                uint64 i;
 
                 if (chunk > sizeof(tmp))
                     chunk = sizeof(tmp);
                 if ((int64)ext4_read(f[fd].ino, off + done, tmp,
                                      (uint32)chunk) < 0)
                     break;
-                for (i = 0; i < chunk; i++) {
-                    uint64 pa = la_va_to_pa(va + done + i);
-
-                    if (pa)
-                        *(unsigned char *)pa = tmp[i];
-                }
+                la_put_user_buf(va + done, tmp, chunk);
                 done += chunk;
             }
         } else if (f[fd].used && f[fd].kind == LA_FD_MEM) {
@@ -3303,13 +3323,17 @@ uint64 fs_la_mmap(uint64 addr, uint64 len, uint64 prot, uint64 flags,
             uint64 done = 0;
 
             while (done < len && off + done < m->size) {
-                uint64 pa = la_va_to_pa(va + done);
-                unsigned char *q =
-                    mem_data(m, (uint32)(off + done), 0);
+                uint64 o = off + done;
+                uint64 chunk = PAGE_SIZE - (o & (PAGE_SIZE - 1));
+                unsigned char *q = mem_data(m, (uint32)o, 0);
 
-                if (pa && q)
-                    *(unsigned char *)pa = *q;
-                done++;
+                if (chunk > len - done)
+                    chunk = len - done;
+                if (chunk > m->size - o)
+                    chunk = m->size - o;
+                if (q)
+                    la_put_user_buf(va + done, q, chunk);
+                done += chunk;
             }
         }
     }

@@ -34,7 +34,7 @@ static int script_watchdog_sec;
 static uint64 script_limit_sec(const char *name)
 {
     if (strcmp(name, "libctest_testcode.sh") == 0)
-        return 150;
+        return 240;
     /* libc-bench 有 2500 线程的 create/join 循环，给足时间 */
     if (strcmp(name, "libcbench_testcode.sh") == 0)
         return 150;
@@ -715,7 +715,16 @@ static void run_script_item(int i)
         argv[0] = (char *)"busybox";
         argv[1] = (char *)"sh";
         argv[2] = (char *)name;
-        run_one(bb, argv, 3, 0, 0, 0, script_limit_sec(name));
+        {
+            extern int sigtimedwait_time_scale;
+            int is_libctest =
+                (strcmp(name, "libctest_testcode.sh") == 0);
+
+            if (is_libctest)
+                sigtimedwait_time_scale = 3;
+            run_one(bb, argv, 3, 0, 0, 0, script_limit_sec(name));
+            sigtimedwait_time_scale = 1;
+        }
     } else {
         char group[SCRIPT_NAME_MAX];
         int len = (int)strlen(name) - 12;

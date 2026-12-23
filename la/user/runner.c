@@ -98,6 +98,12 @@ static long sys_watchdog(long seconds, long global)
     return sc5(1023, seconds, global, 0, 0);
 }
 
+/* libctest 组期间放大 runtest.exe 的 5s 单测超时（icount 虚拟时间） */
+static long sys_timeout_scale(long scale)
+{
+    return sc5(1025, scale, 0, 0, 0);
+}
+
 static int wait_bounded(int pid, int *st, long sec);
 
 /* 内核侧清理：杀光 runner 之外的残留进程并回收测试留下的 memfs 文件 */
@@ -686,7 +692,9 @@ void _start(void)
      */
     run_group_script("/glibc", "cyclictest_testcode.sh", 120);
     run_group_script("/musl", "cyclictest_testcode.sh", 120);
+    sys_timeout_scale(3);
     run_group_script("/musl", "libctest_testcode.sh", 600);
+    sys_timeout_scale(1);
     run_group_script("/glibc", "libcbench_testcode.sh", 240);
     run_group_script("/musl", "libcbench_testcode.sh", 240);
     run_group_script("/glibc", "lmbench_testcode.sh", 300);

@@ -876,13 +876,7 @@ static void kstr_copy(char *dst, const char *src, int max)
 
 static int copy_str_u64(char *dst, uint64 uva, int max)
 {
-    int i;
-
-    for (i = 0; i < max - 1; i++) {
-        dst[i] = (char)la_get_user(uva + i, 1);
-        if (!dst[i])
-            return 0;
-    }
+    la_copy_user(dst, uva, (uint64)(max - 1));
     dst[max - 1] = 0;
     return 0;
 }
@@ -903,26 +897,27 @@ static uint64 build_user_stack(uint64 root, uint64 entry, uint64 phdr_va,
     /* 16 字节 AT_RANDOM 数据 */
     top -= 16;
     rnd_va = top;
-    for (i = 0; i < 16; i++)
-        la_put_user(top + i, (uint64)(0x5a + i), 1);
+    {
+        unsigned char rnd[16];
+
+        for (i = 0; i < 16; i++)
+            rnd[i] = (unsigned char)(0x5a + i);
+        la_put_user_buf(top, rnd, 16);
+    }
 
     /* 字符串（从高地址往下放） */
     for (i = envc - 1; i >= 0; i--) {
         int n = (int)strlen(envs[i]) + 1;
-        int k;
 
         top -= (uint64)n;
-        for (k = 0; k < n; k++)
-            la_put_user(top + k, (uint64)(unsigned char)envs[i][k], 1);
+        la_put_user_buf(top, envs[i], (uint64)n);
         envp[i] = top;
     }
     for (i = argc - 1; i >= 0; i--) {
         int n = (int)strlen(args[i]) + 1;
-        int k;
 
         top -= (uint64)n;
-        for (k = 0; k < n; k++)
-            la_put_user(top + k, (uint64)(unsigned char)args[i][k], 1);
+        la_put_user_buf(top, args[i], (uint64)n);
         argp[i] = top;
     }
 
@@ -1006,11 +1001,7 @@ int proc_exec(volatile uint64 *tf, uint64 path_uva, uint64 argv_uva,
     int phnum = 0, phent = 0;
     int argc = 0, envc = 0, i;
 
-    for (i = 0; i < 127; i++) {
-        path[i] = (char)la_get_user(path_uva + i, 1);
-        if (!path[i])
-            break;
-    }
+    la_copy_user(path, path_uva, 127);
     path[127] = 0;
 
     /* execve 的路径可能是相对的（busybox 脚本里的 ./busybox、./lua），

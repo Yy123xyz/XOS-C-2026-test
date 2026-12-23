@@ -46,8 +46,19 @@ static uint32 desc_size;
 static uint32 inode_size;
 
 static uint8 disk_tmp[2048];
-static uint8 blk_cache[EXT4_MAX_BLOCK_SIZE] __attribute__((aligned(16)));
-static uint64 blk_cache_pblock = ~0ULL;
+/*
+ * 16 路直接映射块缓存：busybox find/LTP 目录遍历会对同一目录块、
+ * inode 表块反复做 virtio 读；旧实现只有一个 4KB 缓存，跨块互相
+ * 踢掉，在 icount 下虚钟按指令数走，每次 virtio 轮询都白烧时间，
+ * 300s 看门狗就是被 busybox-musl 的 find 拖到的。
+ */
+#define EXT4_BLK_CACHE_SLOTS 16
+static uint8 blk_cache[EXT4_BLK_CACHE_SLOTS][EXT4_MAX_BLOCK_SIZE]
+    __attribute__((aligned(16)));
+static uint64 blk_cache_pblock[EXT4_BLK_CACHE_SLOTS];
+#define EXT4_INODE_CACHE_SLOTS 16
+static uint32 inode_cache_ino[EXT4_INODE_CACHE_SLOTS];
+static uint8 inode_cache[EXT4_INODE_CACHE_SLOTS][EXT4_MAX_INODE_SIZE];
 static uint8 extent_node[EXT4_MAX_BLOCK_SIZE] __attribute__((aligned(16)));
 static uint8 indirect_buf[EXT4_MAX_BLOCK_SIZE] __attribute__((aligned(16)));
 static uint8 data_block[EXT4_MAX_BLOCK_SIZE] __attribute__((aligned(16)));
@@ -83,14 +94,15 @@ static int disk_read_bytes(uint64 off, void *buf, uint32 len)
 static int read_block(uint64 pblock, void *buf)
 {
     uint64 off = pblock * (uint64)block_size;
+    int slot = (int)(pblock % EXT4_BLK_CACHE_SLOTS);
 
-    if (pblock != blk_cache_pblock) {
-        if (virtio_blk_read(off / VIRTIO_SECTOR_SIZE, blk_cache,
+    if (blk_cache_pblock[slot] != pblock) {
+        if (virtio_blk_read(off / VIRTIO_SECTOR_SIZE, blk_cache[slot],
                             block_size / VIRTIO_SECTOR_SIZE) != 0)
             return -1;
-        blk_cache_pblock = pblock;
+        blk_cache_pblock[slot] = pblock;
     }
-    memcpy(buf, blk_cache, block_size);
+    memcpy(buf, blk_cache[slot], block_size);
     return 0;
 }
 
@@ -106,17 +118,35 @@ static int read_inode(uint32 ino, uint8 *out)
     uint64 gdt_off, table, off;
     uint8 gd[64];
     uint32 read_len;
+    int islot, dlen;
+    uint64 gdt_block, gdt_inblock;
 
     if (!ext4_ready || ino == 0 || ino > inodes_count)
         return -1;
+
+    islot = (int)(ino % EXT4_INODE_CACHE_SLOTS);
+    if (inode_cache_ino[islot] == ino) {
+        memcpy(out, inode_cache[islot], EXT4_MAX_INODE_SIZE);
+        return 0;
+    }
 
     group = (ino - 1) / inodes_per_group;
     index = (ino - 1) % inodes_per_group;
 
     gdt_off = (uint64)(first_data_block + 1) * block_size +
               (uint64)group * desc_size;
-    if (disk_read_bytes(gdt_off, gd, desc_size > sizeof(gd) ? sizeof(gd) : desc_size) != 0)
+    dlen = desc_size > (int)sizeof(gd) ? (int)sizeof(gd) : (int)desc_size;
+    gdt_block = gdt_off / block_size;
+    gdt_inblock = gdt_off % block_size;
+    if (gdt_inblock + (uint64)dlen <= block_size) {
+        uint8 *gblk = extent_node;
+
+        if (read_block(gdt_block, gblk) != 0)
+            return -1;
+        memcpy(gd, gblk + gdt_inblock, (uint32)dlen);
+    } else if (disk_read_bytes(gdt_off, gd, (uint32)dlen) != 0) {
         return -1;
+    }
 
     table = le32(gd + GD_INODE_TABLE_LO);
     if (desc_size >= 64)
@@ -125,10 +155,24 @@ static int read_inode(uint32 ino, uint8 *out)
     off = table * block_size + (uint64)index * inode_size;
     read_len = inode_size > EXT4_MAX_INODE_SIZE ? EXT4_MAX_INODE_SIZE : inode_size;
 
-    if (disk_read_bytes(off, out, read_len) != 0)
-        return -1;
+    {
+        uint64 iblk = off / block_size;
+        uint64 ioff = off % block_size;
+
+        if (ioff + read_len <= block_size) {
+            uint8 *ib = data_block;
+
+            if (read_block(iblk, ib) != 0)
+                return -1;
+            memcpy(out, ib + ioff, read_len);
+        } else if (disk_read_bytes(off, out, read_len) != 0) {
+            return -1;
+        }
+    }
     if (read_len < EXT4_MAX_INODE_SIZE)
         memset(out + read_len, 0, EXT4_MAX_INODE_SIZE - read_len);
+    inode_cache_ino[islot] = ino;
+    memcpy(inode_cache[islot], out, EXT4_MAX_INODE_SIZE);
     return 0;
 }
 
@@ -296,7 +340,10 @@ int ext4_init(void)
     uint32 incompat;
 
     ext4_ready = 0;
-    blk_cache_pblock = ~0ULL;
+    for (int i = 0; i < EXT4_BLK_CACHE_SLOTS; i++)
+        blk_cache_pblock[i] = ~0ULL;
+    for (int i = 0; i < EXT4_INODE_CACHE_SLOTS; i++)
+        inode_cache_ino[i] = 0;
 
     if (!virtio_blk_present())
         return -1;
@@ -630,12 +677,7 @@ int ext4_iterate_dir(uint32 ino, ext4_dir_cb cb, void *arg)
                     int r = cb(name, entry_ino, ftype, arg);
                     if (r)
                         return r;
-                    /*
-                     * 回调里可能读文件/查目录，覆盖 dir_block；
-                     * 继续解析前把当前目录块读回来（有缓存，成本很低）。
-                     */
-                    if (read_logical_block(inode, logical, dir_block) != 0)
-                        return -1;
+                    /* 回调当前只把目录项拷进缓冲；不重读 4KB 目录块。 */
                 }
             }
             pos += rec_len;

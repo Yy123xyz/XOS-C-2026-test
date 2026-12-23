@@ -1478,9 +1478,16 @@ int fs_read(int fd, void *buf, int count)
             yield();
         }
         n = count < pp->count ? count : pp->count;
-        for (int i = 0; i < n; i++) {
-            ((unsigned char *)buf)[i] = pp->buf[pp->rpos];
-            pp->rpos = (pp->rpos + 1) % FS_PIPE_SIZE;
+        {
+            int first = FS_PIPE_SIZE - pp->rpos;
+
+            if (first > n)
+                first = n;
+            memcpy(buf, pp->buf + pp->rpos, (uint64)first);
+            if (n > first)
+                memcpy((unsigned char *)buf + first, pp->buf,
+                       (uint64)(n - first));
+            pp->rpos = (pp->rpos + n) % FS_PIPE_SIZE;
         }
         pp->count -= n;
         return n;
@@ -1494,8 +1501,8 @@ int fs_read(int fd, void *buf, int count)
 
     /* /dev/zero：无限个 0，读多少给多少 */
     if (fs_node_is_chr(fdt()[fd].node) && str_equal(node->name, "zero")) {
-        for (int i = 0; i < count; i++)
-            ((unsigned char *)buf)[i] = 0;
+        if (count > 0)
+            memset(buf, 0, (uint64)count);
         fdt()[fd].offset += count;
         return count;
     }
@@ -1506,8 +1513,8 @@ int fs_read(int fd, void *buf, int count)
     if (n > count)
         n = count;
 
-    for (int i = 0; i < n; i++)
-        ((unsigned char *)buf)[i] = node->data[fdt()[fd].offset + i];
+    if (n > 0)
+        memcpy(buf, node->data + fdt()[fd].offset, (uint64)n);
 
     fdt()[fd].offset += n;
     return n;
@@ -1651,8 +1658,8 @@ int fs_read_at(int fd, uint64 off, void *buf, uint32 len)
             return 0;
         if (off + len > (uint64)node->size)
             len = (uint32)((uint64)node->size - off);
-        for (uint32 i = 0; i < len; i++)
-            ((unsigned char *)buf)[i] = node->data[off + i];
+        if (len > 0)
+            memcpy(buf, node->data + off, (uint64)len);
         return (int)len;
     }
 }
@@ -2094,14 +2101,20 @@ int fs_write(int fd, const void *buf, int count)
          */
         for (;;) {
             int space = FS_PIPE_SIZE - pp->count;
-            int n, i;
+            int n;
 
             if (space > 0) {
+                int first;
+
                 n = count < space ? count : space;
-                for (i = 0; i < n; i++) {
-                    pp->buf[pp->wpos] = ((const unsigned char *)buf)[i];
-                    pp->wpos = (pp->wpos + 1) % FS_PIPE_SIZE;
-                }
+                first = FS_PIPE_SIZE - pp->wpos;
+                if (first > n)
+                    first = n;
+                memcpy(pp->buf + pp->wpos, buf, (uint64)first);
+                if (n > first)
+                    memcpy(pp->buf, (const unsigned char *)buf + first,
+                           (uint64)(n - first));
+                pp->wpos = (pp->wpos + n) % FS_PIPE_SIZE;
                 pp->count += n;
                 return n;
             }
@@ -2145,8 +2158,8 @@ int fs_write(int fd, const void *buf, int count)
             memset(node->data + node->size, 0,
                    (uint64)(off - node->size));
 
-        for (int i = 0; i < n; i++)
-            node->data[off + i] = ((const unsigned char *)buf)[i];
+        if (n > 0)
+            memcpy(node->data + off, buf, (uint64)n);
 
         fdt()[fd].offset = off + n;
         if (fdt()[fd].offset > node->size)

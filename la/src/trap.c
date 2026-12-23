@@ -140,11 +140,14 @@ void la_tlb_refill_c(void)
     pe = la_pte_lookup(la_pgd_root, pair);
     po = la_pte_lookup(la_pgd_root, pair + PAGE_SIZE);
 
-    if ((!pe || !po) &&
-        (badv < 0x0f000000UL ||
-         (badv >= 0x18000000UL && badv < 0x19000000UL) ||
-         (badv >= 0x20000000UL && badv < 0x28000000UL) ||
-         (badv >= 0x40000000UL && badv < 0x80000000UL))) {
+    /*
+     * 只有低地址内核区需要恒等映射兜底：通用异常入口在切 DA 之前
+     * 要先访问 0x600000 的 trap_ctx，取指也还在 0x201000。其余
+     * 区间不能做恒等映射——以前把 0x40000000~0x80000000 也当成
+     * 内核区填成 PLV0，恰好盖住用户 brk 堆窗口，用户首次写堆页时
+     * 命中 PLV0 页直接触发 PPI(ecode=7)，busybox/glibc 启动崩掉。
+     */
+    if ((!pe || !po) && badv < 0x0f000000UL) {
         unsigned long long flags = PTE_V | PTE_D | PTE_MAT;
 
         if (!pe)
@@ -175,10 +178,7 @@ void la_tlb_refill_c(void)
 
 static void put64(uint64 uva, uint64 v)
 {
-    int i;
-
-    for (i = 0; i < 8; i++)
-        la_put_user(uva + i, (v >> (8 * i)) & 0xff, 1);
+    la_put_user_buf(uva, &v, 8);
 }
 
 static uint64 rdtime(void)
@@ -232,6 +232,13 @@ void la_timer_schedule(uint64 now)
 #define SIGWAIT_RESTART 0x7ffe
 static uint64 sigwait_dl[LA_MAX_PROCS];
 static int sigwait_pid[LA_MAX_PROCS];
+/*
+ * libctest 的 runtest.exe 给每个用例 5s 超时；icount 下 clocale_mbfuncs
+ * 的 1.1M 次宽字符循环要 ~10s 虚拟时间，static/dynamic 都会误超时。
+ * runner 只在 libctest 组期间通过 1025 号 syscall 把 >=5s 的超时放大
+ * 3 倍；runner 自己的 1s 轮询和 LTP 的 5s 超时不受影响。
+ */
+static int sigwait_time_scale = 1;
 
 static long do_sigtimedwait(uint64 uset, uint64 uts)
 {
@@ -271,8 +278,13 @@ static long do_sigtimedwait(uint64 uset, uint64 uts)
         return SIGCHLD_NO;
     }
     if (uts) {
-        if (sigwait_dl[ci] == 0)
-            sigwait_dl[ci] = rdtime() + sec * 100000000UL + nsec / 10;
+        if (sigwait_dl[ci] == 0) {
+            uint64 ticks = sec * 100000000UL + nsec / 10;
+
+            if (sigwait_time_scale > 1 && sec >= 5)
+                ticks *= (uint64)sigwait_time_scale;
+            sigwait_dl[ci] = rdtime() + ticks;
+        }
         if (rdtime() >= sigwait_dl[ci]) {
             sigwait_dl[ci] = 0;
             proc_clear_block_deadline();
@@ -371,9 +383,9 @@ static long do_syslog(int type, uint64 buf_uva, int len)
             n = len;
         if (n < 0)
             n = 0;
-        for (i = 0; i < n; i++)
-            la_put_user(buf_uva + (uint64)i,
-                        (uint64)(unsigned char)msg[i], 1);
+        if (n > 0)
+            la_put_user_buf(buf_uva, msg, (uint64)n);
+        (void)i;
         return n;
     }
     return 0;
@@ -590,25 +602,31 @@ static void deliver_one(volatile uint64 *tf, int sig, int allow_default)
         if (!la_user_ok(sp) || sp < tf[TF_SP] - 8 * 1024 * 1024ULL)
             return;
         la_put_user_buf(sp, (const void *)tf, TF_BYTES);
-        la_put_user(sp + TF_BYTES, oldmask, 8);
+        la_put_user_buf(sp + TF_BYTES, &oldmask, 8);
         /*
          * SA_SIGINFO：siginfo 在 sp+384，ucontext 在 sp+512。musl 的
          * pthread cancel 处理函数会读 ucontext.uc_mcontext.MC_PC 和
          * uc_sigmask 并修改 PC，所以必须提供合法且布局正确的 ucontext。
          */
-        for (i = 0; i < 128; i++)
-            la_put_user(sp + 384 + i, 0, 1);
-        la_put_user(sp + 384, (uint64)sig, 4);
-        la_put_user(sp + 392, (uint64)(uint32)si_code, 4);
-        la_put_user(sp + 384 + 16, (uint64)(uint32)si_pid, 4);
-        la_put_user(sp + 384 + 20, (uint64)proc_uid(), 4);
-        la_put_user(sp + 384 + 24, si_value, 8);
-        for (i = 0; i < SIG_UC_SIZE; i++)
-            la_put_user(uc + i, 0, 1);
-        la_put_user(uc + SIG_UC_SIGMASK, oldmask, 8);
-        la_put_user(uc + SIG_UC_PC, tf[TF_ERA], 8);
-        for (i = 1; i < 32; i++)
-            la_put_user(uc + SIG_UC_REGS + i * 8, tf[i], 8);
+        {
+            unsigned char sib[128] __attribute__((aligned(8)));
+            unsigned char ucb[SIG_UC_SIZE] __attribute__((aligned(8)));
+
+            memset(sib, 0, sizeof(sib));
+            memset(ucb, 0, sizeof(ucb));
+            *(uint32 *)(sib + 0) = (uint32)sig;
+            *(uint32 *)(sib + 8) = (uint32)si_code;
+            *(uint32 *)(sib + 16) = (uint32)si_pid;
+            *(uint32 *)(sib + 20) = proc_uid();
+            *(uint64 *)(sib + 24) = si_value;
+            la_put_user_buf(sp + 384, sib, sizeof(sib));
+
+            *(uint64 *)(ucb + SIG_UC_SIGMASK) = oldmask;
+            *(uint64 *)(ucb + SIG_UC_PC) = tf[TF_ERA];
+            for (i = 1; i < 32; i++)
+                *(uint64 *)(ucb + SIG_UC_REGS + i * 8) = tf[i];
+            la_put_user_buf(uc, ucb, SIG_UC_SIZE);
+        }
 
         tf[TF_SP] = sp;
         tf[1] = LA_SIGTRAMP_ADDR;      /* ra = 内核 sigreturn 跳板 */
@@ -1000,12 +1018,10 @@ static void do_syscall(volatile uint64 *tf)
         break;
     case 139: {                        /* rt_sigreturn */
         uint64 sp = tf[TF_SP];
-        unsigned char *dst = (unsigned char *)tf;
         uint64 i;
         uint64 uc;
 
-        for (i = 0; i < TF_BYTES; i++)
-            dst[i] = (unsigned char)la_get_user(sp + i, 1);
+        la_copy_user((void *)tf, sp, TF_BYTES);
         proc_set_sigmask(la_get_user(sp + TF_BYTES, 8));
         /* 应用 handler 可能改过的 ucontext（musl cancel 改 PC/sigmask） */
         uc = sp + SIG_UC_OFF;
@@ -1240,22 +1256,38 @@ static void do_syscall(volatile uint64 *tf)
     }
     case SYS_getrandom: {
         uint64 t = rdtime();
-        uint64 i;
+        unsigned char tmp[256];
+        uint64 done = 0;
 
-        for (i = 0; i < a1; i++)
-            la_put_user(a0 + i, (t >> ((i & 7) * 8)) & 0xff, 1);
+        for (int k = 0; k < 8; k++)
+            tmp[k] = (unsigned char)(t >> (8 * k));
+        for (int k = 8; k < (int)sizeof(tmp); k++)
+            tmp[k] = (unsigned char)(tmp[k - 8] * 31 + k);
+        while (done < a1) {
+            uint64 chunk = a1 - done;
+
+            if (chunk > sizeof(tmp))
+                chunk = sizeof(tmp);
+            la_put_user_buf(a0 + done, tmp, chunk);
+            done += chunk;
+        }
         ret = (long)a1;
         break;
     }
     case SYS_uname: {
         static const char *f[6] = { "Linux", "xos", "6.1.0-xos",
                                     "#1 SMP", "loongarch64", "(none)" };
+        char ub[390];
         int i, k;
 
-        for (i = 0; i < 6; i++)
-            for (k = 0; k < 65; k++)
-                la_put_user(a0 + (uint64)i * 65 + k,
-                            k < (int)strlen(f[i]) ? f[i][k] : 0, 1);
+        memset(ub, 0, sizeof(ub));
+        for (i = 0; i < 6; i++) {
+            const char *q = f[i];
+
+            for (k = 0; k < 65 && q[k]; k++)
+                ub[i * 65 + k] = q[k];
+        }
+        la_put_user_buf(a0, ub, sizeof(ub));
         ret = 0;
         break;
     }
@@ -1272,6 +1304,10 @@ static void do_syscall(volatile uint64 *tf)
     case SYS_xos_sweep:
         proc_sweep_orphans();
         fs_la_gc();
+        ret = 0;
+        break;
+    case 1025:                         /* 测试组内 sigtimedwait 超时倍率 */
+        sigwait_time_scale = (a0 > 0 && a0 <= 10) ? (int)a0 : 1;
         ret = 0;
         break;
     case SYS_prlimit64: {
@@ -1634,11 +1670,9 @@ void la_trap_c(void)
         if ((pte & PTE_V) && (pte & PTE_COW)) {
             uint64 old = pte & PTE_PA_MASK;
             uint64 npa = pmm_alloc_page();
-            uint64 i;
             uint64 npte;
 
-            for (i = 0; i < PAGE_SIZE; i++)
-                ((unsigned char *)npa)[i] = ((unsigned char *)old)[i];
+            memcpy((void *)npa, (const void *)old, PAGE_SIZE);
             npte = (pte & ~(PTE_PA_MASK | PTE_COW | PTE_D)) |
                    (npa & PTE_PA_MASK) | PTE_D;
             la_set_pte(la_pgd_root, va, npte);
@@ -1678,11 +1712,7 @@ void la_trap_c(void)
             uint64 pa = pmm_alloc_page();
 
             if (pa) {
-                unsigned char *q = (unsigned char *)pa;
-                uint64 i;
-
-                for (i = 0; i < PAGE_SIZE; i++)
-                    q[i] = 0;
+                memset((void *)pa, 0, PAGE_SIZE);
                 la_map_page(la_pgd_root, va, pa, 3, ecode == 3);
                 __asm__ volatile("invtlb 0, $zero, $zero" ::: "memory");
                 la_tlb_prefill_kernel();

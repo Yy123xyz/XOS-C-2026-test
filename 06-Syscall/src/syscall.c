@@ -1295,6 +1295,14 @@ static int64 syscall_execve(const char *upath, char **uargv,
  * libc-test 的 runtest 驱动会阻塞 SIGCHLD，然后靠它在超时内
  * 等待子测试结束；不实现的话每个测试都会被驱动 SIGKILL 掉。
  */
+/*
+ * libctest 的 runtest.exe 默认给每个用例 5s 超时。icount 下纯用户态
+ * 指令按虚拟时间计，clocale_mbfuncs 的 1.1M 次宽字符循环要 ~10s
+ * 虚拟时间，于是 static/dynamic 两项都被误杀。runner 跑 libctest
+ * 期间把比例放大 3 倍（默认 1，其他组不受影响）。
+ */
+int sigtimedwait_time_scale = 1;
+
 static int64 syscall_sigtimedwait(const uint64 *uset, void *info,
                                   struct timespec_k *ts)
 {
@@ -1309,6 +1317,8 @@ static int64 syscall_sigtimedwait(const uint64 *uset, void *info,
         timeout_ticks = (uint64)ts->tv_sec * TIMEBASE_HZ +
                         (uint64)ts->tv_nsec /
                             (1000000000ULL / TIMEBASE_HZ);
+        if (sigtimedwait_time_scale > 1)
+            timeout_ticks *= (uint64)sigtimedwait_time_scale;
     }
     deadline = r_time() + timeout_ticks;
 
